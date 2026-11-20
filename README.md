@@ -28,17 +28,56 @@ closed on any mismatch. So the order matters:
 
 ## Build
 
-Requires `musl-gcc`, `nasm`-free userland toolchain, `xorriso`, `mtools`,
-`dosfstools`, the vendored Limine in `tools/`, and `curl` (to fetch the kernel).
+The x86-64 build uses host GCC and binutils, an in-tree musl build, and a
+separately downloaded Bootlin musl C++ toolchain. Install GNU Make, NASM
+(for FFmpeg), `xorriso`, `mtools`, `dosfstools`, e2fsprogs, Python 3, Git,
+`curl`, and OpenSSL. Building Rune also needs Cargo and the Rust
+`x86_64-unknown-linux-musl` target. Boot tests need `qemu-system-x86_64`.
+The build fetches the pinned Aegis kernel, Limine, and desktop components.
 
 ```
 make           # build/loricaos-desktop.iso  (live, bootable)
-make test      # boot the ISO headless; expect "[BASTION] greeter ready"
+make test      # build and boot the desktop, server, and capability-test ISOs
 make version   # LoricaOS <ver> (kernel <ver>)
 make clean
 ```
 
-To build offline, drop the kernel image at `vendor/aegis-<KERNEL_VERSION>.elf`.
+For an unprivileged x86-64 build and boot check, use writable paths for the
+downloaded C++ toolchain, and build FFmpeg with the in-tree musl wrapper.
+The desktop build also needs a signing key matching its trust anchor. For
+local test images, use a throwaway checkout and follow the ephemeral-key setup
+in the [CI workflow](.github/workflows/build.yml#L40-L59). Do not distribute
+these images as production releases.
+
+```sh
+export CXX_TOOLCHAIN_PREFIX="$PWD/build/cxx"
+export CXX_TOOLCHAIN_CACHE="$PWD/build/xtc"
+bash tools/build-musl.sh
+export PATH="$PWD/build/musl-dynamic/usr/bin:$PATH"
+CC="$PWD/build/musl-dynamic/usr/bin/musl-gcc" bash tools/build-ffmpeg.sh
+make test
+```
+
+### Tested x86-64 host toolchains
+
+The LoricaOS 1.7.0 `make test` suite passed on the following hosts with
+throwaway signing keys. The desktop reached the greeter, the server reached
+console login, and the capability-test ISO passed.
+
+| Build host | Host GCC | QEMU |
+| --- | --- | --- |
+| Debian 13 | 14.2.0 | 10.0.13 |
+| CachyOS | 15.3.0 | 11.1.3 |
+| CachyOS | 16.2.1 | 11.1.3 |
+
+These are local build-and-boot results, not minimum requirements. The GCC
+column covers the native C build, including musl and the C userland. The
+kernel and desktop applications are pinned inputs, and the C++ and Rust
+builds use separate toolchains. This check does not cover ARM64 images.
+
+To supply a cached copy of the pinned kernel, put it at
+`vendor/aegis-<KERNEL_VERSION>.elf`. A fully offline build also needs the
+other downloaded inputs cached.
 
 ### Verified local kernel (x86-64 only)
 
