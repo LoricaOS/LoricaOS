@@ -23,6 +23,35 @@ make clean
 
 To build offline, drop the kernel image at `vendor/aegis-<KERNEL_VERSION>.elf`.
 
+### Verified local kernel (x86-64 only)
+
+For an unpublished kernel, supply **both** an absolute artifact path and its
+trusted expected SHA-256 (obtained independently, not recomputed to bless an
+unknown artifact):
+
+```sh
+make server-iso LOCAL_KERNEL=/absolute/path/hardened.elf \
+    LOCAL_KERNEL_SHA256='<trusted-64-digit-sha256>'
+```
+
+The build checks the copied bytes and ELF64/x86-64 architecture before atomically
+replacing `build/aegis-stripped.elf`. This is the same canonical input used by the
+ISO, ESP, and `rootfs.manifest`'s `/etc/aegis/update/aegis.elf` payload; there is no
+second, unverified override. Missing/empty pairs, missing files, and mismatches
+stop the build without release fallback, even if an older destination exists.
+Every kernel build invocation revalidates and recopies the selected input, so
+downstream images rebuild too.
+
+Local provenance is recorded in `build/.kernel-local` (source and SHA-256), not
+in release pins or `build/.kernel-version`. It does not claim a published kernel
+version; `KERNEL_VERSION` remains the release default, not the local identity.
+Omit both overrides (and unset them if exported in your environment) to restore
+the checksum-locked release kernel on the next build, removing local provenance.
+This only selects an artifact: it does not build, publish, or sign a kernel, or
+establish that it boots. ARM/direct-script local support is not included.
+
+Host-only regression check: `bash tools/test-local-kernel.sh`.
+
 ## Live session credentials
 
 | | |

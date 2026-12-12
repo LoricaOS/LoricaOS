@@ -43,13 +43,22 @@ $(IWL_FW): tools/fetch-iwlwifi.sh
 	bash tools/fetch-iwlwifi.sh $@
 
 KERNEL_STRIPPED = $(BUILD)/aegis-stripped.elf
-# Prerequisites so a locally-dropped vendor/aegis-<ver>.elf (or a KERNEL_VERSION
-# bump) actually triggers a refetch/recopy — without these, once
-# build/aegis-stripped.elf exists once, make considers it satisfied forever
-# and silently keeps using a stale kernel no matter what changes underneath it.
-VENDOR_KERNEL := vendor/aegis-$(KERNEL_VERSION).elf
-$(KERNEL_STRIPPED): KERNEL_VERSION tools/kernel.sha256 $(wildcard $(VENDOR_KERNEL))
-	bash tools/fetch-kernel.sh $(KERNEL_VERSION) $@
+# Export only explicitly supplied overrides (including empty ones, which fail).
+# Environment transport preserves paths with spaces/quotes without shell eval.
+ifneq ($(origin LOCAL_KERNEL),undefined)
+export LOCAL_KERNEL
+endif
+ifneq ($(origin LOCAL_KERNEL_SHA256),undefined)
+export LOCAL_KERNEL_SHA256
+endif
+# Always verify and atomically recopy the selected artifact, even when the
+# destination exists. This also forces consumers (including the manifest's
+# update payload) to rebuild when switching inputs or returning to a release.
+# Mark the file target itself phony: equal/coarse timestamps must not let a
+# consumer retain old bytes after an otherwise successful kernel selection.
+.PHONY: $(KERNEL_STRIPPED)
+$(KERNEL_STRIPPED): KERNEL_VERSION tools/kernel.sha256 tools/fetch-kernel.sh
+	bash tools/fetch-kernel.sh "$(KERNEL_VERSION)" "$@"
 
 # ── User program builds ─��──────────────────────────────────���────────────────
 # musl shared library (dynamic linker)
