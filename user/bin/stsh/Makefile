@@ -13,3 +13,7 @@ stsh.elf: $(OBJS)
 
 clean:
 	rm -f *.elf *.o
+
+.PHONY: host-test
+host-test:
+	python3 tests/host.py
