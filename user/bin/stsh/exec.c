@@ -6,8 +6,7 @@ static int
 private_fd(int fd)
 {
     if (fd < 0 || fd > 2) return fd;
-    int next = dup(fd);
-    int result = next < 0 ? -1 : private_fd(next);
+    int result = sh_save_fd(fd);
     int error = errno;
     close(fd);
     errno = error;
@@ -17,7 +16,7 @@ private_fd(int fd)
 int
 sh_save_fd(int fd)
 {
-    return private_fd(dup(fd));
+    return fcntl(fd, F_DUPFD, STDERR_FILENO + 1);
 }
 
 int
@@ -59,8 +58,8 @@ int
 redir_prepare(const cmd_t *cmd, int fds[3], int input, int output)
 {
     fds[0] = fds[1] = fds[2] = -1;
-    if (input >= 0 && (fds[0] = private_fd(dup(input))) < 0) goto fail;
-    if (output >= 0 && (fds[1] = private_fd(dup(output))) < 0) goto fail;
+    if (input >= 0 && (fds[0] = sh_save_fd(input)) < 0) goto fail;
+    if (output >= 0 && (fds[1] = sh_save_fd(output)) < 0) goto fail;
     for (int i = 0; i < cmd->nredirs; i++) {
         const redir_t *r = &cmd->redirs[i];
         char expanded[LINE_SIZE];
@@ -88,7 +87,7 @@ redir_prepare(const cmd_t *cmd, int fds[3], int input, int output)
                 errno = EBADF;
                 goto fail;
             }
-            fd = dup(fds[source] >= 0 ? fds[source] : (int)source);
+            fd = sh_save_fd(fds[source] >= 0 ? fds[source] : (int)source);
             break;
         }
         }
@@ -143,14 +142,14 @@ sh_wait(pid_t pid, const char *name)
     return child_status(status,name);
 }
 
-void
+int
 sh_reap_background(void)
 {
     int status;
     for (;;) {
         pid_t pid=waitpid(-1,&status,WNOHANG);
         if (pid<0 && errno==EINTR) continue;
-        if (pid<=0) break;
+        if (pid<=0) return pid < 0 && errno == ECHILD;
         child_status(status,"background job");
     }
 }

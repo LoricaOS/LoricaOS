@@ -1,0 +1,3414 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -26,7 +26,7 @@
+ toolkit/include/glyph.h:
+ 	sh tools/fetch-glyph.sh $(GLYPH_VERSION) toolkit
+ 
+-component.elf: $(SRCS) toolkit/include/glyph.h
++component.elf: $(SRCS) $(wildcard src/*.h toolkit/lib/*.a toolkit/include/*.h) toolkit/include/glyph.h
+ 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -laudio -lauth -lglyph
+ 
+ package: component.elf
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,133 +1,59 @@
+-# lumen-settings
++# LoricaOS Settings
+ 
+-The system Settings app for **LoricaOS**, a capability-based,
+-no-ambient-authority x86-64 operating system built on the from-scratch
+-[Aegis](https://github.com/LoricaOS/Aegis) kernel.
++Settings is an adaptive Lumen client. It opens on Appearance, with previews
++of the current wallpaper and accent in both themes. `Ctrl+F` or `/` starts a
++search. Use Up/Down to browse, Enter to open a result, Tab or the arrow keys
++to move through controls, and Enter or Space to activate. Escape cancels a
++confirmation, clears search, or closes Settings. The View menu also opens
++each of the twelve pages.
+ 
+-settings is a two-pane System Settings application — a left sidebar of
+-categories and a right content pane rendered as cards. It is the **privileged**
+-control surface of the Lumen desktop: it edits the hostname, restarts and powers
+-off the machine, toggles autologin and NTP, picks the desktop accent, and
+-launches the network and lock helpers. It is a standalone component of the Lumen
+-desktop, distributed as a [herald](https://github.com/LoricaOS/LoricaOS) package,
+-and runs as an **external client** of the
+-[lumen](https://github.com/LoricaOS/lumen) compositor — it connects to
+-`/run/lumen.sock` over the Lumen window protocol rather than being an in-process
+-compositor built-in.
++## Personal settings
+ 
+-## Where settings fits
++- **Appearance**: Light or Dark, eight accents, Solid / Frosted / Clearer glass,
++  four wallpaper presets or a local PNG, JPEG or BMP. Keep the file in place:
++  the desktop uses its path, not a copy. Reset affects only this page.
++- **Desktop & Dock**: display size, night light, window animations and dock
++  hover lift. Turning off animations also suppresses lift.
++- **Pointer**: speed, natural scrolling and double-click timing, with a test
++  target. Files and resizable title bars use the same timing.
++- **Terminal**: preview six schemes, text size, cursor style and blink, and
++  history depth. The Lorica scheme follows the desktop.
++- **Sound & Alerts**: Wi-Fi banners, unread dot and the same media level as
++  Quick Controls. Tunes and Video apply this gain to decoded audio. It does
++  not change the device mixer.
++- **Date & Time**: 12/24-hour clock, date, seconds, fixed UTC offset in
++  15-minute steps. No automatic daylight-saving adjustment.
+ 
+-LoricaOS is decomposed into independent repositories. settings is one client of
+-the graphical stack:
++Glyph publishes personal changes to `$HOME/.config/aegis/theme.conf` by
++rename. A failed save restores the old value. Lumen notifies open clients
++and sends the shell and dock a snapshot instead of a user path. Allow one
++clock tick for the desktop to update.
+ 
+-| Repo | Role |
+-|------|------|
+-| [`LoricaOS/Aegis`](https://github.com/LoricaOS/Aegis) | The kernel. Backs every live pane: `/proc`, `uname`, `sys_netcfg`, `sys_sethostname`, `sys_reboot`, `sys_set_autologin`, `sys_set_ntp`, and the capability model that gates them. |
+-| [`LoricaOS/lumen`](https://github.com/LoricaOS/lumen) | The compositor / display server. Owns the framebuffer; settings is one of its clients and uses `lumen_invoke` to launch the network manager and lock screen. |
+-| [`LoricaOS/glyph`](https://github.com/LoricaOS/glyph) | The GUI toolkit settings links against: the renderer and TTF fonts (`draw_*`, `font_*`), the theme/accent API (`glyph_theme_*`), and the client side of the Lumen protocol (`lumen_client.h`). |
+-| `LoricaOS/lumen-settings` | **This repo.** The system Settings app. |
++## System information and actions
+ 
+-## What it does
++Network and Storage report the available interface configuration and mounted
++filesystems. Open Network Manager for configuration. App Access lists declared
++application policies, not effective grants or permission switches. System
++shows the OS and kernel versions, CPU, memory and uptime, and opens System
++Monitor. Use Refresh to read the current values again.
+ 
+-Grounded in `src/main.c`. settings opens a **720x600** window and presents a
+-sidebar of twelve categories, each a card-based pane that mixes controls Aegis
+-can actually drive (rendered live) with greyed **"(Future Development)"** rows
+-for capabilities the system does not expose yet — so the UI maps the intended
+-surface without pretending to control things it cannot.
++The device name lasts until restart. Network time sync and automatic login
++are machine-wide policies, not personal preferences. The latter can only be
++enabled for a literal `root` account on this system. Settings reads back the
++result of these requests before reporting success. Account shows the signed-in
++user and home. Power delegates lock, sign-out, restart and shutdown to Lumen
++so it can review unsaved documents. Restart and power off ask first.
+ 
+-Every value shown comes from a **real source** — nothing is invented:
+-`/proc/{version,meminfo,cpuinfo,uptime,mounts}`, `uname`, `getuid`,
+-`clock_gettime`, `sys_netcfg` (syscall 500), and the `LUMEN_FB_W`/`LUMEN_FB_H`
+-environment hints.
++## Source and build
+ 
+-| Category | Live today | Stubbed (Future Development) |
+-|----------|------------|------------------------------|
+-| System | edition, kernel, processor, cores, memory, uptime, arch; **hostname editor** (`sys_sethostname`) | — |
+-| Display | resolution / color depth (from `LUMEN_FB_*`) | scaling, brightness |
+-| Appearance | **accent picker** (`glyph_theme_set_accent`) | theme mode, wallpaper, font |
+-| Sound | — | output / input (HDA exists, no mixer interface yet) |
+-| Network | live status from `sys_netcfg`; **Open Network Manager** (`lumen_invoke "netman"`) | Wi-Fi, VPN, proxy |
+-| Date & Time | live clock + date; **NTP toggle** (`sys_set_ntp`, persisted to `/etc/aegis/ntp`) | timezone |
+-| Input | — | keyboard / mouse tuning |
+-| Users | current user / uid / hostname | user management |
+-| Storage | mounted filesystems from `/proc/mounts` | usage / quotas |
+-| Power | **Restart** + **Power Off** (`sys_reboot`); **Lock Screen** (`lumen_invoke "lock"`) | sleep, battery |
+-| Privacy | the capability security model (real facts); **Automatic Login** toggle (`sys_set_autologin`, persisted to `/etc/aegis/autologin`) | per-app permissions |
+-| About | Aegis / version / hardware summary | — |
++`src/main.c` owns search, navigation and actions, `src/view.c` owns rendering
++and hit targets, `src/system.c` reads system state and applies administrative
++requests. They share `src/settings.h`. The existing `pkg/etc/aegis/caps.d/settings`
++policy is `admin POWER NET_SOCKET`. This is a first-party `class=system` herald
++package; `pkg/apps/settings/app.ini` names the executable `settings`.
+ 
+-The privileged, system-mutating operations it drives are the hostname editor,
+-Restart / Power Off, and the autologin and NTP toggles; the accent picker, the
+-network-manager launch, and the lock screen round out the interactive surface.
+-
+-## Capabilities
+-
+-LoricaOS has **no ambient authority**: a process can mutate the system only
+-through capabilities declared for it at exec time. settings' policy
+-(`pkg/etc/aegis/caps.d/settings`) is:
+-
+-```
+-admin POWER
+-```
+-
+-This is a **privileged** app — the only one of the Lumen leaf apps that holds a
+-capability. It runs in the `admin` profile and holds `POWER`, which is what lets
+-it request the system-mutating operations above: `sys_reboot` (Restart / Power
+-Off) and the hostname / autologin / NTP editors. On a capability-based system
+-this is deliberate and explicit — this policy file is the *only* thing that
+-grants those operations, and nothing else in the bundle can widen it. Holding
+-`POWER` is also why the package must be `class=system`.
+-
+-## Building
+-
+-settings builds with a musl cross-compiler against a **pinned**
+-[glyph](https://github.com/LoricaOS/glyph) toolkit artifact (the GUI libraries it
+-links), then packs a signed herald package.
+-
+-```sh
+-make MUSL_CC=/path/to/musl-gcc HERALD_KEY=/path/to/signing.key
+-```
+-
+-- `make` runs `tools/fetch-glyph.sh $(GLYPH_VERSION)` to download and unpack the
+-  pinned toolkit into `toolkit/`, compiles `src/*.c` against it, then packs.
+-- `MUSL_CC` is the musl cross-compiler (defaults to `musl-gcc` on `PATH`; the
+-  only toolchain assumption — point it at an Aegis-native `cc` to build on-device
+-  in the future).
+-- `HERALD_KEY` is the ECDSA-P256 key that signs the `.hpkg`.
+-- `GLYPH_VERSION` pins the toolkit release; `VERSION` is this app's own version.
+-
+-Output: `lumen-settings.hpkg` (a `class=system` herald package) +
+-`lumen-settings.hpkg.sig`.
+-
+-## Package payload
+-
+-`lumen-settings.hpkg` is a **herald `class=system` package**: a manifest-first
+-uncompressed POSIX `ustar` archive with a detached ECDSA-P256/SHA-256 signature
+-(`tools/pack.sh`). Its herald id (`lumen-settings`) deliberately differs from the
+-bundle/exec name (`settings`), it installs across two trees, and it ships a
+-capability policy — each of which makes it `class=system` (first-party,
+-signature-trusted, installed verbatim) rather than an ordinary single-prefix
+-package:
+-
+-```
+-/apps/settings/settings         the app binary
+-/apps/settings/app.ini          the bundle descriptor (name=Settings, exec=settings)
+-/etc/aegis/caps.d/settings       its capability policy (admin POWER)
+-```
+-
+-## Repository layout
+-
+-```
+-src/        settings source (main.c)
+-pkg/        install-tree skeleton shipped verbatim (apps bundle + caps.d)
+-tools/      fetch-glyph.sh (pinned toolkit fetch) + pack.sh (build the signed .hpkg)
+-Makefile    fetch toolkit -> build -> pack
+-VERSION         this app's version
+-GLYPH_VERSION   the pinned glyph toolkit version it builds against
+-```
+-
+-## Dependencies
+-
+-`depends=lumen` — settings is an external client of the compositor, so
+-installing it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships
+-the desktop fonts (Inter, JetBrains Mono), so settings inherits them
+-transitively; there is no separate font package.
++Use the matching development Glyph SDK and Lumen, not the old published SDK.
++Stage the SDK's `include/` and `lib/` under `toolkit/` in a fresh build tree.
++Run `make MUSL_CC=/path/to/musl-gcc` to produce `lumen-settings.hpkg`.
++For guest validation, boot the matching desktop preview with LoricaOS's
++`python3 tools/test-settings.py <iso> --pointer` (add `--light` for Light).
+diff --git a/src/settings.h b/src/settings.h
+new file mode 100644
+--- /dev/null
++++ b/src/settings.h
+@@ -0,0 +1,76 @@
++/* One page at a time, with a single Glyph hit list in visual order. */
++#ifndef SETTINGS_H
++#define SETTINGS_H
++#include <controls.h>
++#include <lumen_client.h>
++#include <apps.h>
++#include <glyph_term.h>
++#include <file_dialog.h>
++#include <time.h>
++
++enum { WIDTH = 864, HEIGHT = 600, ROWS = 6, MAX_DISKS = 24 };
++enum page {
++    APPEARANCE, DESKTOP, POINTER, TERMINAL,
++    NETWORK, ALERTS, CLOCK, STORAGE,
++    ACCOUNT, ACCESS, SYSTEM, POWER, PAGE_COUNT
++};
++enum action {
++    FIND = 1, CLEAR, CLOSE, REFRESH, CANCEL, ACCEPT, PREVIOUS, NEXT,
++    MOTION, NIGHT, LIFT, NATURAL, TEST_CLICK, BLINK, CLOCK24, SECONDS, DATE,
++    ZONE_DOWN, ZONE_UP, SYNC, LOGIN, HOST, RENAME, NETMAN, TUNES, MONITOR,
++    LOCK, SIGNOUT, RESTART, HALT, BANNERS, BADGE, CHOOSE, RESET,
++    QUIETER, LOUDER, VOLUME,
++    RESULT = 40, NAV = 64, STYLE = 80, GLASS = 90, ACCENT = 100, WALL = 110, SPEED = 120,
++    INTERVAL = 130, SCHEME = 140, FONT = 150, CURSOR = 160, HISTORY = 170
++};
++typedef struct {
++    const char *name, *keywords;
++    enum glyph_symbol symbol;
++    uint32_t color;
++} category_t;
++extern const category_t pages[PAGE_COUNT];
++
++typedef struct {
++    char point[64], type[24];
++    unsigned long long total, free;
++} disk_t;
++typedef struct {
++    char version[40], kernel[80], hostname[65], cpu[80], arch[32], cores[16];
++    char memory[80], uptime[48], display[48], user[64], uid[24], home[128];
++    char network[64], address[24], mask[24], gateway[24], mac[24];
++    char automatic[64], smart[96], wear[96];
++    int ntp, login, root_account, disks, count;
++    disk_t disk[MAX_DISKS];
++    glyph_app_t apps[GLYPH_APPS_MAX];
++    char policy[GLYPH_APPS_MAX][160];
++} info_t;
++
++typedef struct {
++    lumen_window_t *win;
++    glyph_ui_t ui;
++    surface_t surface;
++    enum page page;
++    int dirty, done, confirm, first, keyboard;
++    int matches[PAGE_COUNT], found, choice;
++    int target[PAGE_COUNT];
++    const char *label[PAGE_COUNT];
++    char query[64], edit[65], status[112];
++    int error, clicked;
++    int choosing, dragging, volume;
++    glyph_rect_t track;
++    glyph_file_dialog_t chooser;
++    long long last_click;
++    info_t info;
++} settings_t;
++extern settings_t app;
++void inspect(enum page page);
++void apply_system(int action);
++void navigate(int page);
++void activate(int id);
++void status(const char *text, int error);
++void render(void);
++void load_picture(void);
++void release_picture(void);
++void reload_custom(void);
++int list_count(void);
++#endif
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,1854 +1,445 @@
+-/* user/bin/settings/main.c — Aegis Settings app (external Lumen client)
+- *
+- * A two-pane System-Settings app: a left sidebar of categories + a right
+- * content pane rendered as cards. Each pane mixes the controls Aegis can
+- * actually drive (rendered live) with greyed "(Future Development)" rows
+- * for capabilities the system does not expose yet — so the UI maps out the
+- * intended surface without pretending to control things it can't.
+- *
+- * Categories:
+- *   - System:      edition, kernel, processor, cores, memory, uptime, arch,
+- *                  + the hostname editor (admin POWER cap).
+- *   - Display:     resolution / color depth (real) + scaling/brightness/...
+- *   - Appearance:  accent picker (real) + theme-mode/wallpaper/font (future).
+- *   - Sound:       output/input (future — HDA exists, no mixer interface yet).
+- *   - Network:     live status from sys_netcfg + "Open Network Manager"
+- *                  (lumen_invoke) + Wi-Fi/VPN/proxy (future).
+- *   - Date & Time: live clock + date (real) + timezone/NTP toggle (future).
+- *   - Input:       keyboard / mouse tuning (future).
+- *   - Users:       current user / uid / hostname (real) + management (future).
+- *   - Storage:     mounted filesystems from /proc/mounts (real) + usage (future).
+- *   - Power:       Restart / Power Off (real) + sleep/battery (future).
+- *   - Privacy:     the capability security model (real facts) + permissions.
+- *   - About:       Aegis / version / hardware summary.
+- *
+- * Real data sources: /proc/{version,meminfo,cpuinfo,uptime,mounts}, uname,
+- * getuid, clock_gettime, sys_netcfg (syscall 500), LUMEN_FB_W/H. Nothing is
+- * invented — panes show exactly what the kernel reports.
+- */
++/* LoricaOS Settings. Navigation, search and controls share one action
++ * path, whether invoked from the keyboard, the menu or a pointer release. */
+ #define _GNU_SOURCE
++#include "settings.h"
++#include <font.h>
++#include <image_load.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+-#include <signal.h>
+-#include <stdint.h>
+-#include <fcntl.h>
+-#include <errno.h>
+-#include <time.h>
+-#include <sys/syscall.h>
+-#include <sys/utsname.h>
+-
+-#include <glyph.h>
+-#include <glyph_term.h>
+-#include <lumen_client.h>
+-#include "apps.h"
+-#include "font.h"
+-
+-#define SYS_SETHOSTNAME 170
+-#define SYS_REBOOT      169
+-#define SYS_NETCFG      500
+-#define SYS_SET_AUTOLOGIN 501
+-#define SYS_SET_NTP       502
+-#define HOSTNAME_MAX    64   /* matches kernel/syscall/sys_hostname.c */
+-
+-/* Mirrors kernel netcfg_info_t (kernel/syscall/sys_socket.c). */
+-typedef struct {
+-    uint8_t  mac[6];
+-    uint8_t  pad[2];
+-    uint32_t ip;
+-    uint32_t mask;
+-    uint32_t gateway;
+-} netcfg_info_t;
+-
+-/* ── Window + pane geometry ─────────────────────────────────────────────── */
+-
+-#define WIN_W       720
+-#define WIN_H       600
+-
+-#define SIDEBAR_W   180
+-#define ROW_H       38   /* sidebar row height          */
+-#define ROW_GAP     SP_1 /* gap between sidebar rows     */
+-#define SIDEBAR_PAD SP_3 /* sidebar inset               */
+-
+-#define CONTENT_X   (SIDEBAR_W + SP_5)   /* left inset of the content pane */
+-#define CONTENT_TOP SP_5                 /* top inset of the content pane  */
+-
+-#define CARD_R      R_MD
+-#define CARD_PAD    SP_4
+-
+-#define FS_BODY     TYPE_BODY     /* 14 */
+-#define FS_TITLE    TYPE_TITLE    /* 16 */
+-#define FS_DISPLAY  TYPE_DISPLAY  /* 20 */
+-
+-/* One label/value row height, and the title block above a card's first row. */
+-#define KV_ROW_H    (FS_BODY + SP_3)
+-#define CARD_HEAD   (CARD_PAD + FS_TITLE + SP_3)
+-
+-/* Synthetic arrow-key codes from Lumen's CSI translator (lumen/main.c). */
+-#define KEY_ARROW_UP    ((char)0xF1)
+-#define KEY_ARROW_DOWN  ((char)0xF2)
+-#define KEY_ARROW_RIGHT ((char)0xF3)
+-#define KEY_ARROW_LEFT  ((char)0xF4)
+-
+-/* ── Categories ─────────────────────────────────────────────────────────── */
+-
+-enum {
+-    CAT_SYSTEM = 0,
+-    CAT_DISPLAY,
+-    CAT_APPEARANCE,
+-    CAT_SOUND,
+-    CAT_NETWORK,
+-    CAT_DATETIME,
+-    CAT_INPUT,
+-    CAT_USERS,
+-    CAT_STORAGE,
+-    CAT_POWER,
+-    CAT_PRIVACY,
+-    CAT_TERMINAL,
+-    CAT_ABOUT,
+-    CAT_COUNT
++
++settings_t app;
++static volatile sig_atomic_t stopped;
++static void stop(int sig) { (void)sig; stopped = 1; }
++
++const category_t pages[PAGE_COUNT] = {
++    [APPEARANCE] = {"Appearance","personalization",GLYPH_SUN,0x8454cf},
++    [DESKTOP] = {"Desktop & Dock","display resolution screen",GLYPH_DISPLAY,0x3668c8},
++    [POINTER] = {"Pointer","input trackpad",GLYPH_POINTER,0x207c88},
++    [TERMINAL] = {"Terminal","shell",GLYPH_TERMINAL,0x505774},
++    [NETWORK] = {"Network","internet wifi wi-fi ethernet address ip gateway mac connection",GLYPH_NETWORK,0x217ec6},
++    [ALERTS] = {"Sound & Alerts","notifications",GLYPH_SPEAKER,0xc24d69},
++    [CLOCK] = {"Date & Time","menu bar sync ntp",GLYPH_CLOCK,0x4d60bd},
++    [STORAGE] = {"Storage","drives disk mounts filesystem health space nvme smart",GLYPH_DISK,0x287c6a},
++    [ACCOUNT] = {"Account","user login automatic autologin sign in home lock screen",GLYPH_USER,0x3265ab},
++    [ACCESS] = {"App Access","applications privacy security permissions capabilities policy",GLYPH_GRID,0x8951aa},
++    [SYSTEM] = {"System","about loricaos version aegis kernel hardware memory cpu monitor",GLYPH_INFO,0x53667e},
++    [POWER] = {"Power","shut down shutdown restart reboot session sign out logout lock",GLYPH_POWER,0xbc5831}
+ };
+ 
+-static const char *const CATEGORY_NAMES[CAT_COUNT] = {
+-    "System", "Display", "Appearance", "Sound", "Network", "Date & Time",
+-    "Input", "Users", "Storage", "Power", "Privacy", "Terminal", "About",
++static long long milliseconds(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC,&ts);
++    return ts.tv_sec*1000LL + ts.tv_nsec/1000000;
++}
++
++void status(const char *text, int error)
++{
++    snprintf(app.status,sizeof(app.status),"%s",text);
++    app.error = error;
++    app.dirty = 1;
++}
++
++/* Matching a control focuses it, never changes it. Only one result
++ * per page, even for short queries matching several controls. */
++static const struct { int page, id; const char *label, *aliases; } links[] = {
++    {APPEARANCE,GLASS,"Window glass","transparency solid frosted clearer blur"},
++    {APPEARANCE,ACCENT,"Accent color","colour"},
++    {APPEARANCE,CHOOSE,"Wallpaper","picture photo background"},
++    {APPEARANCE,STYLE,"Theme","dark light"},
++    {DESKTOP,NIGHT,"Night light","warm"},
++    {DESKTOP,LIFT,"Lift dock icons","hover"},
++    {DESKTOP,MOTION,"Window animations","motion"},
++    {POINTER,INTERVAL,"Double-click speed","double click"},
++    {POINTER,SPEED,"Pointer speed","mouse"},
++    {POINTER,NATURAL,"Natural scrolling","wheel"},
++    {TERMINAL,FONT,"Text size","font"},
++    {TERMINAL,CURSOR,"Cursor","beam block underline"},
++    {TERMINAL,BLINK,"Blink cursor","blink"},
++    {TERMINAL,HISTORY,"History lines","scrollback"},
++    {TERMINAL,SCHEME,"Color scheme","palette"},
++    {CLOCK,SECONDS,"Show seconds","seconds"},
++    {CLOCK,DATE,"Show date","date"},
++    {CLOCK,ZONE_DOWN,"Fixed UTC offset","time zone timezone"},
++    {CLOCK,CLOCK24,"24-hour time","clock 24 hour"},
++    {ALERTS,VOLUME,"Media volume","music audio output"},
++    {ALERTS,BADGE,"Unread dot","badge bell"},
++    {ALERTS,BANNERS,"Wi-Fi banners","wifi"},
++    {SYSTEM,HOST,"Device name","hostname"}
+ };
+ 
+-/* ── App state ──────────────────────────────────────────────────────────── */
+-
+-#define MAX_MOUNTS 6
+-
+-typedef struct {
+-    int             lfd;
+-    lumen_window_t *lwin;
+-    surface_t       surf;
+-    int             fb_w, fb_h;
+-
+-    int selected;
+-    int field_focused;
+-    int dirty;
+-    int done;
+-
+-    /* System info */
+-    char kernel_version[80];
+-    char mem_line[80];
+-    char display_line[48];
+-    char processor[64];
+-    char cores[16];
+-    char uptime_line[48];
+-    char arch_line[24];
+-
+-    /* Users */
+-    char user_line[40];
+-    char uid_line[24];
+-
+-    /* Date & time */
+-    char time_line[24];
+-    char date_line[48];
+-
+-    /* Storage */
+-    char     mount_mp[MAX_MOUNTS][40];
+-    char     mount_fs[MAX_MOUNTS][24];
+-    uint64_t mount_total[MAX_MOUNTS];   /* kB; 0 = not reported (ramfs) */
+-    uint64_t mount_free[MAX_MOUNTS];    /* kB                          */
+-    int      n_mounts;
+-
+-    /* SMART / drive health (/proc/smart) */
+-    int  smart_present;
+-    char smart_health[16];
+-    char smart_temp[8];
+-    char smart_spare[8];
+-    char smart_used[8];
+-    char smart_poh[16];
+-    char smart_cycles[16];
+-
+-    /* Admin system settings (file-backed, written via admin syscalls) */
+-    int ntp_on;            /* /etc/aegis/ntp        */
+-    int autologin_on;      /* /etc/aegis/autologin  */
+-
+-    /* Network */
+-    netcfg_info_t net;
+-    int           have_net;
+-
+-    /* Hostname */
+-    char current_hostname[HOSTNAME_MAX + 1];
+-    char edit[HOSTNAME_MAX + 1];
+-
+-    char     status[96];
+-    uint32_t status_color;
+-
+-    /* Interactive hit rects (cleared each render). */
+-    int field_x, field_y, field_w, field_h;
+-    int apply_x, apply_y, apply_w, apply_h;
+-    int restart_x, restart_y, restart_w, restart_h;
+-    int poweroff_x, poweroff_y, poweroff_w, poweroff_h;
+-    int netman_x, netman_y, netman_w, netman_h;
+-    int anim_x, anim_y, anim_w, anim_h;       /* Appearance: animations toggle */
+-    int clk_x, clk_y, clk_w, clk_h;           /* Date & Time: 24-hour toggle   */
+-    int tzp_x, tzp_y, tzp_w, tzp_h;           /* Date & Time: tz prev           */
+-    int tzn_x, tzn_y, tzn_w, tzn_h;           /* Date & Time: tz next           */
+-    int nat_x, nat_y, nat_w, nat_h;           /* Input: natural-scroll toggle   */
+-    int lock_x, lock_y, lock_w, lock_h;       /* Privacy: lock screen           */
+-    int lm_x, lm_y, lm_w, lm_h;               /* Appearance: light-mode toggle  */
+-    int wpp_x, wpp_y, wpp_w, wpp_h;           /* Appearance: wallpaper prev      */
+-    int wpn_x, wpn_y, wpn_w, wpn_h;           /* Appearance: wallpaper next      */
+-    int nl_x, nl_y, nl_w, nl_h;               /* Display: night-light toggle     */
+-    int psp_x, psp_y, psp_w, psp_h;           /* Input: pointer-speed prev       */
+-    int psn_x, psn_y, psn_w, psn_h;           /* Input: pointer-speed next       */
+-    int ntpt_x, ntpt_y, ntpt_w, ntpt_h;       /* Date & Time: NTP toggle         */
+-    int al_x, al_y, al_w, al_h;               /* Users: automatic-login toggle   */
+-    int term_scheme_prev_x, term_scheme_prev_y, term_scheme_prev_w, term_scheme_prev_h; /* Terminal: color-scheme prev */
+-    int term_scheme_next_x, term_scheme_next_y, term_scheme_next_w, term_scheme_next_h; /* Terminal: color-scheme next */
+-    int term_font_prev_x, term_font_prev_y, term_font_prev_w, term_font_prev_h;         /* Terminal: font-size prev     */
+-    int term_font_next_x, term_font_next_y, term_font_next_w, term_font_next_h;         /* Terminal: font-size next     */
+-    int term_cursor_prev_x, term_cursor_prev_y, term_cursor_prev_w, term_cursor_prev_h; /* Terminal: cursor prev        */
+-    int term_cursor_next_x, term_cursor_next_y, term_cursor_next_w, term_cursor_next_h; /* Terminal: cursor next        */
+-    int term_sb_prev_x, term_sb_prev_y, term_sb_prev_w, term_sb_prev_h;                 /* Terminal: scrollback prev    */
+-    int term_sb_next_x, term_sb_next_y, term_sb_next_w, term_sb_next_h;                 /* Terminal: scrollback next    */
+-    int term_blink_x, term_blink_y, term_blink_w, term_blink_h;                         /* Terminal: cursor-blink toggle*/
+-    int tz_idx;                               /* selected timezone index        */
+-    int controls_live;
+-} settings_state_t;
+-
+-static settings_state_t g_st;
+-
+-static volatile sig_atomic_t s_term_requested;
+-static void sigterm_handler(int sig) { (void)sig; s_term_requested = 1; }
+-
+-/* ── App permissions cache (Privacy pane) ───────────────────────────────────
+- * For each installed /apps bundle we record its display name and the
+- * capability policy the kernel applies at launch (from /etc/aegis/caps.d/).
+- * Read-only: this is a security *inspector*, mirroring exactly what the
+- * cap-policy layer grants — it cannot change a grant (that's by design;
+- * policy lives in the install-protected /etc/aegis tree). */
+-#define PERM_MAX_APPS   16
+-#define PERM_MAX_CAPS   6
+-
+-typedef struct {
+-    char name[40];                    /* display name from app.ini */
+-    char tier[8];                     /* "service" | "admin"        */
+-    char caps[PERM_MAX_CAPS][16];     /* granted cap names           */
+-    int  n_caps;
+-    int  admin;                       /* 1 = caps require auth (admin tier) */
+-} app_perm_t;
+-
+-static app_perm_t g_perms[PERM_MAX_APPS];
+-static int        g_n_perms;
+-
+-static int read_first_line(const char *path, char *out, size_t n);  /* fwd */
+-
+-/* Parse one caps.d policy line ("<tier> CAP CAP ...") into *p. */
+-static void parse_caps_line(const char *line, app_perm_t *p)
+-{
+-    p->n_caps = 0;
+-    p->admin  = 0;
+-    p->tier[0] = '\0';
+-
+-    const char *s = line;
+-    char tok[24];
+-    int first = 1;
+-    while (*s) {
+-        while (*s == ' ' || *s == '\t') s++;
+-        int i = 0;
+-        while (*s && *s != ' ' && *s != '\t' && *s != '\n' && i < (int)sizeof(tok) - 1)
+-            tok[i++] = *s++;
+-        tok[i] = '\0';
+-        if (i == 0) break;
+-
+-        if (first) {
+-            snprintf(p->tier, sizeof(p->tier), "%.7s", tok);
+-            p->admin = (strcmp(tok, "admin") == 0);
+-            first = 0;
+-        } else if (p->n_caps < PERM_MAX_CAPS) {
+-            snprintf(p->caps[p->n_caps], sizeof(p->caps[0]), "%.15s", tok);
+-            p->n_caps++;
+-        }
+-    }
+-}
+-
+-static void load_app_perms(void)
+-{
+-    g_n_perms = 0;
+-
+-    glyph_app_t apps[GLYPH_APPS_MAX];
+-    int n = glyph_apps_scan(apps, GLYPH_APPS_MAX);
+-
+-    for (int i = 0; i < n && g_n_perms < PERM_MAX_APPS; i++) {
+-        /* caps.d is keyed by the executable basename. */
+-        const char *base = strrchr(apps[i].exec, '/');
+-        base = base ? base + 1 : apps[i].exec;
+-
+-        char path[80];
+-        snprintf(path, sizeof(path), "/etc/aegis/caps.d/%s", base);
+-        char line[160] = {0};
+-
+-        app_perm_t *p = &g_perms[g_n_perms];
+-        snprintf(p->name, sizeof(p->name), "%s", apps[i].name);
+-
+-        if (read_first_line(path, line, sizeof(line)) == 0)
+-            parse_caps_line(line, p);
+-        else
+-            parse_caps_line("service", p);   /* no policy → baseline only */
+-
+-        g_n_perms++;
+-    }
+-}
+-
+-/* ── System info readers ────────────────────────────────────────────────── */
+-
+-static int read_first_line(const char *path, char *out, size_t n)
+-{
+-    if (n == 0) return -1;
+-    int fd = open(path, O_RDONLY);
+-    if (fd < 0) return -1;
+-    ssize_t r = read(fd, out, n - 1);
+-    close(fd);
+-    if (r <= 0) return -1;
+-    out[r] = '\0';
+-    char *nl = strchr(out, '\n');
+-    if (nl) *nl = '\0';
+-    return 0;
+-}
+-
+-static void read_proc_version(void)
+-{
+-    if (read_first_line("/proc/version", g_st.kernel_version,
+-                        sizeof(g_st.kernel_version)) != 0)
+-        snprintf(g_st.kernel_version, sizeof(g_st.kernel_version),
+-                 "(unavailable)");
+-}
+-
+-static unsigned long long meminfo_kb(const char *buf, const char *key)
+-{
+-    const char *p = strstr(buf, key);
+-    if (!p) return 0;
+-    p += strlen(key);
+-    while (*p == ' ') p++;
+-    unsigned long long v = 0;
+-    while (*p >= '0' && *p <= '9') { v = v * 10ULL + (*p - '0'); p++; }
+-    return v;
+-}
+-
+-static void read_meminfo(void)
+-{
+-    g_st.mem_line[0] = '\0';
+-    int fd = open("/proc/meminfo", O_RDONLY);
+-    if (fd < 0) { snprintf(g_st.mem_line, sizeof(g_st.mem_line), "(unavailable)"); return; }
+-    char buf[512];
+-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+-    close(fd);
+-    if (n <= 0) { snprintf(g_st.mem_line, sizeof(g_st.mem_line), "(unavailable)"); return; }
+-    buf[n] = '\0';
+-    unsigned long long total_kb = meminfo_kb(buf, "MemTotal:");
+-    unsigned long long free_kb  = meminfo_kb(buf, "MemFree:");
+-    snprintf(g_st.mem_line, sizeof(g_st.mem_line),
+-             "%llu MB total, %llu MB free", total_kb / 1024, free_kb / 1024);
+-}
+-
+-/* Pull "<key>...: <value>" out of /proc/cpuinfo. */
+-static int cpuinfo_field(const char *buf, const char *key, char *out, size_t n)
+-{
+-    const char *p = strstr(buf, key);
+-    if (!p) return -1;
+-    p = strchr(p, ':');
+-    if (!p) return -1;
+-    p++;
+-    while (*p == ' ' || *p == '\t') p++;
+-    size_t i = 0;
+-    while (*p && *p != '\n' && i < n - 1) out[i++] = *p++;
+-    out[i] = '\0';
+-    return 0;
+-}
+-
+-static void read_cpuinfo(void)
+-{
+-    snprintf(g_st.processor, sizeof(g_st.processor), "(unknown)");
+-    snprintf(g_st.cores, sizeof(g_st.cores), "?");
+-    int fd = open("/proc/cpuinfo", O_RDONLY);
+-    if (fd < 0) return;
+-    char buf[512];
+-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+-    close(fd);
+-    if (n <= 0) return;
+-    buf[n] = '\0';
+-    cpuinfo_field(buf, "model name", g_st.processor, sizeof(g_st.processor));
+-    cpuinfo_field(buf, "cpus", g_st.cores, sizeof(g_st.cores));
+-}
+-
+-static void read_uptime(void)
+-{
+-    snprintf(g_st.uptime_line, sizeof(g_st.uptime_line), "(unknown)");
+-    int fd = open("/proc/uptime", O_RDONLY);
+-    if (fd < 0) return;
+-    char buf[64];
+-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+-    close(fd);
+-    if (n <= 0) return;
+-    buf[n] = '\0';
+-    unsigned long long secs = 0;
+-    const char *p = buf;
+-    while (*p >= '0' && *p <= '9') { secs = secs * 10ULL + (*p - '0'); p++; }
+-
+-    unsigned long long d = secs / 86400, h = (secs % 86400) / 3600,
+-                       m = (secs % 3600) / 60, s = secs % 60;
+-    if (d)
+-        snprintf(g_st.uptime_line, sizeof(g_st.uptime_line),
+-                 "%llud %lluh %llum", d, h, m);
+-    else if (h)
+-        snprintf(g_st.uptime_line, sizeof(g_st.uptime_line),
+-                 "%lluh %llum", h, m);
+-    else if (m)
+-        snprintf(g_st.uptime_line, sizeof(g_st.uptime_line),
+-                 "%llum %llus", m, s);
+-    else
+-        snprintf(g_st.uptime_line, sizeof(g_st.uptime_line), "%llus", s);
+-}
+-
+-static void read_hostname(void)
+-{
+-    struct utsname u;
+-    if (uname(&u) == 0) {
+-        snprintf(g_st.current_hostname, sizeof(g_st.current_hostname),
+-                 "%s", u.nodename);
+-        snprintf(g_st.arch_line, sizeof(g_st.arch_line), "%.23s", u.machine);
+-    } else {
+-        snprintf(g_st.current_hostname, sizeof(g_st.current_hostname), "(unknown)");
+-        snprintf(g_st.arch_line, sizeof(g_st.arch_line), "x86_64");
+-    }
+-}
+-
+-static void read_user(void)
+-{
+-    const char *u = getenv("USER");
+-    if (!u || !*u) u = "root";
+-    snprintf(g_st.user_line, sizeof(g_st.user_line), "%s", u);
+-    snprintf(g_st.uid_line, sizeof(g_st.uid_line), "%u", (unsigned)getuid());
+-}
+-
+-static void read_display(void)
+-{
+-    const char *w = getenv("LUMEN_FB_W");
+-    const char *h = getenv("LUMEN_FB_H");
+-    if (w && h)
+-        snprintf(g_st.display_line, sizeof(g_st.display_line), "%sx%s", w, h);
+-    else
+-        snprintf(g_st.display_line, sizeof(g_st.display_line),
+-                 "%dx%d", g_st.fb_w, g_st.fb_h);
+-}
+-
+-/* Curated fixed-offset timezones. Aegis has no zoneinfo DB, so a zone is just
+- * a UTC offset in minutes applied to the (UTC) wall clock — honest and DST-free. */
+-static const struct { const char *name; int off; } TZONES[] = {
+-    { "UTC-08 Pacific",   -480 },
+-    { "UTC-07 Mountain",  -420 },
+-    { "UTC-06 Central",   -360 },
+-    { "UTC-05 Eastern",   -300 },
+-    { "UTC-04 Atlantic",  -240 },
+-    { "UTC-03 Brasilia",  -180 },
+-    { "UTC+00 London",       0 },
+-    { "UTC+01 Berlin",      60 },
+-    { "UTC+02 Athens",     120 },
+-    { "UTC+03 Moscow",     180 },
+-    { "UTC+05:30 India",   330 },
+-    { "UTC+08 China",      480 },
+-    { "UTC+09 Tokyo",      540 },
+-    { "UTC+10 Sydney",     600 },
+-};
+-static const int N_TZONES = (int)(sizeof(TZONES) / sizeof(TZONES[0]));
+-
+-/* Pointer-speed presets (percent multiplier; 150 = historical 1.5x). */
+-static const struct { const char *name; int pct; } PSPEEDS[] = {
+-    { "Slow", 100 }, { "Normal", 150 }, { "Fast", 250 },
+-};
+-static const int N_PSPEEDS = (int)(sizeof(PSPEEDS) / sizeof(PSPEEDS[0]));
+-
+-static int pspeed_idx(void)
+-{
+-    for (int i = 0; i < N_PSPEEDS; i++)
+-        if (PSPEEDS[i].pct == glyph_theme_pointer_speed()) return i;
+-    return 1;   /* Normal */
+-}
+-
+-/* Terminal font-size presets (cell px → label). */
+-static const struct { int px; const char *name; } FONTS[] = {
+-    { 13, "Small" }, { 16, "Medium" }, { 20, "Large" },
+-};
+-static const int N_FONTS = (int)(sizeof(FONTS) / sizeof(FONTS[0]));
+-
+-static int term_font_idx(void)
+-{
+-    for (int i = 0; i < N_FONTS; i++)
+-        if (FONTS[i].px == glyph_theme_term_font_px()) return i;
+-    return 1;   /* Medium */
+-}
+-
+-/* Terminal scrollback presets (history lines → label). */
+-static const struct { int lines; const char *name; } TERM_SB[] = {
+-    { 500, "500 lines" }, { 2000, "2000 lines" }, { 10000, "10000 lines" },
+-};
+-static const int N_TERM_SB = (int)(sizeof(TERM_SB) / sizeof(TERM_SB[0]));
+-
+-static int term_sb_idx(void)
+-{
+-    for (int i = 0; i < N_TERM_SB; i++)
+-        if (TERM_SB[i].lines == glyph_theme_term_scrollback()) return i;
+-    return 1;   /* 2000 lines */
+-}
+-
+-/* Terminal cursor-style labels, indexed 0 block / 1 beam / 2 underline. */
+-static const char *const TERM_CURSORS[] = { "Block", "Beam", "Underline" };
+-static const int N_TERM_CURSORS = (int)(sizeof(TERM_CURSORS) / sizeof(TERM_CURSORS[0]));
+-
+-static void read_datetime(void)
+-{
+-    /* Apply the timezone offset to UTC, then format as UTC wall time. */
+-    time_t now = time(NULL) + (time_t)glyph_theme_tz_offset() * 60;
+-    struct tm tmv;
+-    if (!gmtime_r(&now, &tmv)) {
+-        snprintf(g_st.time_line, sizeof(g_st.time_line), "--:--:--");
+-        snprintf(g_st.date_line, sizeof(g_st.date_line), "(no clock)");
+-        return;
+-    }
+-    if (glyph_theme_clock24()) {
+-        strftime(g_st.time_line, sizeof(g_st.time_line), "%H:%M:%S", &tmv);
+-    } else {
+-        int h12 = tmv.tm_hour % 12;
+-        if (h12 == 0) h12 = 12;
+-        snprintf(g_st.time_line, sizeof(g_st.time_line), "%d:%02d:%02d %s",
+-                 h12, tmv.tm_min, tmv.tm_sec, tmv.tm_hour < 12 ? "AM" : "PM");
+-    }
+-    strftime(g_st.date_line, sizeof(g_st.date_line), "%A, %B %d, %Y", &tmv);
+-}
+-
+-static void read_mounts(void)
+-{
+-    g_st.n_mounts = 0;
+-    int fd = open("/proc/mounts", O_RDONLY);
+-    if (fd < 0) return;
+-    char buf[1024];
+-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+-    close(fd);
+-    if (n <= 0) return;
+-    buf[n] = '\0';
+-
+-    char *line = buf;
+-    while (line && *line && g_st.n_mounts < MAX_MOUNTS) {
+-        char *nl = strchr(line, '\n');
+-        if (nl) *nl = '\0';
+-        /* fields: device mountpoint fstype total_kb free_kb
+-         * (the kernel's /proc/mounts carries per-mount totals; ramfs lines
+-         *  report "0 0" = size unknown). */
+-        char dev[40] = {0}, mp[40] = {0}, fs[24] = {0};
+-        unsigned long long tot = 0, fr = 0;
+-        int got = sscanf(line, "%39s %39s %23s %llu %llu", dev, mp, fs, &tot, &fr);
+-        if (got >= 2) {
+-            int k = g_st.n_mounts;
+-            snprintf(g_st.mount_mp[k], sizeof(g_st.mount_mp[0]), "%s", mp);
+-            snprintf(g_st.mount_fs[k], sizeof(g_st.mount_fs[0]),
+-                     "%s", fs[0] ? fs : "fs");
+-            g_st.mount_total[k] = (got >= 4) ? tot : 0;
+-            g_st.mount_free[k]  = (got >= 5) ? fr  : 0;
+-            g_st.n_mounts++;
+-        }
+-        line = nl ? nl + 1 : NULL;
+-    }
+-}
+-
+-static void read_net(void)
+-{
+-    g_st.have_net = (syscall(SYS_NETCFG, 1, (long)&g_st.net, 0, 0) == 0);
+-}
+-
+-/* Admin system settings, read from their /etc/aegis config files.
+- * NTP defaults on (missing file = enabled); autologin defaults off. */
+-static void read_admin_state(void)
+-{
+-    g_st.ntp_on = 1;
+-    g_st.autologin_on = 0;
+-
+-    char buf[64];
+-    if (read_first_line("/etc/aegis/ntp", buf, sizeof(buf)) == 0) {
+-        if (buf[0] == 'o' && buf[1] == 'f' && buf[2] == 'f')
+-            g_st.ntp_on = 0;
+-    }
+-    if (read_first_line("/etc/aegis/autologin", buf, sizeof(buf)) == 0)
+-        g_st.autologin_on = (buf[0] != '\0');
+-}
+-
+-/* Extract a "<key> <value>" field (key includes the trailing ':'). */
+-static void smart_field(const char *buf, const char *key, char *out, size_t n)
+-{
+-    out[0] = '\0';
+-    const char *p = strstr(buf, key);
+-    if (!p) return;
+-    p += strlen(key);
+-    while (*p == ' ' || *p == '\t') p++;
+-    size_t i = 0;
+-    while (*p && *p != '\n' && i < n - 1) out[i++] = *p++;
+-    out[i] = '\0';
+-}
+-
+-static void read_smart(void)
+-{
+-    g_st.smart_present = 0;
+-    int fd = open("/proc/smart", O_RDONLY);
+-    if (fd < 0) return;
+-    char buf[256];
+-    ssize_t nb = read(fd, buf, sizeof(buf) - 1);
+-    close(fd);
+-    if (nb <= 0) return;
+-    buf[nb] = '\0';
+-
+-    char dev[16];
+-    smart_field(buf, "device:", dev, sizeof(dev));
+-    if (dev[0] == '\0' || strcmp(dev, "none") == 0)
+-        return;   /* no NVMe controller */
+-
+-    g_st.smart_present = 1;
+-    smart_field(buf, "health:",       g_st.smart_health, sizeof(g_st.smart_health));
+-    smart_field(buf, "temperature:",  g_st.smart_temp,   sizeof(g_st.smart_temp));
+-    smart_field(buf, "spare:",        g_st.smart_spare,  sizeof(g_st.smart_spare));
+-    smart_field(buf, "used:",         g_st.smart_used,   sizeof(g_st.smart_used));
+-    smart_field(buf, "poweronhours:", g_st.smart_poh,    sizeof(g_st.smart_poh));
+-    smart_field(buf, "powercycles:",  g_st.smart_cycles, sizeof(g_st.smart_cycles));
+-}
+-
+-static void fmt_ip(uint32_t addr, char *out, size_t n)
+-{
+-    const uint8_t *b = (const uint8_t *)&addr;
+-    snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+-}
+-
+-/* ── Drawing helpers ────────────────────────────────────────────────────── */
+-
+-static int text_width(int size_px, const char *s)
+-{
+-    if (g_font_ui) return font_text_width(g_font_ui, size_px, s);
+-    return glyph_text_width(s);
+-}
+-
+-static void draw_text_sz(int size_px, int x, int y, const char *s, uint32_t color)
+-{
+-    if (g_font_ui) font_draw_text(&g_st.surf, g_font_ui, size_px, x, y, s, color);
+-    else           draw_text_t(&g_st.surf, x, y, s, color);
+-}
+-
+-static void draw_button(int x, int y, int w, int h, const char *label, uint32_t bg)
+-{
+-    draw_rounded_rect(&g_st.surf, x, y, w, h, R_SM, bg);
+-    int tw = text_width(FS_BODY, label);
+-    draw_text_sz(FS_BODY, x + (w - tw) / 2, y + (h - FS_BODY) / 2 - 1,
+-                 label, THEME_TEXT_ON_ACCENT);
+-}
+-
+-static void draw_dot(int x, int y, int d, uint32_t color)
+-{
+-    draw_rounded_rect(&g_st.surf, x, y, d, d, d / 2, color);
+-}
+-
+-/* An on/off toggle switch (track + knob), iOS/GNOME style. */
+-#define TOG_W      44
+-#define TOG_H      24
+-#define TOG_ROW_H  30
+-
+-static void draw_toggle(int x, int y, int w, int h, int on)
+-{
+-    surface_t *s = &g_st.surf;
+-    draw_rounded_rect(s, x, y, w, h, h / 2,
+-                      on ? THEME_ACCENT : THEME_BORDER_STRONG);
+-    int kd = h - 6;
+-    int kx = on ? x + w - 3 - kd : x + 3;
+-    draw_rounded_rect(s, kx, y + 3, kd, kd, kd / 2, THEME_TEXT_ON_ACCENT);
+-}
+-
+-/* A small square stepper button with a centered glyph ("<"/">"). */
+-static void draw_stepper(int x, int y, int d, const char *glyph)
+-{
+-    draw_rounded_rect(&g_st.surf, x, y, d, d, R_SM, THEME_HOVER);
+-    int gw = text_width(FS_BODY, glyph);
+-    draw_text_sz(FS_BODY, x + (d - gw) / 2, y + (d - FS_BODY) / 2 - 1, glyph,
+-                 THEME_TEXT);
+-}
+-
+-/* A "label .......... [toggle]" row of height TOG_ROW_H. Fills the rect. */
+-static void draw_toggle_row(int cx, int cw, int row_y, const char *label, int on,
+-                            int *tx, int *ty, int *tw, int *th)
+-{
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, row_y + (TOG_ROW_H - FS_BODY) / 2 - 1,
+-                 label, THEME_TEXT);
+-    int x = cx + cw - CARD_PAD - TOG_W;
+-    int y = row_y + (TOG_ROW_H - TOG_H) / 2;
+-    draw_toggle(x, y, TOG_W, TOG_H, on);
+-    *tx = x; *ty = y; *tw = TOG_W; *th = TOG_H;
+-}
+-
+-/* A "label   [<] value [>]" stepper row of height TOG_ROW_H. Fills prev/next. */
+-static void draw_stepper_row(int cx, int cw, int row_y, const char *label,
+-                             const char *value,
+-                             int *px, int *py, int *pw, int *ph,
+-                             int *nx, int *ny, int *nw, int *nh)
+-{
+-    int ty = row_y + (TOG_ROW_H - FS_BODY) / 2 - 1;
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, ty, label, THEME_TEXT);
+-    int sd = 24;
+-    int sy = row_y + (TOG_ROW_H - sd) / 2;
+-    int nextx = cx + cw - CARD_PAD - sd;
+-    int vw = text_width(FS_BODY, value);
+-    int vx = nextx - SP_2 - vw;
+-    int prevx = vx - SP_2 - sd;
+-    draw_stepper(prevx, sy, sd, "<");
+-    draw_text_sz(FS_BODY, vx, ty, value, glyph_glass_muted());
+-    draw_stepper(nextx, sy, sd, ">");
+-    *px = prevx; *py = sy; *pw = sd; *ph = sd;
+-    *nx = nextx; *ny = sy; *nw = sd; *nh = sd;
+-}
+-
+-static int card_h_rows(int n)
+-{
+-    return CARD_HEAD + n * KV_ROW_H + (CARD_PAD - SP_3);
+-}
+-
+-static int draw_card(int x, int y, int w, int h, const char *title)
+-{
+-    draw_rounded_rect(&g_st.surf, x, y, w, h, CARD_R, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD));
+-    draw_text_sz(FS_TITLE, x + CARD_PAD, y + CARD_PAD - 2, title, THEME_TEXT);
+-    return y + CARD_HEAD;
+-}
+-
+-static int draw_kv_row(int card_x, int card_w, int row_y,
+-                       const char *label, const char *value)
+-{
+-    draw_text_sz(FS_BODY, card_x + CARD_PAD, row_y, label, glyph_glass_muted());
+-    int vw = text_width(FS_BODY, value);
+-    draw_text_sz(FS_BODY, card_x + card_w - CARD_PAD - vw, row_y, value,
+-                 THEME_TEXT);
+-    return row_y + KV_ROW_H;
+-}
+-
+-/* A greyed, non-interactive row: label dim, "(Future Development)" faint. */
+-static int draw_future_row(int card_x, int card_w, int row_y, const char *label)
+-{
+-    static const char *fd = "(Future Development)";
+-    draw_text_sz(FS_BODY, card_x + CARD_PAD, row_y, label, glyph_glass_muted());
+-    int vw = text_width(FS_BODY, fd);
+-    draw_text_sz(FS_BODY, card_x + card_w - CARD_PAD - vw, row_y, fd,
+-                 glyph_glass_faint());
+-    return row_y + KV_ROW_H;
+-}
+-
+-/* ── Sidebar ────────────────────────────────────────────────────────────── */
+-
+-static void sidebar_row_rect(int idx, int *x, int *y, int *w, int *h)
+-{
+-    *x = SIDEBAR_PAD;
+-    *y = SIDEBAR_PAD + idx * (ROW_H + ROW_GAP);
+-    *w = SIDEBAR_W - 2 * SIDEBAR_PAD;
+-    *h = ROW_H;
+-}
+-
+-static void draw_sidebar(void)
+-{
+-    surface_t *s = &g_st.surf;
+-    draw_fill_rect(s, 0, 0, SIDEBAR_W, g_st.fb_h, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_RAIL));
+-    draw_fill_rect(s, SIDEBAR_W - 1, 0, 1, g_st.fb_h, THEME_BORDER);
+-
+-    for (int i = 0; i < CAT_COUNT; i++) {
+-        int rx, ry, rw, rh;
+-        sidebar_row_rect(i, &rx, &ry, &rw, &rh);
+-        int sel = (i == g_st.selected);
+-        if (sel)
+-            draw_rounded_rect(s, rx, ry, rw, rh, R_SM, THEME_ACCENT);
+-        uint32_t tc = sel ? THEME_TEXT_ON_ACCENT : THEME_TEXT;
+-        draw_text_sz(FS_BODY, rx + SP_3, ry + (rh - FS_BODY) / 2 - 1,
+-                     CATEGORY_NAMES[i], tc);
+-    }
+-}
+-
+-/* ── Content panes ──────────────────────────────────────────────────────── */
+-
+-static int content_x(void) { return CONTENT_X; }
+-static int content_w(void) { return g_st.fb_w - CONTENT_X - SP_5; }
+-
+-static void render_system(void)
+-{
+-    surface_t *s = &g_st.surf;
+-    int cx = content_x(), cw = content_w();
+-
+-    int cardh = card_h_rows(7);
+-    int y = draw_card(cx, CONTENT_TOP, cw, cardh, "System");
+-    y = draw_kv_row(cx, cw, y, "Edition",      "Community");
+-    y = draw_kv_row(cx, cw, y, "Kernel",       g_st.kernel_version);
+-    y = draw_kv_row(cx, cw, y, "Processor",    g_st.processor);
+-    y = draw_kv_row(cx, cw, y, "Cores",        g_st.cores);
+-    y = draw_kv_row(cx, cw, y, "Memory",       g_st.mem_line);
+-    y = draw_kv_row(cx, cw, y, "Uptime",       g_st.uptime_line);
+-    (void)draw_kv_row(cx, cw, y, "Architecture", g_st.arch_line);
+-
+-    /* Hostname editor. */
+-    int field_h = 34, btn_h = 34;
+-    int host_y = CONTENT_TOP + cardh + SP_4;
+-    int host_card_h = CARD_PAD + FS_TITLE + SP_3 + field_h + SP_3
+-                    + FS_BODY + CARD_PAD;
+-    int hy = draw_card(cx, host_y, cw, host_card_h, "Hostname");
+-
+-    int apply_w = 96;
+-    int field_w = cw - 2 * CARD_PAD - apply_w - SP_3;
+-    int field_x = cx + CARD_PAD;
+-    int apply_x = field_x + field_w + SP_3;
+-
+-    draw_rounded_rect(s, field_x, hy, field_w, field_h, R_SM, THEME_INPUT_BG);
+-    if (g_st.field_focused)
+-        draw_rounded_outline(s, field_x, hy, field_w, field_h, R_SM, 2,
+-                             THEME_ACCENT);
+-    draw_text_sz(FS_BODY, field_x + SP_3, hy + (field_h - FS_BODY) / 2 - 1,
+-                 g_st.edit[0] ? g_st.edit : "hostname",
+-                 g_st.edit[0] ? THEME_TEXT : glyph_glass_faint());
+-    draw_button(apply_x, hy, apply_w, btn_h, "Apply", THEME_ACCENT);
+-
+-    g_st.field_x = field_x; g_st.field_y = hy;
+-    g_st.field_w = field_w; g_st.field_h = field_h;
+-    g_st.apply_x = apply_x; g_st.apply_y = hy;
+-    g_st.apply_w = apply_w; g_st.apply_h = btn_h;
+-
+-    if (g_st.status[0])
+-        draw_text_sz(FS_BODY, field_x, hy + field_h + SP_3, g_st.status,
+-                     g_st.status_color);
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_display(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int cardh = card_h_rows(2);
+-    int y = draw_card(cx, CONTENT_TOP, cw, cardh, "Display");
+-    y = draw_kv_row(cx, cw, y, "Resolution",  g_st.display_line);
+-    (void)draw_kv_row(cx, cw, y, "Color Depth", "32-bit");
+-
+-    int oy = CONTENT_TOP + cardh + SP_4;
+-    int oh = CARD_HEAD + 4 * KV_ROW_H + TOG_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, oy, cw, oh, "Options");
+-    fy = draw_future_row(cx, cw, fy, "Scale");
+-    fy = draw_future_row(cx, cw, fy, "Brightness");
+-
+-    /* Night Light — real warm-cast toggle. */
+-    draw_toggle_row(cx, cw, fy, "Night Light", glyph_theme_night_light(),
+-                    &g_st.nl_x, &g_st.nl_y, &g_st.nl_w, &g_st.nl_h);
+-    fy += TOG_ROW_H;
+-
+-    fy = draw_future_row(cx, cw, fy, "Orientation");
+-    (void)draw_future_row(cx, cw, fy, "Multiple Displays");
+-
+-    g_st.controls_live = 1;
+-}
+-
+-#define SWATCH_SZ  40
+-
+-static void swatch_rect(int i, int *x, int *y, int *w, int *h)
+-{
+-    *x = content_x() + CARD_PAD + i * (SWATCH_SZ + SP_2);
+-    *y = CONTENT_TOP + CARD_PAD + FS_TITLE + SP_3;
+-    *w = SWATCH_SZ;
+-    *h = SWATCH_SZ;
+-}
+-
+-static void render_appearance(void)
+-{
+-    surface_t *s = &g_st.surf;
+-    int cx = content_x(), cw = content_w();
+-    int n = glyph_theme_accent_count();
+-    int cur = glyph_theme_current_accent();
+-
+-    int cardh = CARD_PAD + FS_TITLE + SP_3 + SWATCH_SZ + SP_4 + FS_BODY + CARD_PAD;
+-    (void)draw_card(cx, CONTENT_TOP, cw, cardh, "Accent Color");
+-
+-    for (int i = 0; i < n; i++) {
+-        int sx, sy, sw2, sh2;
+-        swatch_rect(i, &sx, &sy, &sw2, &sh2);
+-        if (i == cur)
+-            draw_rounded_outline(s, sx - 3, sy - 3, sw2 + 6, sh2 + 6,
+-                                 R_SM + 3, 2, THEME_TEXT);
+-        draw_rounded_rect(s, sx, sy, sw2, sh2, R_SM, glyph_theme_accent_color(i));
+-    }
+-
+-    int ty = CONTENT_TOP + CARD_PAD + FS_TITLE + SP_3 + SWATCH_SZ + SP_4;
+-    const char *cur_name = (cur >= 0) ? glyph_theme_accent_name(cur) : "custom";
+-    char line[80];
+-    snprintf(line, sizeof(line), "Accent: %s", cur_name);
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, ty, line, glyph_glass_muted());
+-
+-    int oy = CONTENT_TOP + cardh + SP_4;
+-    int oh = CARD_HEAD + 3 * TOG_ROW_H + KV_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, oy, cw, oh, "Theme");
+-
+-    /* Light Mode toggle. */
+-    draw_toggle_row(cx, cw, fy, "Light Mode", glyph_theme_light(),
+-                    &g_st.lm_x, &g_st.lm_y, &g_st.lm_w, &g_st.lm_h);
+-    fy += TOG_ROW_H;
+-
+-    /* Wallpaper stepper. */
+-    int wi = glyph_theme_wallpaper();
+-    draw_stepper_row(cx, cw, fy, "Wallpaper", glyph_theme_wallpaper_name(wi),
+-                     &g_st.wpp_x, &g_st.wpp_y, &g_st.wpp_w, &g_st.wpp_h,
+-                     &g_st.wpn_x, &g_st.wpn_y, &g_st.wpn_w, &g_st.wpn_h);
+-    fy += TOG_ROW_H;
+-
+-    fy = draw_future_row(cx, cw, fy, "Font Size");
+-
+-    /* Animations toggle. */
+-    draw_toggle_row(cx, cw, fy, "Animations", glyph_theme_animations(),
+-                    &g_st.anim_x, &g_st.anim_y, &g_st.anim_w, &g_st.anim_h);
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_sound(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int oh = card_h_rows(3);
+-    int y = draw_card(cx, CONTENT_TOP, cw, oh, "Output");
+-    y = draw_future_row(cx, cw, y, "Output Device");
+-    y = draw_future_row(cx, cw, y, "Volume");
+-    (void)draw_future_row(cx, cw, y, "Balance");
+-
+-    int iy = CONTENT_TOP + oh + SP_4;
+-    int ih = card_h_rows(2);
+-    int fy = draw_card(cx, iy, cw, ih, "Input");
+-    fy = draw_future_row(cx, cw, fy, "Microphone");
+-    (void)draw_future_row(cx, cw, fy, "Input Volume");
+-}
+-
+-static void render_network(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int connected = g_st.have_net && g_st.net.ip != 0;
+-    int btn_h = 34, btn_w = 210;
+-
+-    int cardh = CARD_HEAD + 3 * KV_ROW_H + SP_2 + btn_h + (CARD_PAD - SP_3);
+-    int y = draw_card(cx, CONTENT_TOP, cw, cardh, "Network");
+-
+-    /* Status row with a colored dot. */
+-    const char *sv = connected ? "Connected" : "Not connected";
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, y, "Status", glyph_glass_muted());
+-    int vw = text_width(FS_BODY, sv);
+-    int total = 10 + SP_2 + vw;
+-    int sx = cx + cw - CARD_PAD - total;
+-    draw_dot(sx, y + 1, 10, connected ? THEME_OK : glyph_glass_faint());
+-    draw_text_sz(FS_BODY, sx + 10 + SP_2, y, sv, THEME_TEXT);
+-    y += KV_ROW_H;
+-
+-    char ip[20] = "—", gw[20] = "—";
+-    if (connected) {
+-        fmt_ip(g_st.net.ip, ip, sizeof(ip));
+-        fmt_ip(g_st.net.gateway, gw, sizeof(gw));
+-    }
+-    y = draw_kv_row(cx, cw, y, "IPv4", ip);
+-    y = draw_kv_row(cx, cw, y, "Gateway", gw);
+-
+-    int by = y + SP_1;
+-    draw_button(cx + CARD_PAD, by, btn_w, btn_h, "Open Network Manager",
+-                THEME_ACCENT);
+-    g_st.netman_x = cx + CARD_PAD; g_st.netman_y = by;
+-    g_st.netman_w = btn_w;         g_st.netman_h = btn_h;
+-
+-    int oy = CONTENT_TOP + cardh + SP_4;
+-    int oh = card_h_rows(4);
+-    int fy = draw_card(cx, oy, cw, oh, "Connections");
+-    fy = draw_future_row(cx, cw, fy, "Wi-Fi");
+-    fy = draw_future_row(cx, cw, fy, "VPN");
+-    fy = draw_future_row(cx, cw, fy, "Proxy");
+-    (void)draw_future_row(cx, cw, fy, "Firewall");
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_datetime(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int cardh = card_h_rows(2);
+-    int y = draw_card(cx, CONTENT_TOP, cw, cardh, "Date & Time");
+-    y = draw_kv_row(cx, cw, y, "Time", g_st.time_line);
+-    (void)draw_kv_row(cx, cw, y, "Date", g_st.date_line);
+-
+-    /* Format & zone — all real controls now. */
+-    int oy = CONTENT_TOP + cardh + SP_4;
+-    int oh = CARD_HEAD + 3 * TOG_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, oy, cw, oh, "Format & Zone");
+-
+-    /* 24-Hour Time toggle. */
+-    int on = glyph_theme_clock24();
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, fy + (TOG_ROW_H - FS_BODY) / 2 - 1,
+-                 "24-Hour Time", THEME_TEXT);
+-    int tgx = cx + cw - CARD_PAD - TOG_W;
+-    int tgy = fy + (TOG_ROW_H - TOG_H) / 2;
+-    draw_toggle(tgx, tgy, TOG_W, TOG_H, on);
+-    g_st.clk_x = tgx; g_st.clk_y = tgy; g_st.clk_w = TOG_W; g_st.clk_h = TOG_H;
+-    fy += TOG_ROW_H;
+-
+-    /* Time Zone stepper:  [<]  Zone Name  [>]  */
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, fy + (TOG_ROW_H - FS_BODY) / 2 - 1,
+-                 "Time Zone", THEME_TEXT);
+-    const char *zn = (g_st.tz_idx >= 0 && g_st.tz_idx < N_TZONES)
+-                   ? TZONES[g_st.tz_idx].name : "UTC";
+-    int sd = 24;                        /* stepper button size */
+-    int sy = fy + (TOG_ROW_H - sd) / 2;
+-    int nextx = cx + cw - CARD_PAD - sd;
+-    int znw = text_width(FS_BODY, zn);
+-    int znx = nextx - SP_2 - znw;
+-    int prevx = znx - SP_2 - sd;
+-    draw_stepper(prevx, sy, sd, "<");
+-    draw_text_sz(FS_BODY, znx, fy + (TOG_ROW_H - FS_BODY) / 2 - 1, zn, glyph_glass_muted());
+-    draw_stepper(nextx, sy, sd, ">");
+-    g_st.tzp_x = prevx; g_st.tzp_y = sy; g_st.tzp_w = sd; g_st.tzp_h = sd;
+-    g_st.tzn_x = nextx; g_st.tzn_y = sy; g_st.tzn_w = sd; g_st.tzn_h = sd;
+-    fy += TOG_ROW_H;
+-
+-    /* Set Automatically (NTP) — real toggle (admin/root only). */
+-    draw_toggle_row(cx, cw, fy, "Set Automatically", g_st.ntp_on,
+-                    &g_st.ntpt_x, &g_st.ntpt_y, &g_st.ntpt_w, &g_st.ntpt_h);
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_input(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int kh = card_h_rows(3);
+-    int y = draw_card(cx, CONTENT_TOP, cw, kh, "Keyboard");
+-    y = draw_future_row(cx, cw, y, "Layout");
+-    y = draw_future_row(cx, cw, y, "Repeat Delay");
+-    (void)draw_future_row(cx, cw, y, "Repeat Rate");
+-
+-    int my = CONTENT_TOP + kh + SP_4;
+-    int mh = CARD_HEAD + 2 * TOG_ROW_H + KV_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, my, cw, mh, "Mouse");
+-
+-    /* Pointer Speed — real stepper (Slow / Normal / Fast). */
+-    draw_stepper_row(cx, cw, fy, "Pointer Speed", PSPEEDS[pspeed_idx()].name,
+-                     &g_st.psp_x, &g_st.psp_y, &g_st.psp_w, &g_st.psp_h,
+-                     &g_st.psn_x, &g_st.psn_y, &g_st.psn_w, &g_st.psn_h);
+-    fy += TOG_ROW_H;
+-
+-    /* Natural Scrolling — real toggle. */
+-    draw_toggle_row(cx, cw, fy, "Natural Scrolling", glyph_theme_natural_scroll(),
+-                    &g_st.nat_x, &g_st.nat_y, &g_st.nat_w, &g_st.nat_h);
+-    fy += TOG_ROW_H;
+-
+-    (void)draw_future_row(cx, cw, fy, "Tap to Click");
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_terminal(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-
+-    /* Title + 4 stepper rows + 1 toggle row. */
+-    int th = CARD_HEAD + 5 * TOG_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, CONTENT_TOP, cw, th, "Terminal");
+-
+-    /* Color Scheme stepper. */
+-    int scheme = glyph_theme_term_scheme();
+-    draw_stepper_row(cx, cw, fy, "Color Scheme", glyph_term_theme_name(scheme),
+-                     &g_st.term_scheme_prev_x, &g_st.term_scheme_prev_y,
+-                     &g_st.term_scheme_prev_w, &g_st.term_scheme_prev_h,
+-                     &g_st.term_scheme_next_x, &g_st.term_scheme_next_y,
+-                     &g_st.term_scheme_next_w, &g_st.term_scheme_next_h);
+-    fy += TOG_ROW_H;
+-
+-    /* Font Size stepper. */
+-    draw_stepper_row(cx, cw, fy, "Font Size", FONTS[term_font_idx()].name,
+-                     &g_st.term_font_prev_x, &g_st.term_font_prev_y,
+-                     &g_st.term_font_prev_w, &g_st.term_font_prev_h,
+-                     &g_st.term_font_next_x, &g_st.term_font_next_y,
+-                     &g_st.term_font_next_w, &g_st.term_font_next_h);
+-    fy += TOG_ROW_H;
+-
+-    /* Cursor stepper. */
+-    int cur = glyph_theme_term_cursor();
+-    if (cur < 0 || cur >= N_TERM_CURSORS) cur = 0;
+-    draw_stepper_row(cx, cw, fy, "Cursor", TERM_CURSORS[cur],
+-                     &g_st.term_cursor_prev_x, &g_st.term_cursor_prev_y,
+-                     &g_st.term_cursor_prev_w, &g_st.term_cursor_prev_h,
+-                     &g_st.term_cursor_next_x, &g_st.term_cursor_next_y,
+-                     &g_st.term_cursor_next_w, &g_st.term_cursor_next_h);
+-    fy += TOG_ROW_H;
+-
+-    /* Cursor Blink toggle. */
+-    draw_toggle_row(cx, cw, fy, "Cursor Blink", glyph_theme_term_blink(),
+-                    &g_st.term_blink_x, &g_st.term_blink_y,
+-                    &g_st.term_blink_w, &g_st.term_blink_h);
+-    fy += TOG_ROW_H;
+-
+-    /* Scrollback stepper. */
+-    draw_stepper_row(cx, cw, fy, "Scrollback", TERM_SB[term_sb_idx()].name,
+-                     &g_st.term_sb_prev_x, &g_st.term_sb_prev_y,
+-                     &g_st.term_sb_prev_w, &g_st.term_sb_prev_h,
+-                     &g_st.term_sb_next_x, &g_st.term_sb_next_y,
+-                     &g_st.term_sb_next_w, &g_st.term_sb_next_h);
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_users(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int cardh = card_h_rows(3);
+-    int y = draw_card(cx, CONTENT_TOP, cw, cardh, "Current User");
+-    y = draw_kv_row(cx, cw, y, "Username", g_st.user_line);
+-    y = draw_kv_row(cx, cw, y, "User ID",  g_st.uid_line);
+-    (void)draw_kv_row(cx, cw, y, "Hostname", g_st.current_hostname);
+-
+-    int oy = CONTENT_TOP + cardh + SP_4;
+-    int oh = CARD_HEAD + 3 * KV_ROW_H + TOG_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, oy, cw, oh, "Management");
+-    fy = draw_future_row(cx, cw, fy, "Change Password");
+-    fy = draw_future_row(cx, cw, fy, "Add User");
+-
+-    /* Automatic Login — real toggle (admin/root only). */
+-    draw_toggle_row(cx, cw, fy, "Automatic Login", g_st.autologin_on,
+-                    &g_st.al_x, &g_st.al_y, &g_st.al_w, &g_st.al_h);
+-    fy += TOG_ROW_H;
+-
+-    (void)draw_future_row(cx, cw, fy, "Groups");
+-
+-    g_st.controls_live = 1;
+-}
+-
+-/* Human-readable kB → "12 KB" / "48 MB" / "1.4 GB". */
+-static void fmt_size(uint64_t kb, char *out, size_t n)
+-{
+-    if (kb >= 1024ULL * 1024ULL) {
+-        uint64_t gb = kb / (1024ULL * 1024ULL);
+-        uint64_t frac = ((kb % (1024ULL * 1024ULL)) * 10ULL) / (1024ULL * 1024ULL);
+-        snprintf(out, n, "%llu.%llu GB",
+-                 (unsigned long long)gb, (unsigned long long)frac);
+-    } else if (kb >= 1024ULL) {
+-        snprintf(out, n, "%llu MB", (unsigned long long)(kb / 1024ULL));
+-    } else {
+-        snprintf(out, n, "%llu KB", (unsigned long long)kb);
+-    }
+-}
+-
+-/* One mounted-filesystem row: "<mountpoint> <fs>" + "used / total" + a
+- * usage bar tinted by fill level. Returns the next row's y. */
+-#define MNT_BAR_H  8
+-#define MNT_ROW_H  (FS_BODY + SP_1 + MNT_BAR_H + SP_3)
+-
+-static int draw_mount_row(int cx, int cw, int rowy, int i)
+-{
+-    surface_t *s = &g_st.surf;
+-    int bar_x = cx + CARD_PAD;
+-    int bar_w = cw - 2 * CARD_PAD;
+-    int bar_y = rowy + FS_BODY + SP_1;
+-
+-    /* Mountpoint + dim fstype caption. */
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, rowy, g_st.mount_mp[i], THEME_TEXT);
+-    int mpw = text_width(FS_BODY, g_st.mount_mp[i]);
+-    draw_text_sz(TYPE_CAPTION, cx + CARD_PAD + mpw + SP_2, rowy + 2,
+-                 g_st.mount_fs[i], glyph_glass_faint());
+-
+-    uint64_t tot = g_st.mount_total[i];
+-    if (tot == 0) {
+-        /* Size not reported (ramfs): faint flat track, "—" value. */
+-        const char *na = "size not reported";
+-        int rw = text_width(FS_BODY, na);
+-        draw_text_sz(FS_BODY, cx + cw - CARD_PAD - rw, rowy, na, glyph_glass_faint());
+-        draw_rounded_rect(s, bar_x, bar_y, bar_w, MNT_BAR_H, MNT_BAR_H / 2,
+-                          THEME_INPUT_BG);
+-        return rowy + MNT_ROW_H;
+-    }
+-
+-    uint64_t used = (g_st.mount_free[i] <= tot) ? tot - g_st.mount_free[i] : 0;
+-    int pct = (int)((used * 100ULL) / tot);
+-
+-    char us[24], ts[24], rs[56];
+-    fmt_size(used, us, sizeof(us));
+-    fmt_size(tot, ts, sizeof(ts));
+-    snprintf(rs, sizeof(rs), "%s / %s  (%d%%)", us, ts, pct);
+-    int rw = text_width(FS_BODY, rs);
+-    draw_text_sz(FS_BODY, cx + cw - CARD_PAD - rw, rowy, rs, glyph_glass_muted());
+-
+-    /* Track + fill (green < 70%, amber < 90%, red otherwise). */
+-    draw_rounded_rect(s, bar_x, bar_y, bar_w, MNT_BAR_H, MNT_BAR_H / 2,
+-                      THEME_INPUT_BG);
+-    int fillw = (int)(((uint64_t)bar_w * used) / tot);
+-    if (fillw < MNT_BAR_H) fillw = MNT_BAR_H;     /* keep a sliver visible */
+-    if (fillw > bar_w)     fillw = bar_w;
+-    uint32_t col = (pct >= 90) ? THEME_ERROR : (pct >= 70) ? THEME_WARN : THEME_OK;
+-    draw_rounded_rect(s, bar_x, bar_y, fillw, MNT_BAR_H, MNT_BAR_H / 2, col);
+-
+-    return rowy + MNT_ROW_H;
+-}
+-
+-static void render_storage(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-    int n = g_st.n_mounts > 0 ? g_st.n_mounts : 1;
+-    int cardh = CARD_HEAD + n * MNT_ROW_H + (CARD_PAD - SP_3);
+-    int y = draw_card(cx, CONTENT_TOP, cw, cardh, "Mounted Filesystems");
+-
+-    if (g_st.n_mounts == 0) {
+-        (void)draw_kv_row(cx, cw, y, "Mounts", "none");
+-    } else {
+-        for (int i = 0; i < g_st.n_mounts; i++)
+-            y = draw_mount_row(cx, cw, y, i);
+-    }
+-
+-    int oy = CONTENT_TOP + cardh + SP_4;
+-    if (g_st.smart_present) {
+-        /* Real SMART/health from /proc/smart (NVMe Get Log Page). */
+-        int oh = card_h_rows(7);
+-        int fy = draw_card(cx, oy, cw, oh, "Drive Health (SMART)");
+-
+-        /* Health row with a status-colored value. */
+-        draw_text_sz(FS_BODY, cx + CARD_PAD, fy, "Health", glyph_glass_muted());
+-        uint32_t hc = (strcmp(g_st.smart_health, "OK") == 0) ? THEME_OK : THEME_WARN;
+-        int hw = text_width(FS_BODY, g_st.smart_health);
+-        draw_text_sz(FS_BODY, cx + cw - CARD_PAD - hw, fy, g_st.smart_health, hc);
+-        fy += KV_ROW_H;
+-
+-        char tmp[24];
+-        snprintf(tmp, sizeof(tmp), "%s \xc2\xb0" "C", g_st.smart_temp);
+-        fy = draw_kv_row(cx, cw, fy, "Temperature", tmp);
+-        snprintf(tmp, sizeof(tmp), "%s%%", g_st.smart_used);
+-        fy = draw_kv_row(cx, cw, fy, "Endurance Used", tmp);
+-        snprintf(tmp, sizeof(tmp), "%s%%", g_st.smart_spare);
+-        fy = draw_kv_row(cx, cw, fy, "Available Spare", tmp);
+-        fy = draw_kv_row(cx, cw, fy, "Power-On Hours", g_st.smart_poh);
+-        fy = draw_kv_row(cx, cw, fy, "Power Cycles", g_st.smart_cycles);
+-        (void)draw_future_row(cx, cw, fy, "Filesystem Check");
+-    } else {
+-        int oh = card_h_rows(2);
+-        int fy = draw_card(cx, oy, cw, oh, "Disks");
+-        (void)draw_kv_row(cx, cw, fy, "SMART", "No NVMe device");
+-        fy += KV_ROW_H;
+-        (void)draw_future_row(cx, cw, fy, "Filesystem Check");
+-    }
+-}
+-
+-static void render_power(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-
+-    int pwr_card_h = CARD_PAD + FS_TITLE + SP_3 + 40 + SP_3 + FS_BODY + CARD_PAD;
+-    int cy = draw_card(cx, CONTENT_TOP, cw, pwr_card_h, "Power");
+-
+-    int pbtn_w = 140, pbtn_h = 40;
+-    int restart_x  = cx + CARD_PAD;
+-    int poweroff_x = restart_x + pbtn_w + SP_4;
+-
+-    draw_button(restart_x, cy, pbtn_w, pbtn_h, "Restart", THEME_ACCENT);
+-    draw_button(poweroff_x, cy, pbtn_w, pbtn_h, "Power Off", THEME_ERROR);
+-
+-    g_st.restart_x = restart_x; g_st.restart_y = cy;
+-    g_st.restart_w = pbtn_w;    g_st.restart_h = pbtn_h;
+-    g_st.poweroff_x = poweroff_x; g_st.poweroff_y = cy;
+-    g_st.poweroff_w = pbtn_w;     g_st.poweroff_h = pbtn_h;
+-
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, cy + pbtn_h + SP_3,
+-                 "Restart or power off the system.", glyph_glass_muted());
+-
+-    int oy = CONTENT_TOP + pwr_card_h + SP_4;
+-    int oh = card_h_rows(4);
+-    int fy = draw_card(cx, oy, cw, oh, "Energy");
+-    fy = draw_future_row(cx, cw, fy, "Sleep");
+-    fy = draw_future_row(cx, cw, fy, "Battery");
+-    fy = draw_future_row(cx, cw, fy, "Automatic Suspend");
+-    (void)draw_future_row(cx, cw, fy, "Power Button Behavior");
+-
+-    g_st.controls_live = 1;
+-}
+-
+-/* A capability chip. Admin-tier caps (sensitive: POWER/SETUID/DISK_ADMIN/...)
+- * render as a filled amber pill; service-tier caps as a subtle outline. */
+-#define CHIP_H   (TYPE_CAPTION + SP_2)   /* 20 */
+-
+-static int chip_width(const char *cap)
+-{
+-    return text_width(TYPE_CAPTION, cap) + 2 * SP_2;
+-}
+-
+-static void draw_chip(int x, int y, const char *cap, int admin)
+-{
+-    surface_t *s = &g_st.surf;
+-    int w = chip_width(cap);
+-    int ty = y + (CHIP_H - TYPE_CAPTION) / 2 - 1;
+-    if (admin) {
+-        draw_rounded_rect(s, x, y, w, CHIP_H, R_SM, THEME_WARN);
+-        draw_text_sz(TYPE_CAPTION, x + SP_2, ty, cap, THEME_BG);
+-    } else {
+-        draw_rounded_outline(s, x, y, w, CHIP_H, R_SM, 1, THEME_BORDER_STRONG);
+-        draw_text_sz(TYPE_CAPTION, x + SP_2, ty, cap, glyph_glass_muted());
+-    }
+-}
+-
+-#define APP_ROW_H  28
+-
+-static void render_privacy(void)
+-{
+-    int cx = content_x(), cw = content_w();
+-
+-    /* Security model — the always-on facts. */
+-    int smh = card_h_rows(2);
+-    int y = draw_card(cx, CONTENT_TOP, cw, smh, "Security Model");
+-    y = draw_kv_row(cx, cw, y, "Authority",    "Capability-based");
+-    (void)draw_kv_row(cx, cw, y, "Ambient Root", "None");
+-
+-    /* App Permissions — live capability inspector. */
+-    int ay = CONTENT_TOP + smh + SP_4;
+-    int n = g_n_perms;
+-    int caph = CARD_HEAD + (FS_BODY + SP_2) + n * APP_ROW_H + (CARD_PAD - SP_3);
+-    int ry = draw_card(cx, ay, cw, caph, "App Permissions");
+-
+-    draw_text_sz(TYPE_CAPTION, cx + CARD_PAD, ry,
+-                 "Capabilities each app is granted at launch", glyph_glass_muted());
+-    ry += FS_BODY + SP_2;
+-
+-    for (int i = 0; i < n; i++) {
+-        app_perm_t *p = &g_perms[i];
+-        int rowy = ry + i * APP_ROW_H;
+-
+-        draw_text_sz(FS_BODY, cx + CARD_PAD,
+-                     rowy + (APP_ROW_H - FS_BODY) / 2 - 1, p->name, THEME_TEXT);
+-
+-        if (p->n_caps == 0) {
+-            const char *bl = "baseline";
+-            int blw = text_width(TYPE_CAPTION, bl);
+-            draw_text_sz(TYPE_CAPTION, cx + cw - CARD_PAD - blw,
+-                         rowy + (APP_ROW_H - TYPE_CAPTION) / 2 - 1, bl,
+-                         glyph_glass_faint());
+-        } else {
+-            int chy = rowy + (APP_ROW_H - CHIP_H) / 2;
+-            int chx = cx + cw - CARD_PAD;
+-            for (int c = p->n_caps - 1; c >= 0; c--) {
+-                chx -= chip_width(p->caps[c]);
+-                draw_chip(chx, chy, p->caps[c], p->admin);
+-                chx -= SP_2;
++static void search(void)
++{
++    app.found = app.choice = 0;
++    for (int i=0; i<PAGE_COUNT; ++i) {
++        app.target[i] = 0;
++        app.label[i] = "";
++        for (size_t j=0; *app.query && j<sizeof(links)/sizeof(links[0]); ++j) {
++            if (links[j].page == i && (glyph_name_matches(links[j].label,app.query) ||
++                                       glyph_name_matches(links[j].aliases,app.query))) {
++                app.target[i] = links[j].id;
++                app.label[i] = links[j].label;
++                break;
+             }
+         }
+-    }
+-
+-    /* Screen lock (real action) + one future row. */
+-    int oy = ay + caph + SP_4;
+-    int btn_h = 30, btn_w = 120;
+-    int oh = CARD_HEAD + (btn_h + SP_3) + KV_ROW_H + (CARD_PAD - SP_3);
+-    int fy = draw_card(cx, oy, cw, oh, "More");
+-
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, fy + (btn_h - FS_BODY) / 2 - 1,
+-                 "Screen Lock", THEME_TEXT);
+-    int bx = cx + cw - CARD_PAD - btn_w;
+-    draw_button(bx, fy, btn_w, btn_h, "Lock Screen", THEME_ACCENT);
+-    g_st.lock_x = bx; g_st.lock_y = fy; g_st.lock_w = btn_w; g_st.lock_h = btn_h;
+-    fy += btn_h + SP_3;
+-
+-    (void)draw_future_row(cx, cw, fy, "Camera & Microphone");
+-
+-    g_st.controls_live = 1;
+-}
+-
+-static void render_about(void)
+-{
+-    surface_t *s = &g_st.surf;
+-    int cx = content_x(), cw = content_w();
+-
+-    int cardh = CARD_PAD + FS_DISPLAY + SP_2 + FS_BODY + SP_4
+-              + 4 * KV_ROW_H + (CARD_PAD - SP_3);
+-    draw_rounded_rect(s, cx, CONTENT_TOP, cw, cardh, CARD_R, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD));
+-
+-    int y = CONTENT_TOP + CARD_PAD;
+-    draw_text_sz(FS_DISPLAY, cx + CARD_PAD, y, "LoricaOS", THEME_TEXT);
+-    y += FS_DISPLAY + SP_2;
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, y,
+-                 "A capability-based POSIX kernel.", glyph_glass_muted());
+-    y += FS_BODY + SP_4;
+-
+-    y = draw_kv_row(cx, cw, y, "Version",   g_st.kernel_version);
+-    y = draw_kv_row(cx, cw, y, "Processor", g_st.processor);
+-    y = draw_kv_row(cx, cw, y, "Memory",    g_st.mem_line);
+-    (void)draw_kv_row(cx, cw, y, "Uptime",  g_st.uptime_line);
+-
+-    int ty = CONTENT_TOP + cardh + SP_4;
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, ty,
+-                 "No ambient authority. Forever vigilant.", glyph_glass_faint());
+-}
+-
+-/* ── Render ─────────────────────────────────────────────────────────────── */
+-
+-static void render(void)
+-{
+-    if (!g_st.dirty) return;
+-    g_st.dirty = 0;
+-
+-    surface_t *s = &g_st.surf;
+-    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+-
+-    g_st.controls_live = 0;
+-    g_st.field_w = g_st.apply_w = g_st.restart_w = g_st.poweroff_w =
+-        g_st.netman_w = g_st.anim_w = g_st.clk_w = g_st.tzp_w = g_st.tzn_w =
+-        g_st.nat_w = g_st.lock_w = g_st.lm_w = g_st.wpp_w = g_st.wpn_w =
+-        g_st.nl_w = g_st.psp_w = g_st.psn_w = g_st.ntpt_w = g_st.al_w = 0;
+-
+-    switch (g_st.selected) {
+-    case CAT_SYSTEM:     render_system();     break;
+-    case CAT_DISPLAY:    render_display();    break;
+-    case CAT_APPEARANCE: render_appearance(); break;
+-    case CAT_SOUND:      render_sound();      break;
+-    case CAT_NETWORK:    render_network();    break;
+-    case CAT_DATETIME:   render_datetime();   break;
+-    case CAT_INPUT:      render_input();      break;
+-    case CAT_USERS:      render_users();      break;
+-    case CAT_STORAGE:    render_storage();    break;
+-    case CAT_POWER:      render_power();      break;
+-    case CAT_PRIVACY:    render_privacy();    break;
+-    case CAT_TERMINAL:   render_terminal();   break;
+-    case CAT_ABOUT:      render_about();      break;
+-    }
+-
+-    draw_sidebar();
+-    lumen_window_present(g_st.lwin);
+-}
+-
+-/* ── Actions ────────────────────────────────────────────────────────────── */
+-
+-static void select_category(int cat)
+-{
+-    if (cat < 0) cat = CAT_COUNT - 1;
+-    if (cat >= CAT_COUNT) cat = 0;
+-    if (cat == g_st.selected) return;
+-    g_st.selected = cat;
+-    g_st.field_focused = 0;
+-    g_st.status[0] = '\0';
+-
+-    /* Refresh the live readers a pane depends on when entering it. */
+-    if (cat == CAT_DATETIME) read_datetime();
+-    if (cat == CAT_NETWORK)  read_net();
+-    if (cat == CAT_STORAGE)  { read_mounts(); read_smart(); }
+-    if (cat == CAT_DATETIME || cat == CAT_USERS) read_admin_state();
+-    if (cat == CAT_SYSTEM || cat == CAT_ABOUT) { read_uptime(); read_meminfo(); }
+-
+-    g_st.dirty = 1;
+-}
+-
+-static void apply_hostname(void)
+-{
+-    size_t len = strlen(g_st.edit);
+-    if (len == 0) {
+-        snprintf(g_st.status, sizeof(g_st.status), "hostname cannot be empty");
+-        g_st.status_color = THEME_ERROR;
+-        g_st.dirty = 1;
+-        return;
+-    }
+-
+-    long rc = syscall(SYS_SETHOSTNAME, g_st.edit, (long)len);
+-    if (rc != 0) {
+-        if (errno == EPERM)
+-            snprintf(g_st.status, sizeof(g_st.status), "permission denied");
+-        else
+-            snprintf(g_st.status, sizeof(g_st.status), "set failed (%d)", errno);
+-        g_st.status_color = THEME_ERROR;
+-        dprintf(2, "[SETTINGS] sethostname failed errno=%d\n", errno);
++        if (app.target[i] || glyph_name_matches(pages[i].name,app.query) || glyph_name_matches(pages[i].keywords,app.query))
++            app.matches[app.found++] = i;
++    }
++    app.ui.focus = FIND;
++    app.ui.hover = app.ui.pressed = 0;
++    app.dirty = 1;
++}
++
++void navigate(int page)
++{
++    if (page < 0 || page >= PAGE_COUNT) return;
++    app.page = page;
++    app.first = app.confirm = app.clicked = app.dragging = 0;
++    app.last_click = 0;
++    app.query[0] = 0;
++    search();
++    app.ui.focus = NAV+page;
++    status("",0);
++    inspect(page);
++    if (page == SYSTEM) strcpy(app.edit,app.info.hostname);
++    dprintf(2,"[SETTINGS] page=%s\n",pages[page].name);
++}
++
++static void result(int index)
++{
++    if (index < 0 || index >= app.found) return;
++    int page = app.matches[index], target = app.target[page];
++    navigate(page);
++    if (!target) return;
++    if (target == GLASS) target += g_glyph_theme.glass;
++    if (target == STYLE) target += glyph_theme_light();
++    if (target == ACCENT) target += glyph_theme_current_accent();
++    app.ui.focus = target;
++    app.keyboard = 1;
++}
++
++int list_count(void)
++{
++    return app.page == STORAGE ? app.info.disks : app.page == ACCESS ? app.info.count : 0;
++}
++
++static void turn(int dir)
++{
++    int first = app.first + dir*ROWS;
++    if (first < 0 || first >= list_count()) return;
++    app.first = first;
++    app.ui.focus = first+ROWS < list_count() ? NEXT : PREVIOUS;
++    app.ui.pressed = 0;
++    app.dirty = 1;
++}
++
++static void request(const char *name)
++{
++    if (lumen_invoke(app.win->fd,name) < 0) status("Desktop request failed",1);
++}
++
++static void preference(int id)
++{
++    /* Merge a second window's last save before editing one preference. */
++    glyph_theme_load();
++    glyph_theme_t old = g_glyph_theme;
++    glyph_theme_t *t = &g_glyph_theme;
++    static const int speed[] = {100,150,250};
++    static const int interval[] = {600,400,250};
++    static const int fonts[] = {13,16,20};
++    static const int history[] = {500,2000,10000};
++    if (id >= STYLE && id < STYLE+2) glyph_theme_set_light(id-STYLE);
++    else if (id >= GLASS && id < GLASS+3) t->glass = id-GLASS;
++    else if (id >= ACCENT && id < ACCENT+glyph_theme_accent_count()) glyph_theme_set_accent(id-ACCENT);
++    else if (id >= WALL && id < WALL+glyph_theme_wallpaper_count()) {
++        glyph_theme_set_wallpaper(id-WALL);
++        t->picture[0] = 0;
++    }
++    else if (id >= SPEED && id < SPEED+3) glyph_theme_set_pointer_speed(speed[id-SPEED]);
++    else if (id >= INTERVAL && id < INTERVAL+3) t->double_click_ms = interval[id-INTERVAL];
++    else if (id >= FONT && id < FONT+3) glyph_theme_set_term_font_px(fonts[id-FONT]);
++    else if (id >= HISTORY && id < HISTORY+3) glyph_theme_set_term_scrollback(history[id-HISTORY]);
++    else if (id >= CURSOR && id < CURSOR+3) glyph_theme_set_term_cursor(id-CURSOR);
++    else if (id >= SCHEME && id < SCHEME+glyph_term_theme_count()) glyph_theme_set_term_scheme(id-SCHEME);
++    else switch (id) {
++    case NIGHT: glyph_theme_set_night_light(!old.night_light); break;
++    case LIFT: t->dock_lift ^= 1; break;
++    case MOTION: glyph_theme_set_animations(!old.animations); break;
++    case NATURAL: glyph_theme_set_natural_scroll(!old.natural_scroll); break;
++    case BLINK: glyph_theme_set_term_blink(!old.term_blink); break;
++    case CLOCK24: glyph_theme_set_clock24(!old.clock_24h); break;
++    case SECONDS: t->clock_seconds ^= 1; break;
++    case DATE: t->clock_date ^= 1; break;
++    case BANNERS: t->wifi_banners ^= 1; break;
++    case BADGE: t->notification_badge ^= 1; break;
++    case VOLUME: t->media_volume = app.volume; break;
++    case QUIETER: t->media_volume = old.media_volume < 5 ? 0 : old.media_volume-5; break;
++    case LOUDER: t->media_volume = old.media_volume > 95 ? 100 : old.media_volume+5; break;
++    case CHOOSE:
++        glyph_theme_set_wallpaper(0);
++        strcpy(t->picture,app.chooser.result);
++        break;
++    case ZONE_UP: case ZONE_DOWN: {
++        int offset = old.tz_offset_min + (id == ZONE_UP ? 15 : -15);
++        glyph_theme_set_tz_offset(offset > 840 ? 840 : offset < -720 ? -720 : offset);
++        break;
++    }
++    case RESET:
++        glyph_theme_set_light(0);
++        glyph_theme_set_wallpaper(0);
++        t->picture[0] = 0;
++        glyph_theme_set_accent(1);
++        t->glass = GLYPH_FROSTED;
++        break;
++    default: return;
++    }
++    if (!memcmp(&old,t,sizeof(old))) return;
++    if (!glyph_theme_save()) {
++        *t = old;
++        status("Couldn't save changes",1);
++        dprintf(2,"[SETTINGS] save failed\n");
+     } else {
+-        snprintf(g_st.status, sizeof(g_st.status), "applied");
+-        g_st.status_color = THEME_OK;
+-        dprintf(2, "[SETTINGS] hostname applied\n");
+-    }
+-
+-    read_hostname();
+-    if (rc == 0)
+-        snprintf(g_st.edit, sizeof(g_st.edit), "%s", g_st.current_hostname);
+-    g_st.dirty = 1;
+-}
+-
+-static void do_restart(void)
+-{
+-    dprintf(2, "[SETTINGS] restart requested\n");
+-    if (kill(1, SIGINT) == 0) return;
+-    long rc = syscall(SYS_REBOOT, 1L);
+-    snprintf(g_st.status, sizeof(g_st.status),
+-             rc < 0 && errno == EPERM ? "restart: permission denied"
+-                                      : "restart failed");
+-    g_st.status_color = THEME_ERROR;
+-    g_st.dirty = 1;
+-}
+-
+-static void do_poweroff(void)
+-{
+-    dprintf(2, "[SETTINGS] power off requested\n");
+-    if (kill(1, SIGTERM) != 0) {
+-        snprintf(g_st.status, sizeof(g_st.status), "power off failed");
+-        g_st.status_color = THEME_ERROR;
+-        g_st.dirty = 1;
+-    }
+-}
+-
+-/* Step the selected timezone, persist the offset, refresh the clock. */
+-static void tz_step(int dir)
+-{
+-    g_st.tz_idx = (g_st.tz_idx + dir + N_TZONES) % N_TZONES;
+-    glyph_theme_set_tz_offset(TZONES[g_st.tz_idx].off);
+-    glyph_theme_save();
+-    read_datetime();
+-    g_st.dirty = 1;
+-}
+-
+-/* ── Input handling ─────────────────────────────────────────────────────── */
+-
+-static void handle_key(char c)
+-{
+-    if (c == '\x1b') { g_st.done = 1; return; }
+-
+-    if (g_st.selected == CAT_SYSTEM && g_st.field_focused) {
+-        if (c == '\n' || c == '\r') { apply_hostname(); return; }
+-        int len = (int)strlen(g_st.edit);
+-        if (c == '\b' || c == 127) {
+-            if (len > 0) { g_st.edit[len - 1] = '\0'; g_st.dirty = 1; }
++        status("Saved",0);
++        if (strcmp(old.picture,t->picture)) reload_custom();
++        dprintf(2,"[SETTINGS] saved page=%s light=%d glass=%d accent=%d wallpaper=%d\n",
++                pages[app.page].name,t->light,t->glass,glyph_theme_current_accent(),t->wallpaper);
++    }
++}
++
++static void choose(const lumen_event_t *ev)
++{
++    int rc = glyph_dialog_event(&app.chooser,ev);
++    app.dirty = 1;
++    if (rc == GLYPH_WAITING) return;
++    if (rc == GLYPH_ACCEPTED) {
++        glyph_pixbuf_t image;
++        if (strpbrk(app.chooser.result,"\r\n") ||
++            glyph_pixbuf_load_file(app.chooser.result,&image)) {
++            strcpy(app.chooser.error,"Choose a readable PNG, JPEG or BMP image.");
+             return;
+         }
+-        if (c == '\t') { g_st.field_focused = 0; g_st.dirty = 1; return; }
+-        if (c >= ' ' && c < 127 && len < HOSTNAME_MAX) {
+-            g_st.edit[len] = c; g_st.edit[len + 1] = '\0'; g_st.dirty = 1;
++        glyph_pixbuf_free(&image);
++        preference(CHOOSE);
++    }
++    app.choosing = 0;
++    app.ui.pressed = app.ui.hover = 0;
++}
++
++static void confirm(int id)
++{
++    app.confirm = id;
++    app.ui.focus = CANCEL;
++    app.ui.hover = app.ui.pressed = 0;
++    dprintf(2,"[SETTINGS] confirmation\n");
++}
++
++void activate(int id)
++{
++    glyph_ui_t *u = &app.ui;
++    app.dirty = 1;
++    if (app.confirm) {
++        int pending = app.confirm;
++        if (id != ACCEPT && id != CANCEL) return;
++        app.confirm = u->pressed = u->hover = 0;
++        u->focus = pending;
++        if (id == CANCEL) { dprintf(2,"[SETTINGS] cancelled\n"); return; }
++        if (pending == RESTART || pending == HALT) request(pending == RESTART ? "reboot" : "poweroff");
++        else if (pending == RESET) preference(RESET);
++        else apply_system(pending);
++        return;
++    }
++    if (id >= NAV && id < NAV+PAGE_COUNT) { navigate(id-NAV); return; }
++    if (id >= RESULT && id < RESULT+app.found) { result(id-RESULT); return; }
++    switch (id) {
++    case CLOSE: app.done = 1; break;
++    case CLEAR: case FIND: app.query[0] = 0; search(); break;
++    case CHOOSE:
++        glyph_dialog_begin(&app.chooser,GLYPH_OPEN,"Choose a wallpaper","Use Picture",
++                           getenv("HOME") ? getenv("HOME") : "/","");
++        app.choosing = 1;
++        break;
++    case PREVIOUS: case NEXT: turn(id == NEXT ? 1 : -1); break;
++    case REFRESH: inspect(app.page); app.first = 0; status("Updated",0); break;
++    case NETMAN: request("netman"); break;
++    case MONITOR: request("sysmon"); break;
++    case TUNES: request("tunes"); break;
++    case LOCK: request("lock"); break;
++    case SIGNOUT: request("sign-out"); break;
++    case LOGIN:
++        if (app.info.login == 1 || (app.info.login == 0 && app.info.root_account)) confirm(id);
++        break;
++    case RESET: case RESTART: case HALT: case SYNC: confirm(id); break;
++    case HOST: u->focus = HOST; break;
++    case VOLUME: return;
++    case RENAME:
++        if (!*app.edit || strspn(app.edit,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != strlen(app.edit))
++            status("Use letters, digits, dots and hyphens",1);
++        else if (strcmp(app.edit,app.info.hostname)) confirm(RENAME);
++        break;
++    case TEST_CLICK: {
++        long long now = milliseconds();
++        app.clicked = app.last_click && now-app.last_click < g_glyph_theme.double_click_ms;
++        app.last_click = app.clicked ? 0 : now;
++        break;
++    }
++    default: preference(id); break;
++    }
++}
++
++static void edit(char *s, size_t size, unsigned char key)
++{
++    size_t n = strlen(s);
++    if (key == 21) *s = 0;
++    else if ((key == 8 || key == 127) && n) s[n-1] = 0;
++    else if (key >= 32 && key <= 126 && n+1 < size) { s[n] = key; s[n+1] = 0; }
++    app.dirty = 1;
++}
++
++static void key(unsigned char k)
++{
++    enum { UP=0xf1, DOWN, RIGHT, LEFT };
++    glyph_ui_t *u = &app.ui;
++    int enter = k == '\r' || k == '\n';
++    int dir = k == LEFT || k == UP ? -1 : 1;
++    app.keyboard = app.dirty = 1;
++    u->pressed = u->hover = 0;
++    if (app.confirm) {
++        if (k == 27) activate(CANCEL);
++        else if (enter || k == ' ') activate(u->focus);
++        else if (k == '\t' || k == LEFT || k == RIGHT) glyph_ui_cycle(u,dir);
++        return;
++    }
++    if (k == 6 || (k == '/' && u->focus != HOST && u->focus != FIND)) { activate(FIND); return; }
++    if (k == 27) {
++        if (u->focus == FIND || *app.query) navigate(app.page);
++        else if (u->focus == HOST) { strcpy(app.edit,app.info.hostname); u->focus = NAV+app.page; }
++        else app.done = 1;
++        return;
++    }
++    if (u->focus == FIND) {
++        if (!*app.query && k == DOWN) navigate(0);
++        else if ((k == UP || k == DOWN) && app.found)
++            app.choice = (app.choice+app.found+dir)%app.found;
++        else if (enter || k == '\t' || k == RIGHT) {
++            if (*app.query) result(app.choice);
++            else navigate(app.page);
++        } else { edit(app.query,sizeof(app.query),k); search(); }
++        return;
++    }
++    if (u->focus == HOST && k != '\t') {
++        if (enter) activate(RENAME);
++        else { edit(app.edit,sizeof(app.edit),k); status("",0); }
++        return;
++    }
++    if (u->focus >= NAV && u->focus < NAV+PAGE_COUNT) {
++        if (k == UP || k == DOWN) { navigate(((int)app.page + PAGE_COUNT + dir)%PAGE_COUNT); return; }
++        if (enter || k == RIGHT || k == '\t') {
++            u->focus = NAV+PAGE_COUNT-1;
++            glyph_ui_cycle(u,1);
++            return;
+         }
+-        return;
+-    }
+-
+-    if (c == '\t' || c == KEY_ARROW_DOWN || c == KEY_ARROW_RIGHT) {
+-        select_category(g_st.selected + 1);
+-        return;
+-    }
+-    if (c == KEY_ARROW_UP || c == KEY_ARROW_LEFT) {
+-        select_category(g_st.selected - 1);
+-        return;
+-    }
+-    if ((c == '\n' || c == '\r') && g_st.selected == CAT_SYSTEM) {
+-        g_st.field_focused = 1;
+-        g_st.dirty = 1;
+-    }
+-}
+-
+-static int hit(int x, int y, int rx, int ry, int rw, int rh)
+-{
+-    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+-}
+-
+-static void handle_mouse_click(int x, int y)
+-{
+-    if (x < SIDEBAR_W) {
+-        for (int i = 0; i < CAT_COUNT; i++) {
+-            int rx, ry, rw, rh;
+-            sidebar_row_rect(i, &rx, &ry, &rw, &rh);
+-            if (hit(x, y, rx, ry, rw, rh)) { select_category(i); return; }
++    }
++    if (u->focus == VOLUME && (k == LEFT || k == RIGHT)) {
++        preference(k == LEFT ? QUIETER : LOUDER);
++    } else if (k == '\t' || (k >= UP && k <= LEFT)) {
++        glyph_ui_cycle(u,dir);
++        if (u->focus >= NAV && u->focus < NAV+PAGE_COUNT) u->focus = NAV+app.page;
++    } else if (enter || k == ' ') activate(u->focus);
++    else if (k >= 33 && k < 127) { activate(FIND); edit(app.query,sizeof(app.query),k); search(); }
++}
++
++static void pointer(const lumen_event_t *ev)
++{
++    glyph_ui_t *u = &app.ui;
++    int x = ev->mouse.x, y = ev->mouse.y, type = ev->mouse.evtype;
++    if (type == LUMEN_MOUSE_WHEEL) {
++        if (!app.confirm && !*app.query) turn(ev->mouse.scroll < 0 ? 1 : -1);
++        return;
++    }
++    int hover = u->hover, pressed = u->pressed;
++    int id = glyph_ui_pointer(u,x,y,type,ev->mouse.buttons);
++    if (hover != u->hover || pressed != u->pressed) app.dirty = 1;
++    if (u->pressed == VOLUME) app.dragging = 1;
++    if (app.dragging) {
++        int value = (x-app.track.x)*100/app.track.w;
++        app.volume = value < 0 ? 0 : value > 100 ? 100 : value;
++        app.dirty = 1;
++        if (type == LUMEN_MOUSE_UP) {
++            app.dragging = 0;
++            preference(VOLUME);
+         }
+         return;
+     }
+-
+-    if (!g_st.controls_live) return;
+-
+-    if (g_st.selected == CAT_APPEARANCE) {
+-        int n = glyph_theme_accent_count();
+-        for (int i = 0; i < n; i++) {
+-            int sx, sy, sw2, sh2;
+-            swatch_rect(i, &sx, &sy, &sw2, &sh2);
+-            if (hit(x, y, sx, sy, sw2, sh2)) {
+-                glyph_theme_set_accent(i);
+-                glyph_theme_save();
+-                g_st.dirty = 1;
+-                return;
+-            }
++    if (!id) return;
++    app.keyboard = 0;
++    u->focus = id;
++    if (id != FIND) activate(id);
++    app.dirty = 1;
++}
++
++static void menu(void)
++{
++    lumen_set_menu_t m;
++    glyph_menu_reset(&m,app.win->id);
++    int file = glyph_menu_add_col(&m,"Settings");
++    glyph_menu_add_item(&m,file,"Find a setting   Ctrl+F",FIND);
++    glyph_menu_add_item(&m,file,"Close",CLOSE);
++    int view = glyph_menu_add_col(&m,"View");
++    for (int i=0; i<PAGE_COUNT; ++i) glyph_menu_add_item(&m,view,pages[i].name,NAV+i);
++    lumen_window_set_menu(app.win,&m);
++}
++
++int main(void)
++{
++    int fd = lumen_connect_retry();
++    if (fd < 0) return 1;
++    app.win = lumen_window_create_ex(fd,"Settings",WIDTH,HEIGHT,
++                                     LUMEN_WIN_FLAG_GLASS | LUMEN_WIN_FLAG_ADAPTIVE);
++    if (!app.win) { close(fd); return 1; }
++    app.surface = (surface_t){app.win->backbuf,app.win->w,app.win->h,app.win->stride};
++    signal(SIGTERM,stop);
++    signal(SIGPIPE,SIG_IGN);
++    font_init();
++    menu();
++    navigate(APPEARANCE);
++    load_picture();
++    render();
++    dprintf(2,"[SETTINGS] connected %dx%d\n",app.win->w,app.win->h);
++    time_t last = time(NULL);
++    while (!stopped && !app.done) {
++        lumen_event_t ev;
++        int live = app.page == CLOCK && !app.confirm && !*app.query;
++        int n = lumen_wait_event(fd,&ev,live ? 1000 : -1);
++        if (n < 0) break;
++        if (n && app.choosing && (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY))
++            choose(&ev);
++        else if (n) switch (ev.type) {
++        case LUMEN_EV_CLOSE_REQUEST: app.done = 1; break;
++        case LUMEN_EV_THEME:
++            glyph_theme_load();
++            reload_custom();
++            app.dirty = 1;
++            break;
++        case LUMEN_EV_FOCUS:
++            app.ui.pressed = app.ui.hover = app.dragging = 0;
++            if (ev.focus.focused) { glyph_theme_load(); reload_custom(); }
++            app.dirty = 1;
++            break;
++        case LUMEN_EV_MENU_INVOKE:
++            if (!app.confirm && !app.choosing) activate(ev.menu.command);
++            break;
++        case LUMEN_EV_KEY: if (ev.key.pressed) key(ev.key.keycode); break;
++        case LUMEN_EV_MOUSE: pointer(&ev); break;
+         }
+-        if (hit(x, y, g_st.lm_x, g_st.lm_y, g_st.lm_w, g_st.lm_h)) {
+-            glyph_theme_set_light(!glyph_theme_light());
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.wpp_x, g_st.wpp_y, g_st.wpp_w, g_st.wpp_h)) {
+-            int n = glyph_theme_wallpaper_count();
+-            glyph_theme_set_wallpaper((glyph_theme_wallpaper() - 1 + n) % n);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.wpn_x, g_st.wpn_y, g_st.wpn_w, g_st.wpn_h)) {
+-            int n = glyph_theme_wallpaper_count();
+-            glyph_theme_set_wallpaper((glyph_theme_wallpaper() + 1) % n);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.anim_x, g_st.anim_y, g_st.anim_w, g_st.anim_h)) {
+-            glyph_theme_set_animations(!glyph_theme_animations());
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        }
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_DISPLAY &&
+-        hit(x, y, g_st.nl_x, g_st.nl_y, g_st.nl_w, g_st.nl_h)) {
+-        glyph_theme_set_night_light(!glyph_theme_night_light());
+-        glyph_theme_save();
+-        g_st.dirty = 1;
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_NETWORK &&
+-        hit(x, y, g_st.netman_x, g_st.netman_y, g_st.netman_w, g_st.netman_h)) {
+-        dprintf(2, "[SETTINGS] launching netman\n");
+-        lumen_invoke(g_st.lfd, "netman");
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_DATETIME) {
+-        if (hit(x, y, g_st.clk_x, g_st.clk_y, g_st.clk_w, g_st.clk_h)) {
+-            glyph_theme_set_clock24(!glyph_theme_clock24());
+-            glyph_theme_save();
+-            read_datetime();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.tzp_x, g_st.tzp_y, g_st.tzp_w, g_st.tzp_h)) {
+-            tz_step(-1);
+-        } else if (hit(x, y, g_st.tzn_x, g_st.tzn_y, g_st.tzn_w, g_st.tzn_h)) {
+-            tz_step(+1);
+-        } else if (hit(x, y, g_st.ntpt_x, g_st.ntpt_y, g_st.ntpt_w, g_st.ntpt_h)) {
+-            /* Admin-gated: kernel rejects with EPERM unless root. Re-read the
+-             * file state so the toggle reflects what actually took effect. */
+-            syscall(SYS_SET_NTP, g_st.ntp_on ? 0 : 1);
+-            read_admin_state();
+-            g_st.dirty = 1;
+-        }
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_USERS &&
+-        hit(x, y, g_st.al_x, g_st.al_y, g_st.al_w, g_st.al_h)) {
+-        syscall(SYS_SET_AUTOLOGIN, g_st.autologin_on ? 0 : 1);
+-        read_admin_state();
+-        g_st.dirty = 1;
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_INPUT) {
+-        if (hit(x, y, g_st.nat_x, g_st.nat_y, g_st.nat_w, g_st.nat_h)) {
+-            glyph_theme_set_natural_scroll(!glyph_theme_natural_scroll());
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.psp_x, g_st.psp_y, g_st.psp_w, g_st.psp_h)) {
+-            int i = (pspeed_idx() - 1 + N_PSPEEDS) % N_PSPEEDS;
+-            glyph_theme_set_pointer_speed(PSPEEDS[i].pct);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.psn_x, g_st.psn_y, g_st.psn_w, g_st.psn_h)) {
+-            int i = (pspeed_idx() + 1) % N_PSPEEDS;
+-            glyph_theme_set_pointer_speed(PSPEEDS[i].pct);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        }
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_TERMINAL) {
+-        if (hit(x, y, g_st.term_scheme_prev_x, g_st.term_scheme_prev_y,
+-                g_st.term_scheme_prev_w, g_st.term_scheme_prev_h)) {
+-            int n = glyph_term_theme_count();
+-            glyph_theme_set_term_scheme((glyph_theme_term_scheme() - 1 + n) % n);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_scheme_next_x, g_st.term_scheme_next_y,
+-                       g_st.term_scheme_next_w, g_st.term_scheme_next_h)) {
+-            int n = glyph_term_theme_count();
+-            glyph_theme_set_term_scheme((glyph_theme_term_scheme() + 1) % n);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_font_prev_x, g_st.term_font_prev_y,
+-                       g_st.term_font_prev_w, g_st.term_font_prev_h)) {
+-            int i = (term_font_idx() - 1 + N_FONTS) % N_FONTS;
+-            glyph_theme_set_term_font_px(FONTS[i].px);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_font_next_x, g_st.term_font_next_y,
+-                       g_st.term_font_next_w, g_st.term_font_next_h)) {
+-            int i = (term_font_idx() + 1) % N_FONTS;
+-            glyph_theme_set_term_font_px(FONTS[i].px);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_cursor_prev_x, g_st.term_cursor_prev_y,
+-                       g_st.term_cursor_prev_w, g_st.term_cursor_prev_h)) {
+-            int c = glyph_theme_term_cursor();
+-            if (c < 0 || c >= N_TERM_CURSORS) c = 0;
+-            glyph_theme_set_term_cursor((c - 1 + N_TERM_CURSORS) % N_TERM_CURSORS);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_cursor_next_x, g_st.term_cursor_next_y,
+-                       g_st.term_cursor_next_w, g_st.term_cursor_next_h)) {
+-            int c = glyph_theme_term_cursor();
+-            if (c < 0 || c >= N_TERM_CURSORS) c = 0;
+-            glyph_theme_set_term_cursor((c + 1) % N_TERM_CURSORS);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_blink_x, g_st.term_blink_y,
+-                       g_st.term_blink_w, g_st.term_blink_h)) {
+-            glyph_theme_set_term_blink(!glyph_theme_term_blink());
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_sb_prev_x, g_st.term_sb_prev_y,
+-                       g_st.term_sb_prev_w, g_st.term_sb_prev_h)) {
+-            int i = (term_sb_idx() - 1 + N_TERM_SB) % N_TERM_SB;
+-            glyph_theme_set_term_scrollback(TERM_SB[i].lines);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        } else if (hit(x, y, g_st.term_sb_next_x, g_st.term_sb_next_y,
+-                       g_st.term_sb_next_w, g_st.term_sb_next_h)) {
+-            int i = (term_sb_idx() + 1) % N_TERM_SB;
+-            glyph_theme_set_term_scrollback(TERM_SB[i].lines);
+-            glyph_theme_save();
+-            g_st.dirty = 1;
+-        }
+-        return;
+-    }
+-
+-    if (g_st.selected == CAT_PRIVACY &&
+-        hit(x, y, g_st.lock_x, g_st.lock_y, g_st.lock_w, g_st.lock_h)) {
+-        dprintf(2, "[SETTINGS] lock screen requested\n");
+-        lumen_invoke(g_st.lfd, "lock");
+-        return;
+-    }
+-
+-    if (hit(x, y, g_st.field_x, g_st.field_y, g_st.field_w, g_st.field_h)) {
+-        g_st.field_focused = 1;
+-        g_st.dirty = 1;
+-    } else if (hit(x, y, g_st.apply_x, g_st.apply_y, g_st.apply_w, g_st.apply_h)) {
+-        apply_hostname();
+-    } else if (hit(x, y, g_st.restart_x, g_st.restart_y,
+-                   g_st.restart_w, g_st.restart_h)) {
+-        do_restart();
+-    } else if (hit(x, y, g_st.poweroff_x, g_st.poweroff_y,
+-                   g_st.poweroff_w, g_st.poweroff_h)) {
+-        do_poweroff();
+-    } else if (g_st.field_focused) {
+-        g_st.field_focused = 0;
+-        g_st.dirty = 1;
+-    }
+-}
+-
+-/* ── Top-bar menu ───────────────────────────────────────────────────────── */
+-
+-enum {
+-    CMD_CLOSE     = 1,     /* File → Close  → g_st.done = 1                    */
+-    CMD_VIEW_BASE = 100,   /* View → <cat>  → select_category(cmd - base)      */
+-};
+-
+-/* Publish this window's menu bar once after the window is created. The View
+- * column mirrors the sidebar categories (each maps to select_category). */
+-static void publish_menu(void)
+-{
+-    lumen_set_menu_t m;
+-    glyph_menu_reset(&m, g_st.lwin->id);
+-
+-    int file = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, file, "Close", CMD_CLOSE);
+-
+-    int view = glyph_menu_add_col(&m, "View");
+-    for (int i = 0; i < CAT_COUNT; i++)
+-        glyph_menu_add_item(&m, view, CATEGORY_NAMES[i], CMD_VIEW_BASE + i);
+-
+-    lumen_window_set_menu(g_st.lwin, &m);
+-}
+-
+-static void menu_invoke(uint32_t cmd)
+-{
+-    if (cmd == CMD_CLOSE) { g_st.done = 1; return; }
+-    if (cmd >= CMD_VIEW_BASE && cmd < CMD_VIEW_BASE + (uint32_t)CAT_COUNT)
+-        select_category((int)(cmd - CMD_VIEW_BASE));
+-}
+-
+-/* ── Main ───────────────────────────────────────────────────────────────── */
+-
+-int
+-main(int argc, char **argv)
+-{
+-    (void)argc; (void)argv;
+-
+-    g_st.lfd = lumen_connect_retry();
+-    if (g_st.lfd < 0) {
+-        dprintf(2, "[SETTINGS] lumen_connect failed (%d)\n", g_st.lfd);
+-        return 1;
+-    }
+-
+-    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Settings", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+-    if (!g_st.lwin) {
+-        dprintf(2, "[SETTINGS] lumen_window_create failed\n");
+-        close(g_st.lfd);
+-        return 1;
+-    }
+-    g_st.fb_w = g_st.lwin->w;
+-    g_st.fb_h = g_st.lwin->h;
+-    g_st.surf = (surface_t){
+-        .buf   = (uint32_t *)g_st.lwin->backbuf,
+-        .w     = g_st.fb_w,
+-        .h     = g_st.fb_h,
+-        .pitch = g_st.lwin->stride,
+-    };
+-
+-    font_init();
+-
+-    struct sigaction sa;
+-    memset(&sa, 0, sizeof(sa));
+-    sa.sa_handler = sigterm_handler;
+-    sigaction(SIGTERM, &sa, NULL);
+-
+-    read_proc_version();
+-    read_meminfo();
+-    read_cpuinfo();
+-    read_uptime();
+-    read_display();
+-    read_hostname();
+-    read_user();
+-    /* Resolve the persisted tz offset to a zone index (default UTC+00). */
+-    g_st.tz_idx = 6;
+-    for (int i = 0; i < N_TZONES; i++)
+-        if (TZONES[i].off == glyph_theme_tz_offset()) { g_st.tz_idx = i; break; }
+-
+-    read_datetime();
+-    read_mounts();
+-    read_smart();
+-    read_net();
+-    read_admin_state();
+-    load_app_perms();
+-    snprintf(g_st.edit, sizeof(g_st.edit), "%s", g_st.current_hostname);
+-
+-    g_st.selected = CAT_SYSTEM;
+-    g_st.field_focused = 0;
+-    g_st.dirty = 1;
+-    publish_menu();
+-    render();
+-
+-    dprintf(2, "[SETTINGS] connected %dx%d\n", g_st.lwin->w, g_st.lwin->h);
+-
+-    unsigned tick = 0;
+-    while (!s_term_requested && !g_st.done) {
+-        lumen_event_t ev;
+-        int r = lumen_wait_event(g_st.lfd, &ev, 16);
+-        if (r < 0) break;
+-
+-        if (r == 1) {
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+-            if (ev.type == LUMEN_EV_KEY && ev.key.pressed)
+-                handle_key((char)ev.key.keycode);
+-            if (ev.type == LUMEN_EV_MOUSE &&
+-                ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
+-                (ev.mouse.buttons & 1))
+-                handle_mouse_click(ev.mouse.x, ev.mouse.y);
+-            if (ev.type == LUMEN_EV_MENU_INVOKE)
+-                menu_invoke(ev.menu.command);
+-        } else {
+-            /* Idle tick (~16ms): refresh the live clock once per second. */
+-            tick++;
+-            if (g_st.selected == CAT_DATETIME && (tick % 62) == 0) {
+-                read_datetime();
+-                g_st.dirty = 1;
+-            }
+-        }
+-
+-        render();
+-    }
+-
+-    lumen_window_destroy(g_st.lwin);
+-    close(g_st.lfd);
+-    dprintf(2, "[SETTINGS] exit\n");
++        if (live && time(NULL) != last) { last = time(NULL); app.dirty = 1; }
++        if (app.dirty && !app.done) render();
++    }
++    release_picture();
++    lumen_window_destroy(app.win);
++    close(fd);
++    dprintf(2,"[SETTINGS] exit\n");
+     return 0;
+ }
+diff --git a/src/system.c b/src/system.c
+new file mode 100644
+--- /dev/null
++++ b/src/system.c
+@@ -0,0 +1,210 @@
++/* Reads are page-local. Never substitute client geometry for the display
++ * or describe a saved system policy as a successful device operation. */
++#define _GNU_SOURCE
++#include "settings.h"
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <sys/utsname.h>
++#include <unistd.h>
++
++enum { SET_HOST = 170, NETCFG = 500, SET_AUTOLOGIN = 501, SET_NTP = 502 };
++typedef struct {
++    uint8_t mac[6], pad[2];
++    uint32_t ip, mask, gateway;
++} netcfg_t;
++
++static int read_text(const char *path, char *out, size_t cap)
++{
++    out[0] = 0;
++    FILE *fp = fopen(path,"r");
++    if (!fp) return -errno;
++    size_t n = fread(out,1,cap-1,fp);
++    int failed = ferror(fp);
++    fclose(fp);
++    if (failed) return -EIO;
++    out[n] = 0;
++    while (n && (out[n-1]=='\n' || out[n-1]=='\r')) out[--n] = 0;
++    return n;
++}
++
++static void field(const char *buf, const char *key, char *out, size_t cap)
++{
++    size_t len = strlen(key);
++    for (const char *p = buf; p && *p;) {
++        if (!strncmp(p,key,len)) {
++            p += len;
++            p += strspn(p," \t");
++            if (*p == ':') {
++                ++p;
++                p += strspn(p," \t");
++                size_t n = strcspn(p,"\r\n");
++                if (n >= cap) n = cap-1;
++                memcpy(out,p,n);
++                out[n] = 0;
++                return;
++            }
++        }
++        p = strchr(p,'\n');
++        if (p) ++p;
++    }
++    snprintf(out,cap,"—");
++}
++
++static void hardware(info_t *i)
++{
++    char buf[2048], total[32], avail[32];
++    read_text("/proc/version",i->kernel,sizeof(i->kernel));
++    read_text("/proc/cpuinfo",buf,sizeof(buf));
++    field(buf,"model name",i->cpu,sizeof(i->cpu));
++    field(buf,"cpus",i->cores,sizeof(i->cores));
++    read_text("/proc/meminfo",buf,sizeof(buf));
++    field(buf,"MemTotal",total,sizeof(total));
++    field(buf,"MemFree",avail,sizeof(avail));
++    if (atoll(total) > 0 && *avail >= '0' && *avail <= '9')
++        snprintf(i->memory,sizeof(i->memory),"%lld MiB free of %lld MiB",
++                 atoll(avail)/1024,atoll(total)/1024);
++    else strcpy(i->memory,"Unavailable");
++    if (read_text("/proc/uptime",buf,sizeof(buf)) > 0) {
++        unsigned long sec = strtoul(buf,NULL,10);
++        snprintf(i->uptime,sizeof(i->uptime),"%luh %02lum %02lus",sec/3600,sec/60%60,sec%60);
++    } else strcpy(i->uptime,"Unavailable");
++}
++
++static void storage(info_t *i)
++{
++    i->disks = 0;
++    FILE *fp = fopen("/proc/mounts","r");
++    char line[512];
++    while (fp && i->disks < MAX_DISKS && fgets(line,sizeof(line),fp)) {
++        disk_t *disk = &i->disk[i->disks];
++        int n = sscanf(line,"%*s %63s %23s %llu %llu",disk->point,disk->type,&disk->total,&disk->free);
++        if (n < 2) continue;
++        if (n != 4 || disk->free > disk->total) disk->total = disk->free = 0;
++        ++i->disks;
++    }
++    if (fp) fclose(fp);
++    i->smart[0] = i->wear[0] = 0;
++    if (read_text("/proc/smart",line,sizeof(line)) <= 0) return;
++    char dev[20], health[20], temp[12], cycles[16], hours[16], spare[12], used[12];
++    field(line,"device",dev,sizeof(dev));
++    if (!strcmp(dev,"none") || !strcmp(dev,"—")) return;
++    field(line,"health",health,sizeof(health));
++    field(line,"temperature",temp,sizeof(temp));
++    field(line,"spare",spare,sizeof(spare));
++    field(line,"used",used,sizeof(used));
++    field(line,"poweronhours",hours,sizeof(hours));
++    field(line,"powercycles",cycles,sizeof(cycles));
++    snprintf(i->smart,sizeof(i->smart),"%s    %s    %s",dev,health,temp);
++    snprintf(i->wear,sizeof(i->wear),"Spare %s  ·  Used %s  ·  %s hours  ·  %s cycles",spare,used,hours,cycles);
++}
++
++static void permissions(info_t *i)
++{
++    i->count = glyph_apps_scan(i->apps,GLYPH_APPS_MAX);
++    for (int n=0; n<i->count; ++n) {
++        const char *exe = i->apps[n].exec;
++        const char *slash = strrchr(exe,'/');
++        char path[320];
++        snprintf(path,sizeof(path),"/etc/aegis/caps.d/%s",slash ? slash+1 : exe);
++        char *policy = i->policy[n];
++        int len = read_text(path,policy,sizeof(i->policy[n]));
++        if (len == -ENOENT) strcpy(policy,"No policy file");
++        else if (len <= 0) strcpy(policy,"Unavailable");
++        else {
++            char *line = strtok(policy,"\r\n");
++            while (line && (*line == '#' || !line[strspn(line," \t")])) line = strtok(NULL,"\r\n");
++            if (line) memmove(policy,line,strlen(line)+1);
++            else strcpy(policy,"No entries");
++        }
++    }
++}
++
++static void ip(char *out, uint32_t address)
++{
++    const uint8_t *a = (const uint8_t *)&address;
++    if (!address) strcpy(out,"—");
++    else snprintf(out,24,"%u.%u.%u.%u",a[0],a[1],a[2],a[3]);
++}
++
++static void network(info_t *i)
++{
++    netcfg_t net = {0};
++    int valid = syscall(NETCFG,1,(long)&net,0,0) == 0;
++    uint8_t *m = net.mac;
++    int device = valid && (m[0]|m[1]|m[2]|m[3]|m[4]|m[5]);
++    strcpy(i->network,!valid ? "Status unavailable" : !device ? "No adapter detected" :
++           net.ip ? "IPv4 configured" : "No IPv4 address");
++    if (device) snprintf(i->mac,sizeof(i->mac),"%02X:%02X:%02X:%02X:%02X:%02X",
++                         m[0],m[1],m[2],m[3],m[4],m[5]);
++    else strcpy(i->mac,"—");
++    ip(i->address,net.ip);
++    ip(i->mask,net.mask);
++    ip(i->gateway,net.gateway);
++}
++
++void inspect(enum page page)
++{
++    info_t *i = &app.info;
++    if (page == SYSTEM || page == ACCOUNT) {
++        struct utsname u;
++        int valid = !uname(&u);
++        snprintf(i->hostname,sizeof(i->hostname),"%s",valid ? u.nodename : "");
++        snprintf(i->arch,sizeof(i->arch),"%.31s",valid ? u.machine : "—");
++    }
++    if (page == SYSTEM) {
++        hardware(i);
++        read_text("/etc/lorica-version",i->version,sizeof(i->version));
++    } else if (page == DESKTOP) {
++        const char *w = getenv("LUMEN_FB_W"), *h = getenv("LUMEN_FB_H");
++        if (w && h) snprintf(i->display,sizeof(i->display),"%s × %s",w,h);
++        else strcpy(i->display,"Unavailable");
++    } else if (page == NETWORK) network(i);
++    else if (page == STORAGE) storage(i);
++    else if (page == ACCESS) permissions(i);
++    else if (page == ACCOUNT) {
++        const char *user = getenv("USER"), *home = getenv("HOME");
++        snprintf(i->user,sizeof(i->user),"%s",user ? user : "Unknown");
++        snprintf(i->uid,sizeof(i->uid),"%u",(unsigned)getuid());
++        snprintf(i->home,sizeof(i->home),"%s",home ? home : "—");
++        int n = read_text("/etc/aegis/autologin",i->automatic,sizeof(i->automatic));
++        i->login = n == -ENOENT || !n ? 0 : n > 0 ? 1 : -1;
++        /* The current system setter can only enable the literal account
++         * "root". UID 0 does not mean the logged-in user has that name. */
++        i->root_account = 0;
++        FILE *accounts = fopen("/etc/passwd","r");
++        if (accounts) {
++            char line[512];
++            while (fgets(line,sizeof(line),accounts))
++                if (!strncmp(line,"root:",5)) { i->root_account = 1; break; }
++            fclose(accounts);
++        }
++    } else if (page == CLOCK) {
++        char ntp[32];
++        int n = read_text("/etc/aegis/ntp",ntp,sizeof(ntp));
++        i->ntp = n < 0 && n != -ENOENT ? -1 : strncmp(ntp,"off",3) != 0;
++    }
++}
++
++/* A saved preference and an administrative request are different. Check
++ * the return value and read back the authoritative value before reporting. */
++void apply_system(int id)
++{
++    info_t *i = &app.info;
++    int want = id == LOGIN ? !i->login : !i->ntp;
++    long rc = id == RENAME ? syscall(SET_HOST,app.edit,(long)strlen(app.edit)) :
++              syscall(id == LOGIN ? SET_AUTOLOGIN : SET_NTP,(long)want);
++    if (rc < 0) {
++        status(errno == EPERM || errno == EACCES ? "Administrator access required" :
++               "System declined this change",1);
++        return;
++    }
++    inspect(app.page);
++    int ok = id == RENAME ? !strcmp(i->hostname,app.edit) :
++             id == LOGIN ? i->login == want && (!want || !strcmp(i->automatic,"root")) :
++             i->ntp == want;
++    status(!ok ? "Could not verify this change" : id == RENAME ? "Applied until restart" :
++           "System preference saved",!ok);
++}
+diff --git a/src/view.c b/src/view.c
+new file mode 100644
+--- /dev/null
++++ b/src/view.c
+@@ -0,0 +1,633 @@
++/* All geometry is logical. Hit boxes use Glyph's transform, including
++ * the short layout and the 1.5× desktop. No absolute screen positions. */
++#include "settings.h"
++#include <font.h>
++#include <icons.h>
++#include <image_load.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static glyph_ui_t *const ui = &app.ui;
++static glyph_colors_t p;
++static int rail, x, width, compact, top, row;
++static uint32_t *picture;
++static int picture_w, picture_h;
++static glyph_pixbuf_t custom;
++static char custom_path[GLYPH_PATH];
++
++void reload_custom(void)
++{
++    if (!strcmp(custom_path,g_glyph_theme.picture)) return;
++    glyph_pixbuf_free(&custom);
++    strcpy(custom_path,g_glyph_theme.picture);
++    struct stat st;
++    if (*custom_path && (lstat(custom_path,&st) || !S_ISREG(st.st_mode) ||
++                         glyph_pixbuf_load_file(custom_path,&custom)))
++        status("Picture unavailable",1);
++}
++
++void load_picture(void)
++{
++    reload_custom();
++    FILE *fp = fopen("/usr/share/wallpaper.raw","rb");
++    if (!fp) return;
++    uint32_t size[2];
++    if (fread(size,4,2,fp) == 2 && size[0] && size[1] && size[0] <= 4096 && size[1] <= 4096) {
++        size_t count = (size_t)size[0]*size[1];
++        picture = malloc(count*4);
++        if (picture && fread(picture,4,count,fp) == count) {
++            picture_w = size[0];
++            picture_h = size[1];
++        } else {
++            free(picture);
++            picture = NULL;
++        }
++    }
++    fclose(fp);
++}
++
++void release_picture(void)
++{
++    free(picture);
++    picture = NULL;
++    glyph_pixbuf_free(&custom);
++}
++
++static glyph_rect_t rect(int a, int b, int w, int h) { return (glyph_rect_t){a,b,w,h}; }
++static void box(glyph_rect_t r, int radius, uint32_t color) { glyph_ui_box(ui,r,radius,color); }
++static void text(glyph_rect_t r, int size, const char *s, uint32_t color)
++{
++    glyph_ui_text(ui,r,size,GLYPH_LEFT,s,color);
++}
++static void right(glyph_rect_t r, int size, const char *s, uint32_t color)
++{
++    glyph_ui_text(ui,r,size,GLYPH_RIGHT,s,color);
++}
++static void center(glyph_rect_t r, int size, const char *s, uint32_t color)
++{
++    glyph_ui_text(ui,r,size,GLYPH_CENTER,s,color);
++}
++static void symbol(glyph_rect_t r, enum glyph_symbol icon, uint32_t color)
++{
++    glyph_ui_symbol(ui,r,icon,color);
++}
++static void button(int id, glyph_rect_t r, const char *label, enum glyph_role role)
++{
++    glyph_ui_button(ui,id,r,role,0,label,16,GLYPH_NONE);
++}
++static void card(int y, int h)
++{
++    box(rect(x,y,width,h),15,p.raised);
++    glyph_ui_outline(ui,rect(x,y,width,h),15,1,p.line);
++}
++static void rule(int y) { box(rect(x+18,y,width-36,1),0,p.line); }
++static void label(int y, const char *s) { text(rect(x,y,width,24),18,s,p.ink); }
++static void hint(int y, const char *s) { text(rect(x+2,y,width-4,24),15,s,p.muted); }
++static void pair(int y, int h, const char *name, const char *value)
++{
++    text(rect(x+18,y,148,h),16,name,p.muted);
++    right(rect(x+168,y,width-186,h),17,*value ? value : "Unavailable",p.ink);
++}
++static void toggle(int id, int y, const char *name, int on)
++{
++    glyph_ui_switch(ui,id,rect(x+18,y+5,width-36,row-10),name,on);
++}
++static void focus(int id, glyph_rect_t r, int radius)
++{
++    if (app.keyboard && ui->focus == id)
++        glyph_ui_outline(ui,r,radius,2,p.accent);
++}
++static void badge(int a, int y, int size, int page)
++{
++    box(rect(a,y,size,size),7,pages[page].color);
++    symbol(rect(a+2,y+2,size-4,size-4),pages[page].symbol,0xffffff);
++}
++
++static void navigation(void)
++{
++    static const char *groups[] = {"Personal","Devices & services","This computer"};
++    box(rect(0,0,rail,ui->height),0,p.rail);
++    box(rect(rail-1,0,1,ui->height),0,p.line);
++    int y = compact ? 9 : 17, h = compact ? 34 : 40;
++    int clear = *app.query ? 34 : 0;
++    glyph_ui_field(ui,FIND,rect(12,y,rail-24-clear,h),0,app.query,"Find a setting",GLYPH_SEARCH);
++    if (clear) glyph_ui_button(ui,CLEAR,rect(rail-42,y,30,h),GLYPH_SUBTLE,0,"",16,GLYPH_CLOSE);
++    y += h + (compact ? 6 : 11);
++    int space = compact ? 16 : 29;
++    int step = (ui->height-y-3*space-6)/PAGE_COUNT;
++    for (int i=0; i<PAGE_COUNT; ++i) {
++        if (!(i%4)) {
++            if (compact) box(rect(18,y+7,rail-36,1),0,p.line);
++            else text(rect(21,y,rail-32,space),14,groups[i/4],p.muted);
++            y += space;
++        }
++        int id = NAV+i, active = !*app.query && i == (int)app.page;
++        glyph_rect_t r = rect(10,y,rail-20,step-1);
++        glyph_widget_state_t state = glyph_ui_add(ui,id,r,0);
++        if (active || state == GLYPH_WS_HOVER || state == GLYPH_WS_PRESSED)
++            box(r,10,active ? p.tint : p.raised);
++        if (active) box(rect(10,y+(r.h-16)/2,3,16),2,p.accent);
++        int size = compact ? 21 : 25;
++        badge(21,y+(r.h-size)/2,size,i);
++        text(rect(54,y,rail-67,r.h),compact ? 16 : 17,pages[i].name,active ? p.accent : p.ink);
++        focus(id,r,10);
++        y += step;
++    }
++}
++
++/* Previews use a clipped sub-surface and a rounded mask. */
++static void landscape(glyph_rect_t r, int wall, int light)
++{
++    glyph_rect_t a = glyph_pixels(ui,r);
++    if (a.x < 0 || a.y < 0 || a.w < 1 || a.h < 1 ||
++        a.x+a.w > ui->surface->w || a.y+a.h > ui->surface->h) return;
++    surface_t tile = {ui->surface->buf+a.y*ui->surface->pitch+a.x,a.w,a.h,ui->surface->pitch};
++    int radius = glyph_px(ui,10);
++    if (radius > a.w/2) radius = a.w/2;
++    if (radius > a.h/2) radius = a.h/2;
++    uint32_t outside = tile.buf[0];
++    if (wall == -1 && custom.px) {
++        draw_cover(&tile,custom.px,custom.w,custom.h);
++    } else if (wall == 0 && picture) {
++        draw_cover(&tile,picture,picture_w,picture_h);
++    } else {
++        uint32_t bg = light ? 0xe6e9f0 : 0x0d0e14;
++        uint32_t hi = light ? 0xd6e2f2 : 0x1d1c30;
++        uint32_t lo = light ? 0xbccee6 : 0x0b0b12;
++        if (wall == 1) hi = lo = bg;
++        if (wall == 2) { hi = light ? 0xeef1f6 : 0x1f2230; lo = bg; }
++        if (wall == 3) {
++            surface_t pixel = {&hi,1,1,1};
++            draw_blend_rect(&pixel,0,0,1,1,THEME_ACCENT,96);
++        }
++        draw_gradient_v(&tile,0,0,a.w,a.h,hi,lo);
++    }
++    for (int j=0; j<radius; ++j) for (int i=0; i<radius; ++i) {
++        int dx = 2*(radius-i)-1, dy = 2*(radius-j)-1;
++        int d = dx*dx+dy*dy - (2*radius-1)*(2*radius-1);
++        if (d <= 0) continue;
++        for (int corner=0; corner<4; ++corner) {
++            int xx = corner&1 ? a.w-1-i : i, yy = corner&2 ? a.h-1-j : j;
++            if (d >= 8*radius) draw_px(&tile,xx,yy,outside);
++            else draw_blend_rect(&tile,xx,yy,1,1,outside,d*255/(8*radius));
++        }
++    }
++}
++
++static void miniature(glyph_rect_t r, int light)
++{
++    landscape(r,custom.px ? -1 : glyph_theme_wallpaper(),light);
++    uint32_t paper = light ? 0xf8f9ff : 0x1a1d2c;
++    uint32_t side = light ? 0xdfe3ef : 0x2d3145;
++    uint32_t ink = light ? 0xa8b0c9 : 0x686f88;
++    int w = r.w*52/100, h = r.h*58/100;
++    int left = r.x+(r.w-w)/2-10, y = r.y+(r.h-h)/2;
++    box(rect(left+30,y-6,w-8,h-1),7,ink);
++    box(rect(left+30,y-6,w-8,9),5,side);
++    box(rect(left,y+6,w,h),7,paper);
++    box(rect(left,y+6,w/3,h),7,side);
++    box(rect(left+w/3-6,y+6,6,h),0,side);
++    box(rect(left+6,y+14,w/3-12,6),3,THEME_ACCENT);
++    box(rect(left+7,y+26,w/3-18,3),1,ink);
++    int col = left+w/3+9;
++    box(rect(col,y+15,w/4,5),2,ink);
++    box(rect(col,y+27,w/2,3),1,side);
++    if (h > 46) box(rect(col,y+35,w/3,3),1,side);
++    box(rect(left+w-39,y+h-7,30,7),3,THEME_ACCENT);
++    box(rect(r.x+r.w/2-28,r.y+r.h-11,56,7),3,side);
++    for (int i=0; i<6; ++i) box(rect(r.x+r.w/2-23+i*8,r.y+r.h-10,5,5),2,i%2 ? ink : THEME_ACCENT);
++}
++
++static void choice(int id, glyph_rect_t r, const char *name, int selected, int preview)
++{
++    glyph_widget_state_t state = glyph_ui_add(ui,id,r,0);
++    int hot = state == GLYPH_WS_HOVER || state == GLYPH_WS_PRESSED;
++    int footer = compact ? 25 : 32;
++    glyph_rect_t image = rect(r.x+4,r.y+4,r.w-8,r.h-footer-4);
++    box(r,14,selected ? p.tint : p.raised);
++    if (preview) miniature(image,id-STYLE);
++    else landscape(image,id-WALL,glyph_theme_light());
++    if (hot || selected) glyph_ui_outline(ui,r,14,selected ? 2 : 1,p.accent);
++    if (selected) {
++        box(rect(r.x+r.w-32,r.y+11,21,21),10,p.accent);
++        symbol(rect(r.x+r.w-29,r.y+14,15,15),GLYPH_CHECK,p.on_accent);
++    }
++    center(rect(r.x,r.y+r.h-footer,r.w,footer),preview ? 17 : 15,name,selected ? p.accent : p.ink);
++    focus(id,rect(r.x-3,r.y-3,r.w+6,r.h+6),16);
++}
++
++static void segments(int id, int y, const char *title, const char *const *options, int count, int active)
++{
++    int w = (width-222)/count, left = x+width-16-count*w;
++    int h = compact ? 30 : 35;
++    text(rect(x+18,y,left-x-28,row),17,title,p.ink);
++    for (int i=0; i<count; ++i) {
++        glyph_rect_t r = rect(left+i*w,y+(row-h)/2,w-4,h);
++        glyph_ui_button(ui,id+i,r,GLYPH_SEGMENT,
++                        i == active ? GLYPH_SELECTED : 0,options[i],16,GLYPH_NONE);
++        if (i == active) glyph_ui_outline(ui,r,8,1,p.accent);
++    }
++}
++
++static void appearance(void)
++{
++    int y = top, w = (width-16)/2, h = compact ? 106 : 150;
++    choice(STYLE+1,rect(x,y,w,h),"Light",glyph_theme_light(),1);
++    choice(STYLE,rect(x+width-w,y,w,h),"Dark",!glyph_theme_light(),1);
++    y += h + (compact ? 10 : 19);
++    int card_h = compact ? 58 : 75;
++    card(y,card_h);
++    int accent = glyph_theme_current_accent();
++    text(rect(x+18,y,147,card_h),17,"Accent color",p.ink);
++    int n = glyph_theme_accent_count(), step = (width-180)/n, cy = y+card_h/2;
++    for (int i=0; i<n; ++i) {
++        int cx = x+width-13-(n-i)*step+step/2;
++        int size = compact ? 26 : 32;
++        glyph_rect_t r = rect(cx-step/2,cy-21,step,42);
++        glyph_widget_state_t state = glyph_ui_add(ui,ACCENT+i,r,0);
++        box(rect(cx-size/2,cy-size/2,size,size),size/2,glyph_theme_accent_color(i));
++        if (accent == i || state == GLYPH_WS_HOVER || state == GLYPH_WS_PRESSED)
++            glyph_ui_outline(ui,rect(cx-size/2-4,cy-size/2-4,size+8,size+8),size/2+4,2,p.ink);
++        if (accent == i) symbol(rect(cx-10,cy-10,20,20),GLYPH_CHECK,0xffffff);
++        focus(ACCENT+i,r,10);
++    }
++    y += card_h + (compact ? 9 : 14);
++    card(y,row);
++    const char *glass[] = {"Solid","Frosted","Clearer"};
++    segments(GLASS,y,"Window glass",glass,3,g_glyph_theme.glass);
++    y += row + (compact ? 9 : 18);
++    label(y+3,"Wallpaper");
++    if (custom.px) right(rect(x+100,y,width-266,30),15,glyph_leaf(custom_path),p.muted);
++    button(CHOOSE,rect(x+width-153,y,153,30),"Choose picture…",GLYPH_SUBTLE);
++    y += compact ? 36 : 40;
++    n = glyph_theme_wallpaper_count();
++    w = (width+12)/n;
++    for (int i=0; i<n; ++i)
++        choice(WALL+i,rect(x+i*w,y,w-12,ui->height-y-(compact ? 14 : 25)),
++               glyph_theme_wallpaper_name(i),!custom.px && i == glyph_theme_wallpaper(),0);
++}
++
++static void desktop(void)
++{
++    int y = top, h = compact ? 101 : 155;
++    card(y,h);
++    int screen = compact ? 130 : 192;
++    glyph_rect_t r = rect(x+20,y+16,screen,h-39);
++    box(r,12,0x131624);
++    landscape(rect(r.x+4,r.y+4,r.w-8,r.h-8),custom.px ? -1 : glyph_theme_wallpaper(),glyph_theme_light());
++    box(rect(r.x+screen/2-9,r.y+r.h,18,8),0,p.muted);
++    box(rect(r.x+screen/2-26,r.y+r.h+7,52,3),1,p.muted);
++    int col = r.x+r.w+25;
++    text(rect(col,y+h/2-35,260,24),16,"Current display",p.muted);
++    text(rect(col,y+h/2-9,280,41),30,app.info.display,p.ink);
++    y += h+16;
++    card(y,3*row);
++    toggle(NIGHT,y,"Night light",glyph_theme_night_light());
++    rule(y+row);
++    toggle(MOTION,y+row,"Window animations",glyph_theme_animations());
++    rule(y+row*2);
++    toggle(LIFT,y+2*row,"Lift dock icons on hover",g_glyph_theme.dock_lift);
++    y += 3*row+9;
++    hint(y,glyph_theme_animations() ? "Night light warms the entire display." :
++           "Dock lift pauses while animations are off.");
++    if (!compact) {
++        hint(y+48,"Window shortcuts");
++        hint(y+75,"Drag to a side to tile. Double-click a title bar to maximize.");
++    }
++}
++
++static int index3(int v, int a, int b, int c) { return v == a ? 0 : v == b ? 1 : v == c ? 2 : -1; }
++
++static void pointer_page(void)
++{
++    const char *speed[] = {"Slow","Normal","Fast"};
++    int y = top;
++    card(y,3*row);
++    segments(SPEED,y,"Pointer speed",speed,3,index3(glyph_theme_pointer_speed(),100,150,250));
++    rule(y+row);
++    toggle(NATURAL,y+row,"Natural scrolling",glyph_theme_natural_scroll());
++    rule(y+2*row);
++    segments(INTERVAL,y+2*row,"Double-click speed",speed,3,index3(g_glyph_theme.double_click_ms,600,400,250));
++    y += 3*row+19;
++    int h = compact ? 109 : 155;
++    card(y,h);
++    text(rect(x+22,y+h/2-34,width-186,32),20,"Try a double-click",p.ink);
++    text(rect(x+22,y+h/2,width-186,28),16,"Used in Files and on title bars.",p.muted);
++    glyph_ui_button(ui,TEST_CLICK,rect(x+width-178,y+h/2-22,155,44),GLYPH_TINTED,0,
++                    app.clicked ? "Got it" : "Test here",17,app.clicked ? GLYPH_CHECK : GLYPH_POINTER);
++}
++
++static void terminal(void)
++{
++    int y = top, h = compact ? 73 : 109, scheme = glyph_theme_term_scheme();
++    const glyph_term_theme_t *t = glyph_term_palette(scheme);
++    uint32_t bg = t->bg == GLYPH_TERM_DYN ? (glyph_theme_light() ? THEME_SURFACE : C_TERM_BG) : t->bg;
++    uint32_t fg = t->fg == GLYPH_TERM_DYN ? THEME_TEXT : t->fg;
++    box(rect(x,y,width,h),14,bg);
++    int size = glyph_theme_term_font_px();
++    if (size > 22) size = 22; /* keep hand-edited font sizes inside the sample */
++    int a = glyph_px(ui,x+20), b = glyph_px(ui,y+h/2);
++    if (g_font_mono) {
++        int px = glyph_px(ui,size), line = font_height(g_font_mono,px);
++        font_draw_text(ui->surface,g_font_mono,px,a,b-line-2,"$ echo LoricaOS",fg);
++        font_draw_text(ui->surface,g_font_mono,px,a,b+2,"LoricaOS",fg);
++        int cw = font_text_width(g_font_mono,px,"M"), cursor = glyph_theme_term_cursor();
++        draw_fill_rect(ui->surface,a+15*cw,b-(cursor == 2 ? 2 : line)-2,
++                       cursor == 1 ? 2 : cw,cursor == 2 ? 2 : line,fg);
++    } else text(rect(x+16,y,width/2,h),17,"$ pwd",fg);
++    right(rect(x+width-198,y+h/2-27,178,24),16,glyph_term_theme_name(scheme),fg);
++    for (int i=0; i<6; ++i) box(rect(x+width-144+22*i,y+h/2+7,15,15),4,t->ansi[i+1]);
++    y += h + (compact ? 9 : 16);
++    int step = (width+8)/3, bh = compact ? 27 : 37;
++    for (int i=0; i<glyph_term_theme_count(); ++i)
++        button(SCHEME+i,rect(x+i%3*step,y+i/3*(bh+6),step-8,bh),glyph_term_theme_name(i),
++               i == scheme ? GLYPH_PRIMARY : GLYPH_NEUTRAL);
++    y += ((glyph_term_theme_count()+2)/3)*(bh+6) + (compact ? 3 : 13);
++    const char *fonts[] = {"13 px","16 px","20 px"};
++    const char *cursor[] = {"Block","Beam","Line"};
++    const char *history[] = {"500","2,000","10,000"};
++    card(y,4*row);
++    segments(FONT,y,"Text size",fonts,3,index3(size,13,16,20));
++    rule(y+row);
++    segments(CURSOR,y+row,"Cursor",cursor,3,glyph_theme_term_cursor());
++    rule(y+2*row);
++    segments(HISTORY,y+2*row,"History lines",history,3,index3(glyph_theme_term_scrollback(),500,2000,10000));
++    rule(y+3*row);
++    toggle(BLINK,y+3*row,"Blink cursor",glyph_theme_term_blink());
++}
++
++static void clock_page(void)
++{
++    int offset = glyph_theme_tz_offset(), minutes = abs(offset);
++    char zone[32], clock[80] = "Time unavailable";
++    snprintf(zone,sizeof(zone),"UTC %c%02d:%02d",offset < 0 ? '-' : '+',minutes/60,minutes%60);
++    time_t now = time(NULL) + offset*60;
++    struct tm *tm = gmtime(&now);
++    if (tm) strftime(clock,sizeof(clock),glyph_theme_clock_format(),tm);
++    int y = top, h = compact ? 63 : 89;
++    card(y,h);
++    symbol(rect(x+19,y,32,h),GLYPH_CLOCK,p.accent);
++    text(rect(x+67,y,width-86,h),26,clock,p.ink);
++    y += h+12;
++    card(y,5*row);
++    toggle(CLOCK24,y,"24-hour time",glyph_theme_clock24());
++    rule(y+=row);
++    toggle(DATE,y,"Show date in menu bar",g_glyph_theme.clock_date);
++    rule(y+=row);
++    toggle(SECONDS,y,"Show seconds",g_glyph_theme.clock_seconds);
++    rule(y+=row);
++    text(rect(x+18,y,220,row),17,"Fixed UTC offset",p.ink);
++    button(ZONE_DOWN,rect(x+width-232,y+(row-32)/2,42,32),"−",GLYPH_SUBTLE);
++    center(rect(x+width-190,y,132,row),17,zone,p.ink);
++    button(ZONE_UP,rect(x+width-58,y+(row-32)/2,42,32),"+",GLYPH_SUBTLE);
++    rule(y+=row);
++    if (app.info.ntp < 0) pair(y,row,"Time sync","Unavailable");
++    else toggle(SYNC,y,"Allow network time sync",app.info.ntp);
++    hint(y+row+6,"Offsets change in 15-minute steps. No automatic daylight saving.");
++}
++
++static void lists(void)
++{
++    info_t *i = &app.info;
++    int is_disk = app.page == STORAGE;
++    int n = list_count(), y = top;
++    int step = compact ? 37 : 53;
++    if (!n) { hint(y,"No entries available."); return; }
++    int rows = n-app.first < ROWS ? n-app.first : ROWS;
++    card(y,step*rows);
++    for (int j=0; j<rows; ++j) {
++        int idx = app.first+j;
++        if (j) rule(y);
++        if (is_disk) {
++            disk_t *d = &i->disk[idx];
++            char value[96];
++            if (d->total) snprintf(value,sizeof(value),"%s    %llu of %llu MiB free",
++                                   d->type,d->free/1024,d->total/1024);
++            else snprintf(value,sizeof(value),"%s    Capacity not reported",d->type);
++            pair(y-3,step,d->point,value);
++            if (d->total) glyph_ui_progress(ui,rect(x+18,y+step-8,width-36,4),
++                                            (int)((d->total-d->free)*100/d->total));
++        } else {
++            glyph_app_t *a = &i->apps[idx];
++            int size = compact ? 25 : 32;
++            glyph_icon_draw(ui->surface,a->id,a->name,glyph_px(ui,x+14),
++                            glyph_px(ui,y+(step-size)/2),glyph_px(ui,size));
++            text(rect(x+58,y,174,step),17,a->name,p.ink);
++            right(rect(x+240,y,width-258,step),15,i->policy[idx],p.muted);
++        }
++        y += step;
++    }
++    y += 8;
++    if (n > ROWS) {
++        char range[64];
++        snprintf(range,sizeof(range),"%d–%d of %d",app.first+1,app.first+rows,n);
++        text(rect(x+2,y,200,32),16,range,p.muted);
++        if (app.first) button(PREVIOUS,rect(x+width-196,y,92,32),"Previous",GLYPH_NEUTRAL);
++        if (app.first+rows < n) button(NEXT,rect(x+width-96,y,96,32),"Next",GLYPH_NEUTRAL);
++        y += 36;
++    }
++    if (!is_disk) hint(y,"Declared policies for installed apps. These are not live grants.");
++    else if (i->smart[0]) { hint(y,i->smart); hint(y+23,i->wear); }
++    else hint(y,"Drive health is not reported by this device.");
++}
++
++static void system_page(void)
++{
++    info_t *i = &app.info;
++    int y = top, h = compact ? 59 : 100;
++    int size = compact ? 46 : 72;
++    glyph_icon_draw(ui->surface,"LoricaOS",NULL,glyph_px(ui,x),glyph_px(ui,y+3),glyph_px(ui,size));
++    text(rect(x+size+15,y+2,width-264,h/2),24,"LoricaOS",p.ink);
++    text(rect(x+size+15,y+h/2,width-264,23),16,i->version,p.muted);
++    button(MONITOR,rect(x+width-160,y+(h-38)/2,160,38),"System Monitor",GLYPH_NEUTRAL);
++    y += h+7;
++    int line = compact ? 31 : 42;
++    card(y,6*line);
++    pair(y,line,"Kernel",i->kernel);
++    pair(y+=line,line,"Processor",i->cpu);
++    pair(y+=line,line,"Logical CPUs",i->cores);
++    pair(y+=line,line,"Memory",i->memory);
++    pair(y+=line,line,"Architecture",i->arch);
++    pair(y+=line,line,"Uptime",i->uptime);
++    y += line+12;
++    text(rect(x,y,125,39),17,"Device name",p.ink);
++    glyph_ui_field(ui,HOST,rect(x+126,y,width-234,39),0,app.edit,"Hostname",GLYPH_NONE);
++    button(RENAME,rect(x+width-98,y,98,39),"Apply",GLYPH_PRIMARY);
++    hint(y+43,"Changing the name requires permission and lasts until restart.");
++}
++
++static void other_pages(void)
++{
++    info_t *i = &app.info;
++    int y = top, h = compact ? 72 : 108;
++    if (app.page == NETWORK) {
++        card(y,h);
++        badge(x+18,y+h/2-20,40,NETWORK);
++        text(rect(x+76,y,width-300,h),21,i->network,p.ink);
++        button(NETMAN,rect(x+width-208,y+(h-38)/2,190,38),"Network Manager",GLYPH_TINTED);
++        y += h+15;
++        card(y,4*row);
++        pair(y,row,"IPv4 address",i->address);
++        pair(y+row,row,"Subnet mask",i->mask);
++        pair(y+2*row,row,"Gateway",i->gateway);
++        pair(y+3*row,row,"MAC address",i->mac);
++        hint(y+4*row+9,"An IP address alone does not establish internet access.");
++    } else if (app.page == ALERTS) {
++        card(y,2*row);
++        toggle(BANNERS,y,"Show Wi-Fi availability banners",g_glyph_theme.wifi_banners);
++        rule(y+row);
++        toggle(BADGE,y+row,"Show unread dot on the bell",g_glyph_theme.notification_badge);
++        y += 2*row+6;
++        hint(y,"The inbox keeps notifications even when banners are off.");
++        y += compact ? 40 : 66;
++        int level = app.dragging ? app.volume : g_glyph_theme.media_volume;
++        char percent[16];
++        snprintf(percent,sizeof(percent),"%d%%",level);
++        card(y,compact ? 127 : 158);
++        int mid = y+(compact ? 64 : 80);
++        text(rect(x+22,y+10,width-155,32),19,"Media volume",p.ink);
++        right(rect(x+width-122,y+10,100,32),18,percent,p.accent);
++        button(QUIETER,rect(x+18,mid-16,42,32),"−",GLYPH_SUBTLE);
++        glyph_rect_t r = rect(x+72,mid-15,width-144,30);
++        glyph_ui_add(ui,VOLUME,r,0);
++        app.track = glyph_pixels(ui,r);
++        glyph_ui_progress(ui,rect(r.x,r.y+12,r.w,6),level);
++        box(rect(r.x+r.w*level/100-8,mid-8,16,16),8,p.accent);
++        focus(VOLUME,r,10);
++        button(LOUDER,rect(x+width-60,mid-16,42,32),"+",GLYPH_SUBTLE);
++        text(rect(x+22,mid+19,width-45,36),15,"Adjusts Tunes and Video, not the hardware mixer.",p.muted);
++        button(TUNES,rect(x+width-132,y+(compact ? 137 : 174),132,35),"Open Tunes",GLYPH_NEUTRAL);
++    } else if (app.page == ACCOUNT) {
++        card(y,h);
++        badge(x+18,y+h/2-22,44,ACCOUNT);
++        text(rect(x+80,y,width-260,h),24,i->user,p.ink);
++        button(LOCK,rect(x+width-159,y+h/2-18,141,36),"Lock Screen",GLYPH_TINTED);
++        y += h+16;
++        card(y,4*row);
++        pair(y,row,"User ID",i->uid);
++        pair(y+row,row,"Home folder",i->home);
++        pair(y+2*row,row,"Device name",i->hostname);
++        rule(y+3*row);
++        if (i->login < 0) pair(y+3*row,row,"Automatic login","Unavailable");
++        else if (!i->login && !i->root_account) pair(y+3*row,row,"Automatic login","Off");
++        else toggle(LOGIN,y+3*row,"Automatic login",i->login);
++        char message[112];
++        if (i->login > 0) snprintf(message,sizeof(message),"Automatic login is set to %s.",i->automatic);
++        else if (!i->login && !i->root_account) strcpy(message,"This system cannot enable automatic login for a named user.");
++        else strcpy(message,"Automatic login is a system setting, not a per-user preference.");
++        hint(y+4*row+8,message);
++    } else {
++        const char *names[] = {"Lock Screen","Sign Out","Restart","Power Off"};
++        const char *notes[] = {"Keep your windows open.","Return to the sign-in screen.",
++                               "Close all apps and restart.","Shut down this computer."};
++        const int ids[] = {LOCK,SIGNOUT,RESTART,HALT};
++        int step = compact ? 74 : 100;
++        for (int j=0; j<4; ++j) {
++            card(y,step-10);
++            symbol(rect(x+18,y,28,step-10),j == 0 ? GLYPH_LOCK : j == 1 ? GLYPH_LOGOUT :
++                   j == 2 ? GLYPH_REFRESH : GLYPH_POWER,j == 3 ? p.error : p.accent);
++            text(rect(x+62,y,width-240,step-10),17,notes[j],p.ink);
++            button(ids[j],rect(x+width-158,y+(step-48)/2,140,38),names[j],
++                   j == 3 ? GLYPH_DANGER : GLYPH_NEUTRAL);
++            y += step;
++        }
++        hint(y,"Save your work before signing out, restarting or shutting down.");
++    }
++}
++
++static void query_results(void)
++{
++    text(rect(x,12,width,44),28,"Search results",p.ink);
++    if (!app.found) { hint(top,"No matching settings. Try “glass”, “clock” or “mouse”."); return; }
++    int step = compact ? 31 : 42;
++    for (int i=0; i<app.found; ++i) {
++        int n = app.matches[i], y = top+i*step;
++        int id = RESULT+i;
++        glyph_rect_t r = rect(x,y,width,step-1);
++        glyph_widget_state_t state = glyph_ui_add(ui,id,r,0);
++        if (app.choice == i || state == GLYPH_WS_HOVER || state == GLYPH_WS_PRESSED)
++            box(r,9,app.choice == i ? p.tint : p.raised);
++        badge(x+12,y+(step-22)/2,22,n);
++        text(rect(x+44,y,width/2-44,step),17,pages[n].name,p.ink);
++        right(rect(x+width/2,y,width/2-49,step),16,app.label[n],p.muted);
++        symbol(rect(x+width-34,y,18,step),GLYPH_NEXT,p.muted);
++    }
++}
++
++static void modal(void)
++{
++    const char *title, *notice, *ok = "Apply";
++    switch (app.confirm) {
++    case RESET: title = "Restore default appearance?"; ok = "Restore";
++        notice = "Use Dark, Indigo, Frosted and the LoricaOS wallpaper."; break;
++    case HALT: case RESTART:
++        title = app.confirm == HALT ? "Power off this computer?" : "Restart this computer?";
++        ok = app.confirm == HALT ? "Power Off" : "Restart";
++        notice = "All apps will close. Save your work first."; break;
++    case LOGIN:
++        title = app.info.login ? "Turn off automatic login?" : "Enable automatic login for root?";
++        notice = app.info.login ? "The next boot will require sign-in." :
++                 "Anyone at this computer could sign in as root without a password."; break;
++    case SYNC: title = app.info.ntp ? "Disable time sync?" : "Enable time sync?";
++        notice = "This changes the system policy for all accounts."; break;
++    default: title = "Change the device name until restart?"; notice = app.edit; break;
++    }
++    draw_blend_rect(ui->surface,0,0,ui->surface->w,ui->surface->h,0x080c1a,146);
++    glyph_ui_begin(ui,&app.surface,ui->width);
++    p = ui->colors;
++    int left = (ui->width-552)/2, y = (ui->height-187)/2;
++    box(rect(left,y,552,187),18,p.canvas);
++    glyph_ui_outline(ui,rect(left,y,552,187),18,1,p.line);
++    text(rect(left+24,y+19,504,39),24,title,p.ink);
++    text(rect(left+24,y+60,504,35),16,notice,p.muted);
++    button(CANCEL,rect(left+237,y+121,132,41),"Cancel",GLYPH_NEUTRAL);
++    button(ACCEPT,rect(left+381,y+121,145,41),ok,
++           app.confirm == RESTART || app.confirm == HALT || app.confirm == LOGIN ? GLYPH_DANGER : GLYPH_PRIMARY);
++}
++
++void render(void)
++{
++    app.dirty = 0;
++    int logical = app.surface.w < WIDTH ? app.surface.w : WIDTH;
++    if (logical < 798) logical = 798;
++    glyph_ui_begin_glass(ui,&app.surface,logical);
++    p = ui->colors;
++    compact = ui->height < 550;
++    rail = compact ? 207 : 222;
++    x = rail + (compact ? 23 : 30);
++    width = ui->width - x - (x-rail);
++    top = compact ? 55 : 75;
++    row = compact ? 44 : 62;
++    draw_fill_rect(&app.surface,0,0,app.surface.w,app.surface.h,p.canvas);
++    navigation();
++    if (*app.query) query_results();
++    else {
++        text(rect(x,0,width-155,top),compact ? 28 : 33,pages[app.page].name,p.ink);
++        int action_width = 0;
++        if (app.page == APPEARANCE) {
++            button(RESET,rect(x+width-145,(top-32)/2,145,32),"Reset appearance",GLYPH_SUBTLE);
++            action_width = 158;
++        } else if (app.page == SYSTEM || app.page == NETWORK || app.page == STORAGE || app.page == ACCESS) {
++            button(REFRESH,rect(x+width-92,(top-32)/2,92,32),"Refresh",GLYPH_SUBTLE);
++            action_width = 104;
++        }
++        int start = glyph_ui_width(ui,compact ? 28 : 33,pages[app.page].name)+16;
++        if (*app.status) right(rect(x+start,0,width-start-action_width,top),15,app.status,app.error ? p.error : p.muted);
++        switch (app.page) {
++        case APPEARANCE: appearance(); break;
++        case DESKTOP: desktop(); break;
++        case POINTER: pointer_page(); break;
++        case TERMINAL: terminal(); break;
++        case CLOCK: clock_page(); break;
++        case SYSTEM: system_page(); break;
++        case STORAGE: case ACCESS: lists(); break;
++        default: other_pages(); break;
++        }
++    }
++    if (app.confirm) modal();
++    if (app.choosing) glyph_dialog_draw(&app.chooser,&app.surface);
++    lumen_window_present(app.win);
++}

@@ -1,0 +1,898 @@
+diff --git a/lumen-2048/src/main.c b/lumen-2048/src/main.c
+--- a/lumen-2048/src/main.c
++++ b/lumen-2048/src/main.c
+@@ -237,7 +237,7 @@
+     g.dirty = 0;
+     surface_t *s = &g.surf;
+ 
+-    draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, C_BG);
++    draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, glyph_glass(C_BG, GLYPH_GLASS_BODY));
+ 
+     /* Header: title + score / best boxes. */
+     text_sz(42, MARGIN, 14, "2048", C_GOLD);
+@@ -315,7 +315,7 @@
+     g.lfd = lumen_connect_retry();
+     if (g.lfd < 0) { dprintf(2, "[2048] lumen_connect failed (%d)\n", g.lfd); return 1; }
+ 
+-    g.lwin = lumen_window_create(g.lfd, "2048", WIN_W, WIN_H);
++    g.lwin = lumen_window_create_ex(g.lfd, "2048", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g.lwin) { dprintf(2, "[2048] window_create failed\n"); close(g.lfd); return 1; }
+ 
+     g.fb_w = g.lwin->w; g.fb_h = g.lwin->h;
+diff --git a/lumen-calculator/src/main.c b/lumen-calculator/src/main.c
+--- a/lumen-calculator/src/main.c
++++ b/lumen-calculator/src/main.c
+@@ -686,7 +686,7 @@
+     }
+     g_st.dirty = 0;
+     action_count = 0;
+-    glyph_ui_begin(&form, &g_st.surf, WIN_W);
++    glyph_ui_begin_glass(&form, &g_st.surf, WIN_W);
+     glyph_rect_t area = {0,0,WIN_W,form.height};
+     glyph_ui_box(&form, area, 0, form.colors.canvas);
+     area = glyph_inset(area, SP_4);
+@@ -755,7 +755,7 @@
+     }
+ 
+     g_st.lwin = lumen_window_create_ex(g_st.lfd, "Calculator", WIN_W, WIN_H,
+-                                        LUMEN_WIN_FLAG_ADAPTIVE);
++                                        LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+     if (!g_st.lwin) {
+         dprintf(2, "[CALC] lumen_window_create failed\n");
+         close(g_st.lfd);
+diff --git a/lumen-calendar/src/main.c b/lumen-calendar/src/main.c
+--- a/lumen-calendar/src/main.c
++++ b/lumen-calendar/src/main.c
+@@ -201,18 +201,18 @@
+     if (!g.dirty) return;
+     g.dirty = 0;
+     surface_t *s = &g.surf;
+-    draw_fill_rect(s, 0, 0, g.w, g.h, THEME_SURFACE);
++    draw_fill_rect(s, 0, 0, g.w, g.h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+ 
+     /* Header: month + year (centered), live clock right, nav arrows. */
+     char title[32];
+     snprintf(title, sizeof(title), "%s %d", month_name(g.month), g.year);
+     int tw = glyph_text_width(title);
+     draw_text_ui(s, (g.w - tw) / 2, 16, title, THEME_TEXT);
+-    draw_text_ui(s, 16, 16, "‹", THEME_TEXT_DIM);
+-    draw_text_ui(s, g.w - 24, 16, "›", THEME_TEXT_DIM);
++    draw_text_ui(s, 16, 16, "‹", glyph_glass_muted());
++    draw_text_ui(s, g.w - 24, 16, "›", glyph_glass_muted());
+     if (g.clockstr[0]) {
+         int cw = glyph_text_width(g.clockstr);
+-        draw_text_ui(s, (g.w - cw) / 2, 44, g.clockstr, THEME_TEXT_DIM);
++        draw_text_ui(s, (g.w - cw) / 2, 44, g.clockstr, glyph_glass_muted());
+     }
+ 
+     /* Weekday labels. */
+@@ -220,7 +220,7 @@
+     for (int i = 0; i < 7; i++) {
+         int lw = glyph_text_width(wd[i]);
+         draw_text_ui(s, GRID_X + i * CELL_W + (CELL_W - lw) / 2, 66,
+-                     wd[i], i == 0 || i == 6 ? THEME_ACCENT : THEME_TEXT_DIM);
++                     wd[i], i == 0 || i == 6 ? THEME_ACCENT : glyph_glass_muted());
+     }
+ 
+     /* Day cells. */
+@@ -246,7 +246,7 @@
+     if (g.sel > 0) {
+         char lbl[48];
+         snprintf(lbl, sizeof(lbl), "%s %d — note:", month_name(g.month), g.sel);
+-        draw_text_ui(s, GRID_X, NOTE_Y, lbl, THEME_TEXT_DIM);
++        draw_text_ui(s, GRID_X, NOTE_Y, lbl, glyph_glass_muted());
+         int fy = NOTE_Y + 20, fw = g.w - 2 * GRID_X;
+         draw_rounded_rect(s, GRID_X, fy, fw, 30, R_SM, THEME_INPUT_BG);
+         draw_rounded_outline(s, GRID_X, fy, fw, 30, R_SM, 1, THEME_BORDER);
+@@ -254,7 +254,7 @@
+         draw_text_ui(s, GRID_X + 10, ty, g.edit, THEME_TEXT);
+         int cxx = GRID_X + 10 + glyph_text_width(g.edit);
+         draw_fill_rect(s, cxx + 1, ty, 2, glyph_text_height(), THEME_ACCENT);
+-        draw_text_ui(s, GRID_X, fy + 36, "Enter saves · Esc reverts", THEME_TEXT_DIM);
++        draw_text_ui(s, GRID_X, fy + 36, "Enter saves · Esc reverts", glyph_glass_muted());
+     }
+ 
+     lumen_window_present(g.lwin);
+@@ -362,7 +362,7 @@
+ 
+     g.lfd = lumen_connect_retry();
+     if (g.lfd < 0) { dprintf(2, "[CAL] lumen_connect failed\n"); return 1; }
+-    g.lwin = lumen_window_create(g.lfd, "Calendar", WIN_W, WIN_H);
++    g.lwin = lumen_window_create_ex(g.lfd, "Calendar", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g.lwin) { dprintf(2, "[CAL] window_create failed\n"); close(g.lfd); return 1; }
+     g.w = g.lwin->w; g.h = g.lwin->h;
+     g.surf = (surface_t){ .buf = (uint32_t *)g.lwin->backbuf,
+diff --git a/lumen-editor/src/main.c b/lumen-editor/src/main.c
+--- a/lumen-editor/src/main.c
++++ b/lumen-editor/src/main.c
+@@ -381,9 +381,14 @@
+     ed.surface = (surface_t){win->backbuf,w,h,win->stride};
+     surface_t *s = &ed.surface;
+     glyph_ui_t *u = &ed.ui;
++    /* Keep the paper, active line and selection independent of the backdrop. */
+     glyph_ui_begin(u,s,w);
++    glyph_colors_t paper = u->colors;
++    glyph_ui_begin_glass(u,s,w);
+     glyph_colors_t p = u->colors;
+-    draw_fill_rect(s,0,0,w,h,p.canvas);
++    draw_fill_rect(s,0,0,w,BAR,p.canvas);
++    draw_fill_rect(s,0,BAR,w,h-BAR-FOOT,paper.canvas);
++    draw_fill_rect(s,0,h-FOOT,w,FOOT,p.canvas);
+     int actions = w >= 525 ? 244 : 90;
+     char dir[GLYPH_PATH] = "";
+     if (ed.snapshot) {
+@@ -410,17 +415,17 @@
+         int y = BAR+6+row*ROW;
+         size_t end = following(i);
+         int active = ed.pos >= i && ed.pos < end;
+-        if (active) glyph_ui_box(u,(glyph_rect_t){8,y,w-16,ROW},6,p.raised);
++        if (active) glyph_ui_box(u,(glyph_rect_t){8,y,w-16,ROW},6,paper.raised);
+         char index[20];
+         snprintf(index,sizeof(index),"%d",number);
+-        glyph_ui_text(u,(glyph_rect_t){9,y,38,ROW},14,GLYPH_RIGHT,index,active?p.accent:p.muted);
++        glyph_ui_text(u,(glyph_rect_t){9,y,38,ROW},14,GLYPH_RIGHT,index,active?paper.accent:paper.muted);
+         int col = 0;
+         for (size_t j = i; j < end; j = next(j)) {
+             int x = GUTTER+(col-ed.left)*ed.cell;
+             if (x >= w-10-ed.cell) break;
+             int nc = advance(j,col);
+             if (x >= GUTTER) {
+-                if (j >= lo() && j < hi()) draw_fill_rect(s,x,y,(nc-col)*ed.cell,ROW,p.tint);
++                if (j >= lo() && j < hi()) draw_fill_rect(s,x,y,(nc-col)*ed.cell,ROW,paper.tint);
+                 if (ed.focused && j == ed.pos) draw_fill_rect(s,x-1,y+2,2,ROW-4,p.accent);
+                 if (!newline(j) && ed.text[j] && ed.text[j] != '\t') {
+                     char cell[5] = {0};
+@@ -473,7 +478,7 @@
+     signal(SIGTERM,stop);
+     signal(SIGPIPE,SIG_IGN);
+     ed.win = lumen_window_create_ex(fd,"Text Editor",640,460,
+-                   LUMEN_WIN_FLAG_RESIZABLE|LUMEN_WIN_FLAG_ADAPTIVE);
++                   LUMEN_WIN_FLAG_RESIZABLE|LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+     if (!ed.win) return 1;
+     font_init();
+     ed.cell = g_font_mono ? font_text_width(g_font_mono,18,"M") : FONT_W;
+diff --git a/lumen-feeds/src/main.c b/lumen-feeds/src/main.c
+--- a/lumen-feeds/src/main.c
++++ b/lumen-feeds/src/main.c
+@@ -90,18 +90,18 @@
+  * switch AND the runtime accent picker like the rest of the suite. These were
+  * previously a private hardcoded palette that (a) stayed dark in light mode and
+  * (b) baked in the OLD blue accent (0x00305880 / 0x004488CC) that no longer
+- * matches the default indigo or any of the 8 accent presets. All tokens are
+- * safely off the frost color-key (0x000A0A14), so no ghosting. */
+-#define FEEDS_BG    THEME_BG            /* window backdrop */
+-#define FEEDS_PANE  THEME_SURFACE       /* pane body */
+-#define FEEDS_HDRBG THEME_SURFACE_2     /* pane header strip */
+-#define FEEDS_BAR   THEME_SURFACE_2     /* top bar */
++ * matches the default indigo or any of the 8 accent presets. Only the navigation panes
++ * use glass. The article itself stays opaque. */
++#define FEEDS_BG    glyph_glass(THEME_BG, GLYPH_GLASS_BODY)            /* window backdrop */
++#define FEEDS_PANE  glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY)       /* pane body */
++#define FEEDS_HDRBG glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD)     /* pane header strip */
++#define FEEDS_BAR   glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_TITLE)     /* top bar */
+ #define FEEDS_SEL   THEME_SELECTION     /* selection in a FOCUSED pane (accent) */
+ #define FEEDS_SEL_D THEME_HOVER         /* selection in an UNFOCUSED pane (subtle) */
+ #define FEEDS_DIV   THEME_BORDER        /* divider / borders */
+ #define FEEDS_DOT   THEME_ACCENT        /* unread accent dot */
+-#define FEEDS_DIM   THEME_TEXT_DIM      /* read / secondary text */
+-#define FEEDS_DIMR  THEME_TEXT_DIM      /* dates (was a slightly-brighter dim) */
++#define FEEDS_DIM   glyph_glass_muted()      /* read / secondary text */
++#define FEEDS_DIMR  glyph_glass_muted()      /* dates (was a slightly-brighter dim) */
+ /* draw.h provides: C_TEXT, C_SUBTLE, C_ACCENT, C_RED, C_TITLE_T, C_INPUT_BG,
+  * C_INPUT_BD -- reused directly below. */
+ 
+@@ -403,7 +403,7 @@
+     draw_fill_rect(s, x, PANE_Y, w, PANE_HDR_H, FEEDS_HDRBG);
+     draw_fill_rect(s, x, PANE_Y + PANE_HDR_H - 1, w, 1, FEEDS_DIV);
+     text(FS_HDR, x + PAD, PANE_Y + (PANE_HDR_H - FS_HDR) / 2 - 1, label,
+-         focused ? C_ACCENT : C_SUBTLE);
++         focused ? C_ACCENT : glyph_glass_muted());
+ }
+ 
+ static void render_feeds_pane(void)
+@@ -583,7 +583,7 @@
+     surface_t *s = &A.surf;
+     int x = p3_x(), w = p3_w();
+     int focused = (A.focus == PANE_READER);
+-    draw_fill_rect(s, x, PANE_Y, w, pane_h(), FEEDS_PANE);
++    draw_fill_rect(s, x, PANE_Y, w, pane_h(), THEME_SURFACE); /* article */
+     pane_header(x, w, "Reader", focused);
+ 
+     feed_item_t *it = cur_item();
+@@ -1057,7 +1057,7 @@
+         if (win_h < 400) win_h = 400;
+     }
+ 
+-    A.lwin = lumen_window_create(A.lfd, "Feeds", win_w, win_h);
++    A.lwin = lumen_window_create_ex(A.lfd, "Feeds", win_w, win_h, LUMEN_WIN_FLAG_GLASS);
+     if (!A.lwin) {
+         dprintf(2, "[feeds] lumen_window_create failed\n");
+         close(A.lfd);
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -569,11 +569,12 @@
+     fm.surface = (surface_t){fm.win->backbuf,w,h,fm.win->stride};
+     surface_t *s = &fm.surface;
+     glyph_ui_t *u = &fm.ui;
+-    glyph_ui_begin(u,s,w);
++    glyph_ui_begin_glass(u,s,w);
+     glyph_colors_t p = u->colors;
+     draw_fill_rect(s,0,0,w,h,p.canvas);
+     if (left) {
+-        draw_fill_rect(s,0,0,left,h,p.recessed);
++        draw_fill_rect(s,0,0,left,h,p.rail);
++        draw_fill_rect(s,left-1,0,1,h,p.line);
+         glyph_ui_text(u,(glyph_rect_t){20,14,120,32},23,GLYPH_LEFT,"Places",p.ink);
+         int home = strcmp(fm.home,"/") && path_within(fm.cwd,fm.home);
+         sidebar(HOME,62,"Home",GLYPH_HOME,home);
+@@ -689,7 +690,7 @@
+     if (fd < 0) return 1;
+     signal(SIGPIPE,SIG_IGN);
+     signal(SIGTERM,stop);
+-    fm.win = lumen_window_create_ex(fd,"Files",640,480,LUMEN_WIN_FLAG_RESIZABLE|LUMEN_WIN_FLAG_ADAPTIVE);
++    fm.win = lumen_window_create_ex(fd,"Files",640,480,LUMEN_WIN_FLAG_RESIZABLE|LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+     if (!fm.win) return 1;
+     font_init();
+     publish();
+diff --git a/lumen-imageviewer/src/main.c b/lumen-imageviewer/src/main.c
+--- a/lumen-imageviewer/src/main.c
++++ b/lumen-imageviewer/src/main.c
+@@ -59,8 +59,8 @@
+ 
+ /* Canvas fill: the themed surface so the viewer follows the light/dark switch
+  * like the rest of the suite instead of a private near-black in neither palette.
+- * THEME_SURFACE is already off the frost color-key. */
+-#define BG_COLOR  THEME_SURFACE
++ * Decoded XRGB pixels are always opaque on glass. */
++#define BG_COLOR  glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY)
+ 
+ #define STATUS_H  24           /* bottom status / drag-chip strip */
+ #define DRAG_SLOP 6            /* px before a press becomes a drag */
+@@ -361,7 +361,7 @@
+             snprintf(msg, sizeof(msg), "Cannot open %s", g_v.base);
+         else
+             snprintf(msg, sizeof(msg), "No image — press Esc to quit");
+-        draw_centered_msg(msg, C_SUBTLE);
++        draw_centered_msg(msg, glyph_glass_muted());
+         if (g_v.lwin) lumen_window_present(g_v.lwin);
+         return;
+     }
+@@ -384,7 +384,7 @@
+ 
+     /* Status / drag chip along the bottom. */
+     int sy = g_v.win_h - STATUS_H;
+-    draw_fill_rect(s, 0, sy, g_v.win_w, STATUS_H, C_BAR);
++    draw_fill_rect(s, 0, sy, g_v.win_w, STATUS_H, glyph_glass(C_BAR, GLYPH_GLASS_TITLE));
+     char st[320];
+     int zpct = (int)(g_v.zoom * 100.0f + 0.5f);
+     if (s_nfiles > 1 && s_cur >= 0)
+@@ -393,7 +393,7 @@
+     else
+         snprintf(st, sizeof(st), "%s   %dx%d   %d%%",
+                  g_v.base, g_v.img.w, g_v.img.h, zpct);
+-    draw_text_ui(s, 8, sy + (STATUS_H - glyph_text_height()) / 2, st, C_SUBTLE);
++    draw_text_ui(s, 8, sy + (STATUS_H - glyph_text_height()) / 2, st, glyph_glass_muted());
+ 
+     if (g_v.lwin) lumen_window_present(g_v.lwin);
+ }
+@@ -565,7 +565,7 @@
+         if (g_v.win_h < MIN_WIN_H) g_v.win_h = MIN_WIN_H;
+     }
+ 
+-    g_v.lwin = lumen_window_create(g_v.lfd, "Images", g_v.win_w, g_v.win_h);
++    g_v.lwin = lumen_window_create_ex(g_v.lfd, "Images", g_v.win_w, g_v.win_h, LUMEN_WIN_FLAG_GLASS);
+     if (!g_v.lwin) {
+         dprintf(2, "[IMG] window create failed\n");
+         close(g_v.lfd);
+diff --git a/lumen-minesweeper/src/main.c b/lumen-minesweeper/src/main.c
+--- a/lumen-minesweeper/src/main.c
++++ b/lumen-minesweeper/src/main.c
+@@ -396,8 +396,8 @@
+     surface_t *s = &g.surf;
+ 
+     /* Background + header strip. */
+-    draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, C_BG);
+-    draw_fill_rect(s, 0, 0, g.fb_w, HDR_H, C_HDR);
++    draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, glyph_glass(C_BG, GLYPH_GLASS_BODY));
++    draw_fill_rect(s, 0, 0, g.fb_w, HDR_H, glyph_glass(C_HDR, GLYPH_GLASS_TITLE));
+ 
+     /* Mines-remaining (mines − flags) on the left, restart face center. */
+     draw_counter(MARGIN, MINES - g.flags, C_LCD);
+@@ -481,7 +481,7 @@
+         return 1;
+     }
+ 
+-    g.lwin = lumen_window_create(g.lfd, "Minesweeper", WIN_W, WIN_H);
++    g.lwin = lumen_window_create_ex(g.lfd, "Minesweeper", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g.lwin) {
+         dprintf(2, "[minesweeper] window_create failed\n");
+         close(g.lfd);
+diff --git a/lumen-netman/src/main.c b/lumen-netman/src/main.c
+--- a/lumen-netman/src/main.c
++++ b/lumen-netman/src/main.c
+@@ -218,7 +218,7 @@
+ 
+ static int draw_card(int x, int y, int w, int h)
+ {
+-    draw_rounded_rect(&g_st.surf, x, y, w, h, CARD_R, THEME_SURFACE_2);
++    draw_rounded_rect(&g_st.surf, x, y, w, h, CARD_R, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD));
+     return y + CARD_PAD;
+ }
+ 
+@@ -226,7 +226,7 @@
+ static int kv_row(int x, int w, int y, const char *label, const char *value,
+                   uint32_t vcolor)
+ {
+-    draw_text_sz(TYPE_BODY, x + CARD_PAD, y, label, THEME_TEXT_DIM);
++    draw_text_sz(TYPE_BODY, x + CARD_PAD, y, label, glyph_glass_muted());
+     int vw = text_w(TYPE_BODY, value);
+     draw_text_sz(TYPE_BODY, x + w - CARD_PAD - vw, y, value, vcolor);
+     return y + ROW_H;
+@@ -258,7 +258,7 @@
+ 
+     surface_t *s = &g_st.surf;
+     int cw = WIN_W - 2 * PAD;
+-    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, THEME_SURFACE);
++    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+ 
+     int connected = g_st.have_net && g_st.net.ip != 0;
+ 
+@@ -268,12 +268,12 @@
+     int dot_cx = PAD + CARD_PAD + 8;
+     int dot_cy = PAD + sc_h / 2;
+     draw_circle_filled(s, dot_cx, dot_cy, 8,
+-                       connected ? THEME_OK : THEME_TEXT_FAINT);
++                       connected ? THEME_OK : glyph_glass_faint());
+     int tx = dot_cx + 8 + SP_4;
+     draw_text_sz(TYPE_TITLE, tx, PAD + SP_4,
+                  connected ? "Connected" : "Not connected", THEME_TEXT);
+     draw_text_sz(TYPE_CAPTION, tx, PAD + SP_4 + TYPE_TITLE + SP_1,
+-                 "eth0  \xc2\xb7  Ethernet", THEME_TEXT_DIM);
++                 "eth0  \xc2\xb7  Ethernet", glyph_glass_muted());
+ 
+     /* ── Details card ── */
+     int dc_y = PAD + sc_h + SP_4;
+@@ -292,10 +292,10 @@
+         y = kv_row(PAD, cw, y, "Gateway", buf, THEME_TEXT);
+         y = kv_row(PAD, cw, y, "DNS", g_st.dns[0] ? g_st.dns : "—", THEME_TEXT);
+     } else {
+-        y = kv_row(PAD, cw, y, "IPv4 Address", "—", THEME_TEXT_DIM);
+-        y = kv_row(PAD, cw, y, "Subnet Mask", "—", THEME_TEXT_DIM);
+-        y = kv_row(PAD, cw, y, "Gateway", "—", THEME_TEXT_DIM);
+-        y = kv_row(PAD, cw, y, "DNS", "—", THEME_TEXT_DIM);
++        y = kv_row(PAD, cw, y, "IPv4 Address", "—", glyph_glass_muted());
++        y = kv_row(PAD, cw, y, "Subnet Mask", "—", glyph_glass_muted());
++        y = kv_row(PAD, cw, y, "Gateway", "—", glyph_glass_muted());
++        y = kv_row(PAD, cw, y, "DNS", "—", glyph_glass_muted());
+     }
+     snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+              g_st.net.mac[0], g_st.net.mac[1], g_st.net.mac[2],
+@@ -312,7 +312,7 @@
+     int wc_h = by - SP_4 - wc_y;
+     draw_card(PAD, wc_y, cw, wc_h);
+     draw_text_sz(TYPE_CAPTION, PAD + CARD_PAD, wc_y + CARD_PAD,
+-                 "WI-FI NETWORKS", THEME_TEXT_DIM);
++                 "WI-FI NETWORKS", glyph_glass_muted());
+     int list_y = wc_y + CARD_PAD + TYPE_CAPTION + SP_3;
+     int row_step = ROW_H + 2;
+     int avail_rows = (wc_y + wc_h - CARD_PAD - list_y) / row_step;
+@@ -320,10 +320,10 @@
+ 
+     if (g_st.wifi_n < 0) {
+         draw_text_sz(TYPE_BODY, PAD + CARD_PAD, list_y,
+-                     "No Wi-Fi adapter detected", THEME_TEXT_FAINT);
++                     "No Wi-Fi adapter detected", glyph_glass_faint());
+     } else if (g_st.wifi_n == 0) {
+         draw_text_sz(TYPE_BODY, PAD + CARD_PAD, list_y,
+-                     "No networks found", THEME_TEXT_FAINT);
++                     "No networks found", glyph_glass_faint());
+     } else {
+         int rows = g_st.wifi_n < avail_rows ? g_st.wifi_n : avail_rows;
+         g_st.wifi_rows=rows;
+@@ -343,17 +343,17 @@
+                 snprintf(chb, sizeof(chb), "ch %d", w->channel);
+                 int chw = text_w(TYPE_CAPTION, chb);
+                 rx -= chw;
+-                draw_text_sz(TYPE_CAPTION, rx, ry + 1, chb, THEME_TEXT_FAINT);
++                draw_text_sz(TYPE_CAPTION, rx, ry + 1, chb, glyph_glass_faint());
+                 rx -= SP_3;
+             }
+             if (w->sec)
+-                draw_lock(rx - 12, ry, THEME_TEXT_DIM);
++                draw_lock(rx - 12, ry, glyph_glass_muted());
+         }
+         if (g_st.wifi_n > rows) {
+             char more[24];
+             snprintf(more, sizeof(more), "+%d more", g_st.wifi_n - rows);
+             draw_text_sz(TYPE_CAPTION, PAD + CARD_PAD, list_y + rows * row_step,
+-                         more, THEME_TEXT_FAINT);
++                         more, glyph_glass_faint());
+         }
+     }
+ 
+@@ -366,7 +366,7 @@
+         : "No lease. Check the cable or DHCP server.";
+     draw_text_sz(TYPE_CAPTION, bx + bw + SP_4,
+                  by + (bh - TYPE_CAPTION) / 2 - 1,
+-                 g_st.status[0]?g_st.status:hint, THEME_TEXT_DIM);
++                 g_st.status[0]?g_st.status:hint, glyph_glass_muted());
+ 
+     if(g_st.prompt_net>=0){
+         int mw=360,mh=150,mx=(WIN_W-mw)/2,my=(WIN_H-mh)/2;
+@@ -374,7 +374,7 @@
+         draw_rounded_outline(s,mx,my,mw,mh,R_MD,1,THEME_BORDER);
+         draw_text_sz(TYPE_TITLE,mx+SP_4,my+SP_4,"Wi-Fi password",THEME_TEXT);
+         draw_text_sz(TYPE_CAPTION,mx+SP_4,my+SP_4+TYPE_TITLE+SP_2,
+-                     g_st.prompt_ssid,THEME_TEXT_DIM);
++                     g_st.prompt_ssid,glyph_glass_muted());
+         char stars[64];for(int i=0;i<g_st.pass_len;i++)stars[i]='*';stars[g_st.pass_len]=0;
+         draw_rounded_outline(s,mx+SP_4,my+72,mw-2*SP_4,32,R_SM,1,THEME_BORDER);
+         draw_text_sz(TYPE_BODY,mx+SP_4+8,my+80,stars,THEME_TEXT);
+@@ -404,7 +404,7 @@
+         return 1;
+     }
+ 
+-    g_st.lwin = lumen_window_create(g_st.lfd, "Network Manager", WIN_W, WIN_H);
++    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Network Manager", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g_st.lwin) {
+         dprintf(2, "[NETMAN] lumen_window_create failed\n");
+         close(g_st.lfd);
+diff --git a/lumen-run/src/main.c b/lumen-run/src/main.c
+--- a/lumen-run/src/main.c
++++ b/lumen-run/src/main.c
+@@ -81,7 +81,7 @@
+     if (!g_st.dirty) return;
+     g_st.dirty = 0;
+     glyph_ui_t ui = {0};
+-    glyph_ui_begin(&ui, &g_st.surf, WIN_W);
++    glyph_ui_begin_glass(&ui, &g_st.surf, WIN_W);
+     glyph_ui_box(&ui, (glyph_rect_t){0,0,WIN_W,WIN_H}, 0, ui.colors.canvas);
+     ui.focus = 1;
+     glyph_ui_field(&ui, 1, (glyph_rect_t){20,18,420,46}, 0, g_st.text,
+@@ -140,7 +140,7 @@
+         return 1;
+     }
+ 
+-    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Run", WIN_W, WIN_H, LUMEN_WIN_FLAG_ADAPTIVE);
++    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Run", WIN_W, WIN_H, LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+     if (!g_st.lwin) {
+         dprintf(2, "[RUN] lumen_window_create failed\n");
+         close(g_st.lfd);
+diff --git a/lumen-settings/src/main.c b/lumen-settings/src/main.c
+--- a/lumen-settings/src/main.c
++++ b/lumen-settings/src/main.c
+@@ -698,7 +698,7 @@
+     int vx = nextx - SP_2 - vw;
+     int prevx = vx - SP_2 - sd;
+     draw_stepper(prevx, sy, sd, "<");
+-    draw_text_sz(FS_BODY, vx, ty, value, THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, vx, ty, value, glyph_glass_muted());
+     draw_stepper(nextx, sy, sd, ">");
+     *px = prevx; *py = sy; *pw = sd; *ph = sd;
+     *nx = nextx; *ny = sy; *nw = sd; *nh = sd;
+@@ -711,7 +711,7 @@
+ 
+ static int draw_card(int x, int y, int w, int h, const char *title)
+ {
+-    draw_rounded_rect(&g_st.surf, x, y, w, h, CARD_R, THEME_SURFACE_2);
++    draw_rounded_rect(&g_st.surf, x, y, w, h, CARD_R, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD));
+     draw_text_sz(FS_TITLE, x + CARD_PAD, y + CARD_PAD - 2, title, THEME_TEXT);
+     return y + CARD_HEAD;
+ }
+@@ -719,7 +719,7 @@
+ static int draw_kv_row(int card_x, int card_w, int row_y,
+                        const char *label, const char *value)
+ {
+-    draw_text_sz(FS_BODY, card_x + CARD_PAD, row_y, label, THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, card_x + CARD_PAD, row_y, label, glyph_glass_muted());
+     int vw = text_width(FS_BODY, value);
+     draw_text_sz(FS_BODY, card_x + card_w - CARD_PAD - vw, row_y, value,
+                  THEME_TEXT);
+@@ -730,10 +730,10 @@
+ static int draw_future_row(int card_x, int card_w, int row_y, const char *label)
+ {
+     static const char *fd = "(Future Development)";
+-    draw_text_sz(FS_BODY, card_x + CARD_PAD, row_y, label, THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, card_x + CARD_PAD, row_y, label, glyph_glass_muted());
+     int vw = text_width(FS_BODY, fd);
+     draw_text_sz(FS_BODY, card_x + card_w - CARD_PAD - vw, row_y, fd,
+-                 THEME_TEXT_FAINT);
++                 glyph_glass_faint());
+     return row_y + KV_ROW_H;
+ }
+ 
+@@ -750,7 +750,7 @@
+ static void draw_sidebar(void)
+ {
+     surface_t *s = &g_st.surf;
+-    draw_fill_rect(s, 0, 0, SIDEBAR_W, g_st.fb_h, THEME_SURFACE_2);
++    draw_fill_rect(s, 0, 0, SIDEBAR_W, g_st.fb_h, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_RAIL));
+     draw_fill_rect(s, SIDEBAR_W - 1, 0, 1, g_st.fb_h, THEME_BORDER);
+ 
+     for (int i = 0; i < CAT_COUNT; i++) {
+@@ -803,7 +803,7 @@
+                              THEME_ACCENT);
+     draw_text_sz(FS_BODY, field_x + SP_3, hy + (field_h - FS_BODY) / 2 - 1,
+                  g_st.edit[0] ? g_st.edit : "hostname",
+-                 g_st.edit[0] ? THEME_TEXT : THEME_TEXT_FAINT);
++                 g_st.edit[0] ? THEME_TEXT : glyph_glass_faint());
+     draw_button(apply_x, hy, apply_w, btn_h, "Apply", THEME_ACCENT);
+ 
+     g_st.field_x = field_x; g_st.field_y = hy;
+@@ -876,7 +876,7 @@
+     const char *cur_name = (cur >= 0) ? glyph_theme_accent_name(cur) : "custom";
+     char line[80];
+     snprintf(line, sizeof(line), "Accent: %s", cur_name);
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, ty, line, THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, cx + CARD_PAD, ty, line, glyph_glass_muted());
+ 
+     int oy = CONTENT_TOP + cardh + SP_4;
+     int oh = CARD_HEAD + 3 * TOG_ROW_H + KV_ROW_H + (CARD_PAD - SP_3);
+@@ -930,11 +930,11 @@
+ 
+     /* Status row with a colored dot. */
+     const char *sv = connected ? "Connected" : "Not connected";
+-    draw_text_sz(FS_BODY, cx + CARD_PAD, y, "Status", THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, cx + CARD_PAD, y, "Status", glyph_glass_muted());
+     int vw = text_width(FS_BODY, sv);
+     int total = 10 + SP_2 + vw;
+     int sx = cx + cw - CARD_PAD - total;
+-    draw_dot(sx, y + 1, 10, connected ? THEME_OK : THEME_TEXT_FAINT);
++    draw_dot(sx, y + 1, 10, connected ? THEME_OK : glyph_glass_faint());
+     draw_text_sz(FS_BODY, sx + 10 + SP_2, y, sv, THEME_TEXT);
+     y += KV_ROW_H;
+ 
+@@ -998,7 +998,7 @@
+     int znx = nextx - SP_2 - znw;
+     int prevx = znx - SP_2 - sd;
+     draw_stepper(prevx, sy, sd, "<");
+-    draw_text_sz(FS_BODY, znx, fy + (TOG_ROW_H - FS_BODY) / 2 - 1, zn, THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, znx, fy + (TOG_ROW_H - FS_BODY) / 2 - 1, zn, glyph_glass_muted());
+     draw_stepper(nextx, sy, sd, ">");
+     g_st.tzp_x = prevx; g_st.tzp_y = sy; g_st.tzp_w = sd; g_st.tzp_h = sd;
+     g_st.tzn_x = nextx; g_st.tzn_y = sy; g_st.tzn_w = sd; g_st.tzn_h = sd;
+@@ -1147,14 +1147,14 @@
+     draw_text_sz(FS_BODY, cx + CARD_PAD, rowy, g_st.mount_mp[i], THEME_TEXT);
+     int mpw = text_width(FS_BODY, g_st.mount_mp[i]);
+     draw_text_sz(TYPE_CAPTION, cx + CARD_PAD + mpw + SP_2, rowy + 2,
+-                 g_st.mount_fs[i], THEME_TEXT_FAINT);
++                 g_st.mount_fs[i], glyph_glass_faint());
+ 
+     uint64_t tot = g_st.mount_total[i];
+     if (tot == 0) {
+         /* Size not reported (ramfs): faint flat track, "—" value. */
+         const char *na = "size not reported";
+         int rw = text_width(FS_BODY, na);
+-        draw_text_sz(FS_BODY, cx + cw - CARD_PAD - rw, rowy, na, THEME_TEXT_FAINT);
++        draw_text_sz(FS_BODY, cx + cw - CARD_PAD - rw, rowy, na, glyph_glass_faint());
+         draw_rounded_rect(s, bar_x, bar_y, bar_w, MNT_BAR_H, MNT_BAR_H / 2,
+                           THEME_INPUT_BG);
+         return rowy + MNT_ROW_H;
+@@ -1168,7 +1168,7 @@
+     fmt_size(tot, ts, sizeof(ts));
+     snprintf(rs, sizeof(rs), "%s / %s  (%d%%)", us, ts, pct);
+     int rw = text_width(FS_BODY, rs);
+-    draw_text_sz(FS_BODY, cx + cw - CARD_PAD - rw, rowy, rs, THEME_TEXT_DIM);
++    draw_text_sz(FS_BODY, cx + cw - CARD_PAD - rw, rowy, rs, glyph_glass_muted());
+ 
+     /* Track + fill (green < 70%, amber < 90%, red otherwise). */
+     draw_rounded_rect(s, bar_x, bar_y, bar_w, MNT_BAR_H, MNT_BAR_H / 2,
+@@ -1203,7 +1203,7 @@
+         int fy = draw_card(cx, oy, cw, oh, "Drive Health (SMART)");
+ 
+         /* Health row with a status-colored value. */
+-        draw_text_sz(FS_BODY, cx + CARD_PAD, fy, "Health", THEME_TEXT_DIM);
++        draw_text_sz(FS_BODY, cx + CARD_PAD, fy, "Health", glyph_glass_muted());
+         uint32_t hc = (strcmp(g_st.smart_health, "OK") == 0) ? THEME_OK : THEME_WARN;
+         int hw = text_width(FS_BODY, g_st.smart_health);
+         draw_text_sz(FS_BODY, cx + cw - CARD_PAD - hw, fy, g_st.smart_health, hc);
+@@ -1248,7 +1248,7 @@
+     g_st.poweroff_w = pbtn_w;     g_st.poweroff_h = pbtn_h;
+ 
+     draw_text_sz(FS_BODY, cx + CARD_PAD, cy + pbtn_h + SP_3,
+-                 "Restart or power off the system.", THEME_TEXT_DIM);
++                 "Restart or power off the system.", glyph_glass_muted());
+ 
+     int oy = CONTENT_TOP + pwr_card_h + SP_4;
+     int oh = card_h_rows(4);
+@@ -1280,7 +1280,7 @@
+         draw_text_sz(TYPE_CAPTION, x + SP_2, ty, cap, THEME_BG);
+     } else {
+         draw_rounded_outline(s, x, y, w, CHIP_H, R_SM, 1, THEME_BORDER_STRONG);
+-        draw_text_sz(TYPE_CAPTION, x + SP_2, ty, cap, THEME_TEXT_DIM);
++        draw_text_sz(TYPE_CAPTION, x + SP_2, ty, cap, glyph_glass_muted());
+     }
+ }
+ 
+@@ -1303,7 +1303,7 @@
+     int ry = draw_card(cx, ay, cw, caph, "App Permissions");
+ 
+     draw_text_sz(TYPE_CAPTION, cx + CARD_PAD, ry,
+-                 "Capabilities each app is granted at launch", THEME_TEXT_DIM);
++                 "Capabilities each app is granted at launch", glyph_glass_muted());
+     ry += FS_BODY + SP_2;
+ 
+     for (int i = 0; i < n; i++) {
+@@ -1318,7 +1318,7 @@
+             int blw = text_width(TYPE_CAPTION, bl);
+             draw_text_sz(TYPE_CAPTION, cx + cw - CARD_PAD - blw,
+                          rowy + (APP_ROW_H - TYPE_CAPTION) / 2 - 1, bl,
+-                         THEME_TEXT_FAINT);
++                         glyph_glass_faint());
+         } else {
+             int chy = rowy + (APP_ROW_H - CHIP_H) / 2;
+             int chx = cx + cw - CARD_PAD;
+@@ -1355,13 +1355,13 @@
+ 
+     int cardh = CARD_PAD + FS_DISPLAY + SP_2 + FS_BODY + SP_4
+               + 4 * KV_ROW_H + (CARD_PAD - SP_3);
+-    draw_rounded_rect(s, cx, CONTENT_TOP, cw, cardh, CARD_R, THEME_SURFACE_2);
++    draw_rounded_rect(s, cx, CONTENT_TOP, cw, cardh, CARD_R, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD));
+ 
+     int y = CONTENT_TOP + CARD_PAD;
+     draw_text_sz(FS_DISPLAY, cx + CARD_PAD, y, "LoricaOS", THEME_TEXT);
+     y += FS_DISPLAY + SP_2;
+     draw_text_sz(FS_BODY, cx + CARD_PAD, y,
+-                 "A capability-based POSIX kernel.", THEME_TEXT_DIM);
++                 "A capability-based POSIX kernel.", glyph_glass_muted());
+     y += FS_BODY + SP_4;
+ 
+     y = draw_kv_row(cx, cw, y, "Version",   g_st.kernel_version);
+@@ -1371,7 +1371,7 @@
+ 
+     int ty = CONTENT_TOP + cardh + SP_4;
+     draw_text_sz(FS_BODY, cx + CARD_PAD, ty,
+-                 "No ambient authority. Forever vigilant.", THEME_TEXT_FAINT);
++                 "No ambient authority. Forever vigilant.", glyph_glass_faint());
+ }
+ 
+ /* ── Render ─────────────────────────────────────────────────────────────── */
+@@ -1382,7 +1382,7 @@
+     g_st.dirty = 0;
+ 
+     surface_t *s = &g_st.surf;
+-    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, THEME_SURFACE);
++    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+ 
+     g_st.controls_live = 0;
+     g_st.field_w = g_st.apply_w = g_st.restart_w = g_st.poweroff_w =
+@@ -1769,7 +1769,7 @@
+         return 1;
+     }
+ 
+-    g_st.lwin = lumen_window_create(g_st.lfd, "Settings", WIN_W, WIN_H);
++    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Settings", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g_st.lwin) {
+         dprintf(2, "[SETTINGS] lumen_window_create failed\n");
+         close(g_st.lfd);
+diff --git a/lumen-snake/src/main.c b/lumen-snake/src/main.c
+--- a/lumen-snake/src/main.c
++++ b/lumen-snake/src/main.c
+@@ -239,7 +239,7 @@
+     surface_t *s = &g.surf;
+ 
+     /* Background. */
+-    draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, C_BG);
++    draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, glyph_glass(C_BG, GLYPH_GLASS_BODY));
+ 
+     /* Header: title + score / best. */
+     text_sz(30, MARGIN, 12, "Snake", C_SNAKE);
+@@ -332,7 +332,7 @@
+     g.lfd = lumen_connect_retry();
+     if (g.lfd < 0) { dprintf(2, "[snake] lumen_connect failed (%d)\n", g.lfd); return 1; }
+ 
+-    g.lwin = lumen_window_create(g.lfd, "Snake", WIN_W, WIN_H);
++    g.lwin = lumen_window_create_ex(g.lfd, "Snake", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g.lwin) { dprintf(2, "[snake] window_create failed\n"); close(g.lfd); return 1; }
+ 
+     g.fb_w = g.lwin->w; g.fb_h = g.lwin->h;
+diff --git a/lumen-sysmon/src/main.c b/lumen-sysmon/src/main.c
+--- a/lumen-sysmon/src/main.c
++++ b/lumen-sysmon/src/main.c
+@@ -43,8 +43,8 @@
+ #define PAD        14
+ /* Window/base fill: the themed surface, so the app follows the light/dark
+  * switch instead of staying pinned to a private near-black that exists in
+- * neither palette. THEME_SURFACE is already off the frost color-key. */
+-#define BG_COLOR   THEME_SURFACE
++ * neither palette. Selections stay opaque on glass. */
++#define BG_COLOR   glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY)
+ 
+ /* Memory bar */
+ #define BAR_X      PAD
+@@ -303,16 +303,16 @@
+     char info[128];
+     snprintf(info, sizeof(info), "up %ldh %ldm %lds      Processes: %d",
+              uh, um, us, g_st.nprocs);
+-    draw_text_ui(s, PAD, BAR_Y + BAR_H + 14, info, C_SUBTLE);
++    draw_text_ui(s, PAD, BAR_Y + BAR_H + 14, info, glyph_glass_muted());
+ 
+     /* ── Process table header ──────────────────────────────────────── */
+     int hx = TBL_X;
+     int hy = TBL_Y;
+-    draw_fill_rect(s, TBL_X, hy, TBL_W, HDR_H, C_WIN_BG);
+-    draw_text_ui(s, hx + COL_PID,   hy + 3, "PID",     C_SUBTLE);
+-    draw_text_ui(s, hx + COL_NAME,  hy + 3, "NAME",    C_SUBTLE);
+-    draw_text_ui(s, hx + COL_STATE, hy + 3, "STATE",   C_SUBTLE);
+-    draw_text_ui(s, hx + COL_MEM,   hy + 3, "MEM(KB)", C_SUBTLE);
++    draw_fill_rect(s, TBL_X, hy, TBL_W, HDR_H, glyph_glass(C_WIN_BG, GLYPH_GLASS_CARD));
++    draw_text_ui(s, hx + COL_PID,   hy + 3, "PID",     glyph_glass_muted());
++    draw_text_ui(s, hx + COL_NAME,  hy + 3, "NAME",    glyph_glass_muted());
++    draw_text_ui(s, hx + COL_STATE, hy + 3, "STATE",   glyph_glass_muted());
++    draw_text_ui(s, hx + COL_MEM,   hy + 3, "MEM(KB)", glyph_glass_muted());
+ 
+     /* ── Rows ──────────────────────────────────────────────────────── */
+     int list_y = TBL_Y + HDR_H;
+@@ -331,7 +331,7 @@
+         int ry = list_y + i * ROW_H;
+ 
+         uint32_t rowbg = (idx == g_st.sel) ? C_SEL_BG
+-                       : (idx & 1) ? C_INPUT_BG : BG_COLOR;
++                       : (idx & 1) ? glyph_glass(C_INPUT_BG, GLYPH_GLASS_BODY) : BG_COLOR;
+         draw_fill_rect(s, TBL_X, ry, row_w, ROW_H, rowbg);
+ 
+         /* Selected row is accent-filled (C_SEL_BG); its text must use the
+@@ -378,7 +378,7 @@
+     char hint[96];
+     snprintf(hint, sizeof(hint),
+              "k: kill selected   ^/v: select   wheel: scroll   Esc: quit");
+-    draw_text_ui(s, PAD, g_st.fb_h - 18, hint, C_SUBTLE);
++    draw_text_ui(s, PAD, g_st.fb_h - 18, hint, glyph_glass_muted());
+ 
+     lumen_window_present(g_st.lwin);
+ }
+@@ -519,7 +519,7 @@
+     }
+ 
+     g_st.lwin = lumen_window_create_ex(g_st.lfd, "System Monitor", win_w, win_h,
+-                                       LUMEN_WIN_FLAG_RESIZABLE);
++                                       LUMEN_WIN_FLAG_RESIZABLE | LUMEN_WIN_FLAG_GLASS);
+     if (!g_st.lwin) {
+         dprintf(2, "[SYSMON] window_create failed\n");
+         close(g_st.lfd);
+diff --git a/lumen-terminal/src/main.c b/lumen-terminal/src/main.c
+--- a/lumen-terminal/src/main.c
++++ b/lumen-terminal/src/main.c
+@@ -115,9 +115,10 @@
+ {
+     surface_t grid = *s;
+     grid.h -= FOOT;
++    term->glass = 1;
+     glyph_term_render(term,&grid,0,0,grid.w,grid.h);
+     glyph_ui_t ui = {0};
+-    glyph_ui_begin(&ui,s,s->w);
++    glyph_ui_begin_glass(&ui,s,s->w);
+     glyph_colors_t p = ui.colors;
+     int y = grid.h;
+     draw_fill_rect(s,0,y,s->w,FOOT,p.canvas);
+@@ -210,7 +211,7 @@
+     int win_h = TERM_PAD + rows * cell_h + TERM_PAD + FOOT;
+ 
+     lumen_window_t *lwin = lumen_window_create_ex(lfd, "Terminal", win_w, win_h,
+-                                                  LUMEN_WIN_FLAG_RESIZABLE);
++                                                  LUMEN_WIN_FLAG_RESIZABLE | LUMEN_WIN_FLAG_GLASS);
+     if (!lwin) {
+         dprintf(2, "[TERM] lumen_window_create failed\n");
+         close(lfd);
+diff --git a/lumen-tunes/src/main.c b/lumen-tunes/src/main.c
+--- a/lumen-tunes/src/main.c
++++ b/lumen-tunes/src/main.c
+@@ -179,19 +179,21 @@
+     surface_t *s = &g_t.surf;
+     int playing = (g_t.status == ST_PLAYING);
+ 
+-    draw_gradient_v(s, 0, 0, g_t.w, g_t.h, THEME_SURFACE_2, THEME_SURFACE);
++    draw_gradient_v(s, 0, 0, g_t.w, g_t.h,
++                    glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_TITLE),
++                    glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+     draw_album_art(playing);
+ 
+     /* Title + subtitle. */
+     char title[160];
+     snprintf(title, sizeof(title), "%s", g_t.has_file ? g_t.name : "No track loaded");
+     fit(title, TITLE_PX, COLW);
+-    text_px(RX, 52, title, g_t.has_file ? THEME_TEXT : THEME_TEXT_DIM, TITLE_PX);
++    text_px(RX, 52, title, g_t.has_file ? THEME_TEXT : glyph_glass_muted(), TITLE_PX);
+ 
+     /* Subtitle: just the format (the duration already sits at the seek end). */
+     const char *sub = g_t.has_file ? format_label(g_t.name)
+                                    : "Open a .wav or .mp3";
+-    draw_text_ui(s, RX, 84, sub, THEME_TEXT_DIM);
++    draw_text_ui(s, RX, 84, sub, glyph_glass_muted());
+ 
+     /* Seek bar with elapsed / total at the ends. */
+     int elapsed = playing ? (int)(now_ms() - g_t.start_ms) : 0;
+@@ -209,18 +211,18 @@
+     char te[12], tt[12];
+     fmt_time(g_t.has_file ? elapsed : 0, te, sizeof(te));
+     fmt_time(g_t.has_file ? g_t.dur_ms : 0, tt, sizeof(tt));
+-    draw_text_ui(s, RX, SEEK_Y + SEEK_H + 8, te, THEME_TEXT_DIM);
++    draw_text_ui(s, RX, SEEK_Y + SEEK_H + 8, te, glyph_glass_muted());
+     draw_text_ui(s, RX + COLW - glyph_text_width(tt), SEEK_Y + SEEK_H + 8, tt,
+-                 THEME_TEXT_DIM);
++                 glyph_glass_muted());
+ 
+     /* Transport: restart + big play/stop toggle. */
+-    uint32_t rst_fg = g_t.has_file ? THEME_TEXT : THEME_TEXT_DIM;
++    uint32_t rst_fg = g_t.has_file ? THEME_TEXT : glyph_glass_muted();
+     draw_circle_filled(s, RST_CX, TB_CY, RST_R, THEME_SURFACE_2);
+     glyph_restart(RST_CX, TB_CY, RST_R, rst_fg);
+ 
+     draw_circle_filled(s, PLAY_CX, TB_CY, PLAY_R,
+                        g_t.has_file ? THEME_ACCENT : THEME_SURFACE_2);
+-    uint32_t play_fg = g_t.has_file ? THEME_TEXT_ON_ACCENT : THEME_TEXT_DIM;
++    uint32_t play_fg = g_t.has_file ? THEME_TEXT_ON_ACCENT : glyph_glass_muted();
+     if (playing)
+         glyph_stop(PLAY_CX, TB_CY, PLAY_R - 6, play_fg);
+     else
+@@ -233,7 +235,7 @@
+         g_t.status == ST_NOFILE  ? "Nothing to play" : NULL;
+     if (st) {
+         int sw = glyph_text_width(st);
+-        draw_text_ui(s, PLAY_CX - sw / 2, TB_CY + PLAY_R + 12, st, THEME_TEXT_DIM);
++        draw_text_ui(s, PLAY_CX - sw / 2, TB_CY + PLAY_R + 12, st, glyph_glass_muted());
+     }
+ 
+     if (g_t.lwin)
+@@ -349,7 +351,7 @@
+     g_t.lfd = lumen_connect_retry();
+     if (g_t.lfd < 0) { dprintf(2, "[TUNES] lumen_connect failed\n"); return 1; }
+ 
+-    g_t.lwin = lumen_window_create(g_t.lfd, "Tunes", WIN_W, WIN_H);
++    g_t.lwin = lumen_window_create_ex(g_t.lfd, "Tunes", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!g_t.lwin) { dprintf(2, "[TUNES] window_create failed\n"); close(g_t.lfd); return 1; }
+     g_t.w = g_t.lwin->w; g_t.h = g_t.lwin->h;
+     g_t.surf = (surface_t){ .buf = (uint32_t *)g_t.lwin->backbuf,
+diff --git a/lumen-video/src/main.c b/lumen-video/src/main.c
+--- a/lumen-video/src/main.c
++++ b/lumen-video/src/main.c
+@@ -150,7 +150,7 @@
+ {
+     surface_t *s = &p->surf;
+     int by = p->h - BAR_H;
+-    draw_fill_rect(s, 0, by, p->w, BAR_H, THEME_SURFACE_2);
++    draw_fill_rect(s, 0, by, p->w, BAR_H, p->win ? glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_TITLE) : THEME_SURFACE_2);
+ 
+     /* Play/stop glyph on the left. */
+     int cx = 22, cy = by + BAR_H / 2;
+@@ -181,7 +181,7 @@
+     snprintf(t, sizeof(t), "%ld:%02ld / %ld:%02ld",
+              e / 60000, (e / 1000) % 60,
+              p->dur_ms / 60000, (p->dur_ms / 1000) % 60);
+-    draw_text_ui(s, p->w - 92, cy - 8, t, THEME_TEXT_DIM);
++    draw_text_ui(s, p->w - 92, cy - 8, t, glyph_glass_muted());
+ }
+ 
+ /* -shot N: render frame N through the real fit→scale→blit→controls pipeline
+@@ -324,7 +324,7 @@
+     if (lfd < 0) { dprintf(2, "[VIDEO] lumen_connect failed\n"); return 1; }
+ 
+     player_t p = {0};
+-    p.win = lumen_window_create(lfd, "Video", WIN_W, WIN_H);
++    p.win = lumen_window_create_ex(lfd, "Video", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+     if (!p.win) { dprintf(2, "[VIDEO] window_create failed\n"); close(lfd); return 1; }
+     p.w = p.win->w; p.h = p.win->h;
+     p.surf = (surface_t){ .buf = (uint32_t *)p.win->backbuf,
+@@ -333,10 +333,10 @@
+     publish_menu(p.win, g_path != NULL);
+ 
+     if (!g_path) {
+-        draw_fill_rect(&p.surf, 0, 0, p.w, p.h, THEME_SURFACE);
++        draw_fill_rect(&p.surf, 0, 0, p.w, p.h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+         draw_text_ui(&p.surf, 40, 48, "Open a video from Files", THEME_TEXT);
+         draw_text_ui(&p.surf, 40, 76,
+-                     "Select a video file to start playback.", THEME_TEXT_DIM);
++                     "Select a video file to start playback.", glyph_glass_muted());
+         lumen_window_present(p.win);
+         dprintf(2, "[VIDEO] idle — waiting for a file\n");
+         while (!g_quit) {
+@@ -474,6 +474,8 @@
+                   0, ctx->height, dst, dstride);
+         /* black surround (letterbox), then the frame, then controls. */
+         draw_fill_rect(&p.surf, 0, 0, p.win->w, p.win->h - BAR_H, 0xFF000000u);
++        /* Decoder alpha is not window transmission. */
++        for (size_t i = 0; i < (size_t)p.vw * p.vh; ++i) p.frame_rgb[i] &= 0xffffff;
+         draw_blit(&p.surf, p.vx, p.vy, p.frame_rgb, p.vw, p.vh);
+         draw_controls(&p, clock_now(wall_start), playing, done);
+         lumen_window_present(p.win);

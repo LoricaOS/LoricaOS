@@ -22,16 +22,22 @@ OUT="$REPO/build/ffmpeg-install${SUFFIX}"
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
 
+cross=()
+if [[ -n ${CROSS_PREFIX:-} ]]; then
+    cross+=(--enable-cross-compile "--cross-prefix=$CROSS_PREFIX")
+fi
+
 # --disable-everything + explicit enables keeps the closure auditable: only
 # decode paths a video player needs. Codecs: h264/hevc/vp9/mpeg4/mpeg2 video;
 # aac/mp3/ac3/opus/vorbis/flac/pcm audio (opus+vorbis so webm/mkv audio works).
 # Demuxers: mov(=mp4/m4a)/matroska(=mkv+webm)/avi/mpegts. file protocol only.
 "$FFMPEG_SRC/configure" \
+  "${cross[@]}" \
   --cc="$CC" \
   --arch="$ARCH" \
   --target-os=linux \
   --prefix="$OUT" \
-  --extra-cflags="-O2 -fno-pie" \
+  --enable-small --extra-cflags="-ffunction-sections -fdata-sections -fno-pie" \
   --extra-ldflags="-static -no-pie" \
   --pkg-config=false \
   --enable-static --disable-shared \

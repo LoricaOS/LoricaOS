@@ -1,0 +1,76 @@
+diff --git a/lumen-calculator/src/main.c b/lumen-calculator/src/main.c
+--- a/lumen-calculator/src/main.c
++++ b/lumen-calculator/src/main.c
+@@ -45,5 +45,5 @@
+ static const cell_t SCI[7][5] = {
+     { {"sin","sin"}, {"cos","cos"}, {"tan","tan"}, {"ln","ln"}, {"log","log"} },
+-    { {"√","sqrt"}, {"x²","sq"}, {"1/x","inv"}, {"n!","fact"}, {"xʸ","pow"} },
++    { {"sqrt","sqrt"}, {"x²","sq"}, {"1/x","inv"}, {"n!","fact"}, {"x^y","pow"} },
+     { {"π","pi"}, {"e","e"}, {"DEG","deg"}, {"%","%"}, {"±","neg"} },
+     { {"C","clr"}, {"<-","back"}, {"7","7"}, {"8","8"}, {"9","9"} },
+diff --git a/lumen-feeds/src/main.c b/lumen-feeds/src/main.c
+--- a/lumen-feeds/src/main.c
++++ b/lumen-feeds/src/main.c
+@@ -658,5 +658,5 @@
+                           focused ? FEEDS_SEL : FEEDS_DIV);
+         if (A.reader_scroll < A.reader_max) {
+-            const char *more = "more \xe2\x96\xbe";   /* "more  v" */
++            const char *more = "more ↓";
+             int mw = text_w(FS_DATE, more);
+             text(FS_DATE, x + w - SBAR_W - mw - 8, A.fb_h - FS_DATE - 6,
+diff --git a/lumen-2048/README.md b/lumen-2048/README.md
+--- a/lumen-2048/README.md
++++ b/lumen-2048/README.md
+@@ -126,3 +126,3 @@
+ pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships the desktop
+-fonts (Inter, JetBrains Mono), so 2048 inherits them transitively; there is no
++fonts (Lorica Sans and Lorica Mono), so 2048 inherits them transitively; there is no
+ separate font package.
+diff --git a/lumen-calculator/README.md b/lumen-calculator/README.md
+--- a/lumen-calculator/README.md
++++ b/lumen-calculator/README.md
+@@ -122,3 +122,3 @@
+ installing it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships
+-the desktop fonts (Inter, JetBrains Mono), so calculator inherits them
++the desktop fonts (Lorica Sans and Lorica Mono), so calculator inherits them
+ transitively; there is no separate font package.
+diff --git a/lumen-editor/README.md b/lumen-editor/README.md
+--- a/lumen-editor/README.md
++++ b/lumen-editor/README.md
+@@ -121,3 +121,3 @@
+ it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships the desktop
+-fonts (Inter, JetBrains Mono), so editor inherits them transitively; there is no
++fonts (Lorica Sans and Lorica Mono), so editor inherits them transitively; there is no
+ separate font package.
+diff --git a/lumen-feeds/README.md b/lumen-feeds/README.md
+--- a/lumen-feeds/README.md
++++ b/lumen-feeds/README.md
+@@ -154,3 +154,3 @@
+ it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships the desktop
+-fonts (Inter, JetBrains Mono), so feeds inherits them transitively; there is no
++fonts (Lorica Sans and Lorica Mono), so feeds inherits them transitively; there is no
+ separate font package. At runtime feeds also expects `/bin/curl` (with its own
+diff --git a/lumen-minesweeper/README.md b/lumen-minesweeper/README.md
+--- a/lumen-minesweeper/README.md
++++ b/lumen-minesweeper/README.md
+@@ -134,3 +134,3 @@
+ installing it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships
+-the desktop fonts (Inter, JetBrains Mono), so minesweeper inherits them
++the desktop fonts (Lorica Sans and Lorica Mono), so minesweeper inherits them
+ transitively; there is no separate font package.
+diff --git a/lumen-snake/README.md b/lumen-snake/README.md
+--- a/lumen-snake/README.md
++++ b/lumen-snake/README.md
+@@ -125,3 +125,3 @@
+ it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships the desktop
+-fonts (Inter, JetBrains Mono), so snake inherits them transitively; there is no
++fonts (Lorica Sans and Lorica Mono), so snake inherits them transitively; there is no
+ separate font package.
+diff --git a/lumen-terminal/README.md b/lumen-terminal/README.md
+--- a/lumen-terminal/README.md
++++ b/lumen-terminal/README.md
+@@ -110,3 +110,3 @@
+ installing it pulls [lumen](https://github.com/LoricaOS/lumen). lumen also ships
+-the desktop fonts (Inter, JetBrains Mono — the monospace font this terminal
++the desktop fonts (Lorica Sans and Lorica Mono — the monospace font this terminal
+ renders with), so terminal inherits them transitively; there is no separate font

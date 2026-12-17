@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+/* A zero-sector write is a barrier, not a transfer. */
 typedef int (*ext2_repair_io_fn)(void *ctx, uint64_t sector, uint64_t count,
                                  void *buf, int write);
 

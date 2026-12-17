@@ -29,19 +29,22 @@ int install_admin_ready(const char *fixed_target)
     long n = syscall(362, 0L, caps, sizeof(caps));
     if (n != 64) return -1;
     for (long i = 0; i < n; i++) {
-        if (caps[i].kind > 23 || (caps[i].rights & ~7u) ||
+        if (caps[i].kind > 24 || (caps[i].rights & ~7u) ||
             (!caps[i].kind && caps[i].rights))
             return -1; /* malformed/unknown capability ABI */
-        /* WRITE is required for all targets; AUTH also needs credential READ. */
-        uint32_t rights = caps[i].kind == 4 ? 3u : 2u;
+        uint32_t rights = 2u;
+        if (caps[i].kind == 7) rights = 1u; /* NET_SOCKET: adapter identity */
+        if (caps[i].kind == 4 ||
+            (caps[i].kind == 11 && !strcmp(fixed_target, ADMIN_DISKS_TARGET)))
+            rights = 3u;
         if (caps[i].kind < 32 && (caps[i].rights & rights) == rights)
             present |= 1u << caps[i].kind;
     }
     return (present & required) == required;
 }
 
-int install_admin_enter(const char *fixed_target, int *argc, char ***argv,
-                        const char *admin_pw)
+static int admin_login(const char *fixed_target, int *argc, char ***argv,
+                       const char *admin_pw, int spawn)
 {
     if (!argc || !argv || !*argv || *argc < 1) return -1;
     int marked = *argc > 1 && !strcmp((*argv)[1], ADMIN_READY_MARKER);
@@ -50,7 +53,7 @@ int install_admin_enter(const char *fixed_target, int *argc, char ***argv,
     /* adminpw re-proves the credential on ordinary entry even if already
      * elevated. The marker is only a UX loop guard: live authority is checked
      * above regardless, and an already-authorized caller can forge the marker. */
-    if (ready && (strcmp(fixed_target, "/bin/adminpw") || marked)) {
+    if (!spawn && ready && (strcmp(fixed_target, "/bin/adminpw") || marked)) {
         if (marked) {
             for (int i = 1; i < *argc; i++) (*argv)[i] = (*argv)[i + 1];
             --*argc;
@@ -84,9 +87,34 @@ int install_admin_enter(const char *fixed_target, int *argc, char ***argv,
     av[count++] = "--";
     for (int i = 1; i < *argc; i++) av[count++] = (*argv)[i];
     av[count] = NULL;
+    /* An Aegis fork child has no usable capabilities until exec. Prepare
+     * the pipe in the caller; the child must only enter the authenticator.
+     * The UI process never gains the writer's authority. */
+    if (spawn) {
+        pid_t pid = fork();
+        if (pid) {
+            close(pfd[0]);
+            return pid;
+        }
+        execve("/bin/login", av, environ);
+        _exit(127);
+    }
     execve("/bin/login", av, environ);
     if (pfd[0] >= 0) close(pfd[0]);
     return -1;
+}
+
+int install_admin_enter(const char *fixed_target, int *argc, char ***argv,
+                        const char *admin_pw)
+{
+    return admin_login(fixed_target,argc,argv,admin_pw,0);
+}
+
+int install_admin_spawn(const char *fixed_target, int argc, char **argv,
+                        const char *admin_pw)
+{
+    if (!admin_pw) return -1;
+    return admin_login(fixed_target,&argc,&argv,admin_pw,1);
 }
 
 int install_elevate(const char *admin_pw)

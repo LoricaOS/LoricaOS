@@ -60,11 +60,12 @@ def fixture(base):
     (base / "rootfs.desktop.manifest").write_text("")
 
 
-def build(base, profile, tools, extra=None):
+def build(base, profile, tools, extra=None, suite=None):
     env = dict(os.environ, AEGIS_PROFILE=profile, DEBUGFS=str(tools[0]),
                MKE2FS=str(tools[1]))
     env.update(extra or {})
-    result = subprocess.run([bash, str(BUILDER), "root.img"], cwd=base,
+    args = ["--tests", suite] if suite else []
+    result = subprocess.run([bash, str(BUILDER), "root.img", *args], cwd=base,
                             env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     return result
@@ -88,6 +89,36 @@ with tempfile.TemporaryDirectory(prefix="lorica-factory-anchors-") as directory:
         assert all(layout.get(a) == "directory" for a in ANCHORS), layout
         assert not any(p.startswith("/apps/") for p in layout), layout
     print("factory: server + desktop precreate all builtin anchors without GUI payload")
+
+    # A service need not have the executable's name. Switch profiles in both
+    # directions with all fixtures present, just like an incremental build.
+    base = tmp / "profiles"
+    fixture(base)
+    policy = base / "rootfs/etc/aegis/caps.d"
+    service = base / "rootfs/etc/vigil/services/stresssoak"
+    policy.mkdir(parents=True)
+    service.mkdir(parents=True)
+    (policy / "stresstest").write_text("service\n")
+    (service / "run").write_text("/bin/stresstest\n")
+    (service / "cmdline").write_text("stresssoak\n")
+    with (base / "rootfs.manifest").open("a") as manifest:
+        manifest.write("payload /bin/stresstest soak\nclip /usr/share/clip ffsmoke\n")
+    (base / "clip").write_bytes(b"sample")
+    for suite in (None, "soak", "ffsmoke", None):
+        result = build(base, "server", mocked, suite=suite)
+        assert not result.returncode, result.stdout
+        layout = json.loads((base / "root.img.layout.json").read_text())
+        for path in ("/bin/stresstest", "/etc/aegis/caps.d/stresstest",
+                     "/etc/vigil/services/stresssoak", "/etc/vigil/services/stresssoak/run",
+                     "/etc/vigil/services/stresssoak/cmdline"):
+            assert (path in layout) == (suite == "soak"), (suite, path)
+        assert ("/usr/share/clip" in layout) == (suite == "ffsmoke")
+        assert "/bin/probe" in layout
+    (base / "clip").write_bytes(b"")
+    result = build(base, "server", mocked, suite="ffsmoke")
+    assert result.returncode and "missing or empty" in result.stdout, result.stdout
+    assert build(base, "server", mocked).returncode == 0
+    print("factory: test binaries, media, policies and services confined to their suites")
 
     base = tmp / "existing-directories"
     fixture(base)

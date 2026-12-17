@@ -1,0 +1,152 @@
+{
+  "aegis": {
+    "sha256": "d9b8e2407d503bd1f66b1b6820abe735cbda364b4bf4101359c70712d50fa97a",
+    "version": "1.6.0"
+  },
+  "arch": "x86_64",
+  "build_pins": {
+    "coreutils": {
+      "sha256": "29c96e44aa72b18ffcaa40ef989de188b9f4898af1fe34d0f954a8069610a7dc",
+      "version": "1.1.0"
+    },
+    "limine": {
+      "sha256": "5e2d6eb86623fcdcd2a873c9eca7dcafccb34182c17779535fe824fd57b688c5",
+      "version": "v12.5.2"
+    }
+  },
+  "glyph": {
+    "lumen_proto_sha256": "2cf4c9e715ab75f7e0e03e365c19ea6eab10cde544d714cd789f65440b0cb785",
+    "lumen_protocol": 2,
+    "sha256": "4aac321a37b4d56c15d72beb9bab1e31c2cf1fb1d90918d19b8b7f00a85ac6a8",
+    "version": "2.0.0"
+  },
+  "loricaos": "2.0.0",
+  "media": {
+    "desktop": {
+      "file": "loricaos-desktop-2.0.0.iso",
+      "sha256": "0244f3efd13805277bf307806ad985ab6c3d82ed784d18b8e375c1197090cc4a",
+      "size": 86188032
+    },
+    "server": {
+      "file": "loricaos-server-2.0.0.iso",
+      "sha256": "12c80b8af0452a2eea21be20a433c33ecbefe3cfd3498df7bf7877b12572380a",
+      "size": 52992000
+    }
+  },
+  "mode": "unsigned-rehearsal",
+  "packages": {
+    "bastion": {
+      "payload_sha256": "53c3467f0d73f55a96dc714fa8d345a799c23ef91f2886568c28b420b56a4b01",
+      "sha256": "4fedb6ed46c86c02beebaeca6ee371f477771978d1f91f9453dba2a28e345c70",
+      "size": 184320,
+      "version": "2.0.0"
+    },
+    "citadel-dock": {
+      "payload_sha256": "f0158bd5a0785c47f35a2fcdda5380146f7b18e8d748b70cd3fe8775c841a05d",
+      "sha256": "389a61c9ac0dd8f7e2972277abe93ab74be27728448db54448ec382fc3f1be85",
+      "size": 215040,
+      "version": "2.0.0"
+    },
+    "desktop": {
+      "sha256": "ad096f2770fcf3cc540beafa5fc2587b7ce2211817a3f75c62ccf9be41e04927",
+      "size": 10240,
+      "version": "2.0.0"
+    },
+    "lumen": {
+      "payload_sha256": "55786172bba41910df43c36e1de4496d4f3349b1db2deb05dc2b7104b40e3ab0",
+      "sha256": "795d10f06acad9c4f66ef34590c934f64cf6f197bca0ba8c480fc85f3fe3bacd",
+      "size": 5754880,
+      "version": "2.0.0"
+    },
+    "lumen-applications-menu": {
+      "payload_sha256": "b36ab9646000521f225ced4a1eb7c6c58dd4e70a8198ab167cd3c42ebded24ef",
+      "sha256": "766f649b06bd9d8f35ea9cc2805e2bd34c8eac6ac510fb4dfe97e1b8de2dbe3e",
+      "size": 215040,
+      "version": "2.0.0"
+    },
+    "lumen-calculator": {
+      "payload_sha256": "43e1424139650a98d225779f6ddec6567ffa063e9dc7c82c5c6f811d9bb06774",
+      "sha256": "7c433c1d87f11e9d3ad2eea5580c34ed910627e3c7ee835649e5f8c77f86b7d2",
+      "size": 163840,
+      "version": "2.0.0"
+    },
+    "lumen-calendar": {
+      "payload_sha256": "34432ce0cba92941a492b01436597771d111e50736d1ef7e44819a4176340dde",
+      "sha256": "fd7174fe2ac9f641c7a09fb6c59b6604e3a3857c097b0bc5fe87d5549b8e7981",
+      "size": 163840,
+      "version": "2.0.0"
+    },
+    "lumen-dbg": {
+      "payload_sha256": "cf90cd88b049c08bae8ba9183f94e08ef4e8d9d23caba79003070b3df57d8ad8",
+      "sha256": "f4fb55f1ca1d1ca85697b7ff32b3db68c8f46709398292a3996c441650ccb246",
+      "size": 40960,
+      "version": "2.0.0"
+    },
+    "lumen-editor": {
+      "payload_sha256": "30dd1f284ad09b2528ff6bac9be6468f09eaf07a1e2e578da68b0557653ff9c4",
+      "sha256": "06cce073bf1b66ca0c23bc45d57aec20a2ae587702d4f700e45e50a4ef7af80c",
+      "size": 174080,
+      "version": "2.0.0"
+    },
+    "lumen-filemanager": {
+      "payload_sha256": "e6d47d78fbeee2f216ad76c8276e19e7547242698f80d9173d5f2a6e319736c8",
+      "sha256": "f656c1bb0043650da7618585692a9e8fa7487cbdcf4fcb02a7a557b5091d9464",
+      "size": 184320,
+      "version": "2.0.0"
+    },
+    "lumen-imageviewer": {
+      "payload_sha256": "ce84e3a5acacf554c9e2a2b07ca1bceb873a374f8a6a03f8a8eb227d71fc3810",
+      "sha256": "52aee35fccb59bcf47d065a855829462c0c6e1cfc7476403ea7f6953a6944c52",
+      "size": 225280,
+      "version": "2.0.0"
+    },
+    "lumen-netman": {
+      "payload_sha256": "1d91ad49a6567074c72c206dbf4b6272c92c50fb42fd1023495bb3b2881a30e8",
+      "sha256": "db3d8abb864b8f33bbf1de8e5aea278673f76ceee0f32f85f01381eb742cfac5",
+      "size": 163840,
+      "version": "2.0.0"
+    },
+    "lumen-run": {
+      "payload_sha256": "d089cc1381f3f3d551a46dce21d1e9bb688c0d41bd9db572dd814069854c03aa",
+      "sha256": "57f0bcde4588cfa02ef42f0903453a1ffa30346645d6d2c06891fab326cc7f10",
+      "size": 215040,
+      "version": "2.0.0"
+    },
+    "lumen-settings": {
+      "payload_sha256": "7012c985b831b6708addba5acdd4ce3064243039ce66781705b51b2bfe8e9018",
+      "sha256": "f425f79a838cd958db964469f583c06e5e5fde567223f63bca9179be51842a32",
+      "size": 276480,
+      "version": "2.0.0"
+    },
+    "lumen-shell": {
+      "payload_sha256": "e23bfc9fa214a7ee95083c35a96338663e0f2fca82f370ac464119115c77109d",
+      "sha256": "e96db495cce76bd25d421a7c7ad35bb9c9d9c2f920f017fc7a27314e0c1635d8",
+      "size": 225280,
+      "version": "2.0.0"
+    },
+    "lumen-sysmon": {
+      "payload_sha256": "34cdb02003b68615d1251fcf737ceeabb5712ee32016fb3be9b40bb7d0f392d3",
+      "sha256": "195129643fe0c2a4c9df32d312abb259b285c7e353b436b2fe62fa0b195e6914",
+      "size": 184320,
+      "version": "2.0.0"
+    },
+    "lumen-terminal": {
+      "payload_sha256": "1df305a53fddc51c542c0c6eea0d17fcfda2df47720c8d57a3c987708f874a49",
+      "sha256": "cc1cc42583706342c29ceded953971fd10dcbac2f86199d742123353e58b3725",
+      "size": 163840,
+      "version": "2.0.0"
+    },
+    "lumen-tunes": {
+      "payload_sha256": "8f927b4f7169519db7d7c32d7e7fb32971cfee951cd1e052cf223320df119ec1",
+      "sha256": "82251791f91fc1a0fcbb5edf7e368987a0c5e8093d30d9c3b5eacafdb26a4ada",
+      "size": 256000,
+      "version": "2.0.0"
+    },
+    "lumen-video": {
+      "payload_sha256": "5f775f666e5f32b4893a4d4bf8241c7f3481a9c21dddb1fb567c979a962cb8e8",
+      "sha256": "fe35a7cbee41f572728de7904e5afab00de6b325e4971dac9fb63b1481b16001",
+      "size": 7168000,
+      "version": "2.0.0"
+    }
+  }
+}

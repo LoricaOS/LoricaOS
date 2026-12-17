@@ -13,8 +13,11 @@ Autologin is driven by a single file:
 ```
 
 It contains one line: the **username** to log in automatically, with no
-password. When bastion starts and finds this file, it establishes that user's
-session directly and launches the compositor — no greeter, no password prompt.
+password. On the first graphical launch of a boot, Bastion can establish
+that user's session directly and launch the compositor. In the
+[14.3 development pair](v2-sessions.md#vigil-policy), Vigil's `greeter`
+policy passes `--boot` only once. A sign-out or a restart of the service
+starts a fresh manual greeter, even if the file remains present.
 
 Bastion holds the `AUTH`/`SETUID` capabilities, so it binds the identity itself;
 the file names *who*, not a credential. If the named user isn't in
@@ -22,8 +25,11 @@ the file names *who*, not a credential. If the named user isn't in
 
 ## Enabling it (installed systems)
 
-The supported way is **Settings → Users → Automatic Login** (admin/root only),
-which writes `/etc/aegis/autologin` for you. Manually:
+In the development preview, **Settings → Account → Automatic login** reports
+the current policy and can request that it be turned off. The system setter
+can only enable the literal `root` account. On systems with a named first
+account and no `root` entry, Settings does not offer to enable it. To set
+a specific account manually:
 
 ```sh
 echo alice > /etc/aegis/autologin      # as admin/root
@@ -40,14 +46,12 @@ Remove the file (or use Settings) to go back to the greeter.
 A fresh install **never inherits** autologin, even if the media it was installed
 from had it enabled:
 
-- Installation is a raw block copy of the live rootfs, so any
-  `/etc/aegis/autologin` on the media is copied to disk too.
-- On the **first installed boot**, `vigil` (init) strips it — the same
-  first-boot cleanup that removes the live installer binaries. See
-  `remove_installers_if_installed()` in `user/bin/vigil/main.c`.
-- This runs *only* on that first boot (gated on the installer binaries still
-  being present), so autologin a user enables **later** via Settings persists
-  normally. We only drop what the live media carried in.
+- `tools/build-install-media.py` removes `/etc/aegis/autologin` and the
+  installers from a separate factory image before the ISO is assembled.
+  Setup never copies the running live filesystem.
+- For older images, `remove_installers_if_installed()` in `user/bin/vigil/main.c`
+  also removes the file on the first installed boot if installers are still
+  present. Autologin configured **later** persists normally.
 
 So: **the live ISO autologins; an installed system forces the greeter until the
 owner opts in.**
@@ -58,8 +62,8 @@ owner opts in.**
 (`AUTOLOGIN=live` in the `$(ROOTFS_DESKTOP)` recipe), so booting the live media
 goes straight to the desktop — no login on a "try it" boot. The `live` user is
 uid 0 and ephemeral (the live rootfs is RAM-only), which is the norm for live
-media. The moment you **install**, vigil strips the file on first boot, so the
-installed system presents the greeter. `bastion` still prints
+media. The installation template omits that file, so the installed system
+presents the greeter. `bastion` still prints
 `[BASTION] greeter ready` before auto-logging in, so `make test` / `ostest`
 (which key on that marker) are unaffected.
 
@@ -73,7 +77,4 @@ installed system presents the greeter. `bastion` still prints
 - boots **non-quiet** (`dev` mode in `tools/gen-limine-conf.sh`) so vigil's
   `[UBOOT] <ms> <phase>` timeline and service logs reach the serial console.
 
-It is otherwise identical to the shipped desktop ISO, and installing from it
-still strips the autologin (above) — so it changes nothing about production
-systems. The shipped `make desktop-iso` never sets `AUTOLOGIN` and stays quiet
-with the greeter.
+Both images use the same installation template policy.

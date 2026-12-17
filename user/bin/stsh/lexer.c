@@ -102,7 +102,8 @@ tokenize(const char *text, tok_t *toks, int maxtoks, char *arena, int arenalen)
                     if (*end=='\n') arena[used++]='\n';
                     p=*end ? end+1 : end;
                 }
-                if (!found || used>=arenalen) return -1;
+                if (!found) return LEX_NEEDS_BODY;
+                if (used>=arenalen) return -1;
                 arena[used++]='\0';
                 toks[pending[h].token].text=arena+start;
             }
@@ -156,7 +157,7 @@ tokenize(const char *text, tok_t *toks, int maxtoks, char *arena, int arenalen)
         if (used >= arenalen - 1) return -1;
     }
 #undef OP
-    if (npending) return -1;
+    if (npending) return LEX_NEEDS_BODY;
     toks[nt].type = T_EOF;
     toks[nt].text = NULL;
     return nt;

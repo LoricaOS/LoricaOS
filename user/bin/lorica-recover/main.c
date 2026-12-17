@@ -1,5 +1,7 @@
 /* Minimal PID 1 for the offline LoricaOS recovery root. */
 #include "ext2_repair.h"
+#include "ext2_layout.h"
+#include "syscalls.h"
 #include "cryptroot_crypto.h"
 #include <stdint.h>
 #include <fcntl.h>
@@ -17,7 +19,7 @@ typedef struct {
     char name[16]; uint64_t block_count; uint32_t block_size, pad;
 } blkdev_t;
 
-typedef struct { blkdev_t dev; int encrypted; install_xts_ctx_t xts; } target_t;
+typedef struct { blkdev_t dev; int encrypted; install_xts_ctx_t xts; uint8_t key[64]; } target_t;
 
 static int raw_io(target_t *t,uint64_t sector,uint64_t count,void *buf,int write)
 { return syscall(SYS_BLKDEV_IO,t->dev.name,sector,count,buf,write)<0?-1:0; }
@@ -26,6 +28,7 @@ static int disk_io(void *ctx, uint64_t sector, uint64_t count,
                    void *buf, int write)
 {
     target_t *t = ctx;
+    if (write && !count) return (int)syscall(SYS_sync);
     unsigned char *p=buf;static unsigned char tmp[65536];
     if(!t->encrypted)return raw_io(t,sector,count,buf,write);
     if(count>sizeof(tmp)/512)return -1;
@@ -40,14 +43,28 @@ static int equal(const unsigned char*a,const unsigned char*b){unsigned char d=0;
 static int unlock_target(target_t *t)
 {
     unsigned char h[4096],key[64],check[32];char pw[128];
-    if(raw_io(t,0,8,h,0)<0||memcmp(h,"LORICRY1",8))return 0;
+    if(raw_io(t,0,8,h,0)<0)return -1;
+    if(memcmp(h,"LORICRY1",8))return 0;
     uint32_t rounds=le32(h+16);if(le32(h+8)!=1||le32(h+12)!=8||rounds<10000||rounds>2000000){puts("Invalid encrypted-root header.");return -1;}
     for(int tries=0;tries<3;tries++){
         struct termios old,noecho;printf("Root passphrase: ");fflush(stdout);tcgetattr(0,&old);noecho=old;noecho.c_lflag&=~ECHO;tcsetattr(0,TCSANOW,&noecho);
         if(!fgets(pw,sizeof(pw),stdin)){tcsetattr(0,TCSANOW,&old);return -1;}tcsetattr(0,TCSANOW,&old);putchar('\n');pw[strcspn(pw,"\r\n")]=0;
-        install_pbkdf2((unsigned char*)pw,strlen(pw),h+20,rounds,key);memset(pw,0,sizeof(pw));install_key_verifier(key,check);
-        if(equal(check,h+36)){install_xts_init(&t->xts,key);memset(key,0,sizeof(key));t->encrypted=1;t->dev.block_count-=8;puts("Encrypted root unlocked.");return 0;}
-        memset(key,0,sizeof(key));puts("Incorrect passphrase.");
+        install_pbkdf2((unsigned char*)pw,strlen(pw),h+20,rounds,key);
+        install_wipe(pw,sizeof(pw));
+        install_key_verifier(key,check);
+        int valid=equal(check,h+36);
+        install_wipe(check,sizeof(check));
+        if (valid) {
+            install_xts_init(&t->xts,key);
+            memcpy(t->key,key,sizeof(key));
+            install_wipe(key,sizeof(key));
+            t->encrypted=1;
+            t->dev.block_count-=8;
+            puts("Encrypted root unlocked.");
+            return 0;
+        }
+        install_wipe(key,sizeof(key));
+        puts("Incorrect passphrase.");
     }
     return -1;
 }
@@ -128,12 +145,33 @@ int main(int argc, char **argv)
         puts("No single repairable Aegis partition was found.");
         goto stay;
     }
+    uint64_t generation=li_media_generation(target.dev.name);
     if(unlock_target(&target)<0){puts("Could not unlock encrypted root.");goto stay;}
+    uint8_t sb[1024];
+    if (disk_io(&target,2,2,sb,0)) { puts("Cannot read system volume."); goto stay; }
+    if ((le32(sb+92)&EXT3_HAS_JOURNAL) &&
+        ((le32(sb+96)&EXT3_RECOVER) || le32(sb+232))) {
+        if (!generation || memcmp(sb+120,EXT3_ROOT_LABEL,sizeof(EXT3_ROOT_LABEL))) {
+            puts("Unsupported pending journal. Check the disk offline."); goto stay;
+        }
+        printf("Replay the installed ext3 journal? [y/N]: ");
+        answer=read_choice();
+        if (answer!='y' && answer!='Y') { puts("No changes made."); goto stay; }
+        struct { char name[16]; uint32_t encrypted; uint8_t key[64]; } req={0};
+        memcpy(req.name,target.dev.name,16);
+        req.encrypted=target.encrypted;
+        memcpy(req.key,target.key,64);
+        long replay=syscall(522,3,&req,generation);
+        install_wipe(&req,sizeof(req));
+        if (replay<0) { puts("Journal recovery failed. Use external e2fsck."); goto stay; }
+        puts("Journal replay complete.");
+    }
+    install_wipe(target.key,sizeof(target.key));
     printf("Checking %s...\n", target.dev.name);
     rc = ext2_repair(disk_io, &target, target.dev.block_count, 0, &report, &error);
     if (rc < 0) {
         printf("UNSAFE TO REPAIR: %s\n", error ? error : "unknown damage");
-        puts("No changes were made. Use full e2fsck from external media.");
+        puts("No bitmap repair attempted. Use full e2fsck from external media.");
         goto stay;
     }
     if (rc == 0) {
@@ -160,6 +198,7 @@ int main(int argc, char **argv)
     printf("Press r to reboot, or any other key to remain in recovery: ");
     if (read_choice() == 'r') syscall(169, 1L);
 stay:
+    install_wipe(&target,sizeof(target));
     puts("Recovery halted. Reboot with Ctrl-Alt-Del when ready.");
     for (;;) pause();
 }

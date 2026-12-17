@@ -14,6 +14,12 @@ library does **not** fix previously released Bastion/Glyph/libcitadel wrappers:
 their authentication/fork order and return checking need separate upstream
 changes and component releases.
 
+The [Pass 06 preview](v2-passes.md#06--bastion-and-the-desktop) rebuilt
+Glyph with this libauth source. Bastion checks both operations before
+forking Lumen with the resulting user identity. Unlock verifies the existing
+account; it does not establish a new identity or authorize administration.
+This is not a migration of the released components.
+
 ## Administrative principal and fixed executable boundary
 
 The separate `/etc/aegis/admin` credential authorizes the administrative
@@ -33,6 +39,7 @@ or launch a shell. The allowed paths are:
 
 - `/bin/installer`
 - `/apps/gui-installer/gui-installer`
+- `/apps/disk-utility/disk-utility` (desktop only; `DISK_ADMIN` and `MOUNT`)
 - `/bin/useradd`
 - `/bin/adminpw`
 - `/bin/herald`
@@ -44,6 +51,9 @@ After verifying the admin credential once, login checks binding to 0/0,
 admin-session query 519. It clears credentials, closes non-stdio descriptors
 (the current Aegis ABI has 256 slots), replaces the caller's environment with a
 small fixed environment, and execs the fixed target **in the same process**.
+For Disk Utility only, login adds `VOLUME_OWNER` from the pre-switch UID,
+not user input. The kernel still requires live administration capabilities
+to publish a mount. Files and Editor use `VOLUME`, never raw device access.
 No failure has a shell fallback. Older kernels return `ENOSYS` for 521 and fail
 closed; do not emulate SELF with `517,2` (legacy kernels interpret nonzero
 selectors as parent elevation).
@@ -66,6 +76,13 @@ checks live kernel state before removing it; a forged marker grants nothing.
 Ordinary adminpw invocation always re-proves the current credential. An
 already-authorized caller can forge the marker and skip that extra UX prompt;
 the marker is deliberately **not** represented as proof of reauthentication.
+`adminpw --login USER` uses that same target and authorization, not a new
+`passwd` service or a general-purpose elevated shell. It changes only a
+unique, equal-width SHA-512 crypt field in the existing protected shadow
+inode. It checks the prior field and verifies the write, attempting to put
+the old field back on a short write or verification failure. This is not a
+transaction across concurrent account edits or a power-loss guarantee.
+The administrator credential and the encrypted-root header are not rewritten.
 The legacy `install_elevate` parent-elevation API remains available for source
 compatibility, but migrated executables do not use it to cross the DAC boundary.
 
@@ -86,6 +103,12 @@ shapes also do not prompt.
 Herald child must independently authorize its own mutation/recovery; this may
 mean several password prompts during an update. No plaintext credential,
 verified boolean, or inherited elevated shell skips that boundary.
+If the kernel temporarily defers opening the administrator record (`EAGAIN`),
+login waits once and asks to open it again **before** prompting. A second
+deferral, any other error, or a failed password check ends the attempt.
+The updater reads the ESP to compare the full padded primary kernel slot
+with the staged release. It does not write either kernel slot. A mismatch
+leaves the transaction pending for an authorized rollback.
 
 Herald links the standalone `libelevate.a` (only `install_elevate.o`), not bulk
 installer/disk/crypto implementation.
@@ -136,7 +159,9 @@ the parent integration workflow owns the actual VM check.
 
 ### Account provisioning
 
-Home creation builds the tree before ownership transfer, transfers Pictures
+The x86 installer prepares an offline [factory template](installation.md)
+without changing live accounts. On Pi first boot and in useradd, mounted
+home creation builds the tree before ownership transfer, transfers Pictures
 before the home directory, skips chown only when lstat proves the exact uid/gid,
 and propagates every directory/stat/chown failure. Credential writing checks
 close/chmod and home failures. Useradd does not print success if home creation
@@ -149,8 +174,10 @@ files and primary-uid-0 workflow without making uid 0 omnipotent. Administrators
 cannot bypass a contrary inode owner/DAC policy; unexpected ownership still
 fails closed and needs explicit repair.
 
+### Standalone recovery
+
 **Standalone offline recovery is not migrated.** Its rootfs currently installs
-the recovery binary as `/bin/vigil`, declares explicit service disk authority,
+the recovery binary as `/bin/vigil`, declares a `firstboot DISK_ADMIN` policy,
 and has no trusted login/admin credential. `--authorized` there is a control-flow
 marker, not evidence of authentication. Making this image require login without
 first designing its trusted credential/bootstrap path would make it unusable.
@@ -191,8 +218,13 @@ Done:
   That kernel bug is fixed and covered by a deterministic regression; it is not
   a migration regression.
 
-Still required: a full interactive guest run of the rebuilt image — logins as
-primary and nonzero users, redirections/heredocs/subshells/`command`, spawn
-failure reporting, admin credential failure then success, account creation and
-home ownership, and the baseline-user `/apps` planting denial.
-`tools/migration-servertest.py` exercises this set over the serial console.
+The [Pass 13 x86-64 diagnostics rehearsal](v2-passes.md#13--performance-and-footprint)
+passed the interactive guest run on published Aegis 1.6.0: primary and nonzero
+users, redirections/heredocs/subshells/`command`, spawn failure reporting,
+admin credential failure then success, account creation, home access and
+the baseline-user `/apps` planting denial. This does not qualify a different
+kernel or distribution build.
+Run `make diagnostics-iso` and then
+`python3 tools/migration-servertest.py build/loricaos-diagnostics.iso` to
+exercise this set over the serial console. Normal server media no longer
+contain the spawn test.

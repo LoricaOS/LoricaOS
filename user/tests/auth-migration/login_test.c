@@ -13,10 +13,17 @@
 
 static int bind_fail, identity_fail, self_fail, active_fail, auth_fail, execs, verifies;
 static int bound, switched, self_called, active_called;
+static int open_error, failures_left, opens, waits;
 static const char *input, *credential;
 static int test_open(const char *path, int flags, ...)
 {
     (void)flags;
+    ++opens;
+    if (failures_left) {
+        --failures_left;
+        errno = open_error;
+        return -1;
+    }
     return !strcmp(path, "/etc/aegis/admin") ? 3 : -1;
 }
 static ssize_t test_read(int fd, void *out, size_t len)
@@ -31,7 +38,7 @@ static ssize_t test_write(int fd, const void *out, size_t len)
 { (void)fd; (void)out; return (ssize_t)len; }
 static int test_close(int fd) { (void)fd; return 0; }
 static int test_chdir(const char *path) { (void)path; return 0; }
-static unsigned test_sleep(unsigned n) { (void)n; return 0; }
+static unsigned test_sleep(unsigned n) { assert(n > 0); ++waits; return 0; }
 static int test_tcgetattr(int fd, struct termios *t)
 { (void)fd; memset(t, 0, sizeof(*t)); return 0; }
 static int test_tcsetattr(int fd, int action, const struct termios *t)
@@ -94,12 +101,19 @@ static void reset(void)
 {
     bind_fail = identity_fail = self_fail = active_fail = auth_fail = 0;
     bound = switched = self_called = active_called = execs = verifies = 0;
+    open_error = failures_left = opens = waits = 0;
     input = "secret\n"; credential = "$6$test$hash\n";
 }
 int main(void)
 {
     char *av[] = {"login", "--admin-exec", "/bin/herald", "--", "sync", NULL};
     reset(); assert(login_main(5, av) == 1 && execs == 1 && verifies == 1);
+    reset(); open_error = EAGAIN; failures_left = 1;
+    assert(login_main(5, av) == 1 && opens == 2 && waits == 1 && verifies == 1 && execs == 1);
+    reset(); open_error = EAGAIN; failures_left = 2;
+    assert(login_main(5, av) == 1 && opens == 2 && waits == 1 && !verifies && !execs);
+    reset(); open_error = EACCES; failures_left = 1;
+    assert(login_main(5, av) == 1 && opens == 1 && !waits && !verifies && !execs);
     reset(); input = "secret"; /* Read EOF after a correct prefix is not success. */
     assert(login_main(5, av) == 1 && execs == 0 && verifies == 0);
     char *fdargs[] = {"login", "--admin-exec", "/bin/herald", "--password-fd",

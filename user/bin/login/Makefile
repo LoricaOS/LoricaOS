@@ -1,7 +1,7 @@
 CC      = musl-gcc
 CFLAGS  = -O2 -static -Wall -Wextra -I../../lib/libauth
 
-login.elf: main.c ../../lib/libauth/libauth.a
+login.elf: main.c ../../lib/libauth/libauth.a ../../lib/libinstall/admin_targets.h ../../lib/console_session.h
 	$(CC) $(CFLAGS) -o login.elf main.c -L../../lib/libauth -lauth
 
 ../../lib/libauth/libauth.a:

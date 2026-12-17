@@ -3,8 +3,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 
+if [[ -e PRERELEASE ]]; then
+    echo "A source preview cannot be packaged as a system update." >&2
+    exit 1
+fi
 version="$(cat VERSION)"
-kernel_version="$(cat KERNEL_VERSION)"
+kernel_version="$(cat build/kernel-identity)"
 key="${HERALD_KEY:-tools/herald-keys/herald.key}"
 if [[ ! -f "$key" ]]; then
     key=build/herald-keys/herald-dev.key
@@ -12,11 +16,10 @@ if [[ ! -f "$key" ]]; then
 fi
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/apps" "$stage/etc/aegis/update"
-printf 'id=loricaos-release\nname=LoricaOS System Release\nversion=%s\nclass=system\n' \
+printf 'id=loricaos-release\nname=LoricaOS System Release\nversion=%s\nclass=system\narch=x86_64\nupdate-schema=1\nupdate-profile=both\n' \
     "$version" > "$stage/manifest"
 printf '%s\n' "$version" > "$stage/etc/lorica-version"
-printf 'NAME=LoricaOS\nVERSION=%s\nKERNEL_VERSION=%s\n' \
-    "$version" "$kernel_version" > "$stage/etc/lorica-release"
+cp build/lorica-release "$stage/etc/lorica-release"
 printf '%s\n' "$kernel_version" > "$stage/etc/aegis/update/kernel-version"
 cp build/aegis-stripped.elf "$stage/etc/aegis/update/aegis.elf"
 printf 'version=%s\nkernel=%s\n' "$version" "$kernel_version" \

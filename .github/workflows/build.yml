@@ -2,13 +2,9 @@ name: build
 
 # Builds the LoricaOS images for both architectures and both profiles:
 #   x86-64 : desktop.iso + server.iso   (fetches published components/kernel)
-#   arm64  : desktop.ext2 + server.ext2 + RPi5 native kernel .img (source build)
-# A cheap `parity` gate first enforces that the arm64 desktop bakes exactly the
-# same component set as x86 (tools/components.list).
-#
-# NOTE: the arm64 job is a source build with many prerequisites (aarch64 cross
-# toolchain + musl sysroot + ~20 component repos). It is expected to need a
-# couple of push iterations to go green — the fragile steps are commented.
+#   arm64  : desktop and server (pinned kernel, source-built userland)
+#   pi5    : separate native kernel build, not a board test
+# Both image builds validate real package payloads against one inventory.
 
 on:
   push:
@@ -21,59 +17,108 @@ jobs:
   # ── 1:1 parity gate (fast, deterministic) ──────────────────────────────
   parity:
     runs-on: ubuntu-latest
+    outputs:
+      source_alpha: ${{ steps.identity.outputs.source_alpha }}
     steps:
       - uses: actions/checkout@v4
-      - name: arm64 desktop == x86 components.list
+      - name: Check source tag against the package version and optional alpha identifier
+        id: identity
+        if: github.ref_type == 'tag'
+        run: |
+          expected="v$(cat VERSION)"
+          if [[ -e PRERELEASE ]]; then
+            suffix=$(cat PRERELEASE)
+            [[ $suffix =~ ^alpha\.[1-9][0-9]*$ ]]
+            expected="$expected-$suffix"
+            echo 'source_alpha=true' >> "$GITHUB_OUTPUT"
+          fi
+          test "$GITHUB_REF_NAME" = "$expected"
+      - name: Desktop and catalog package plans
         run: bash tools/check-desktop-parity.sh
+      - name: Desktop candidate isolation (offline)
+        run: bash tools/test-desktop-candidate.sh
+      - name: Desktop manifests, payloads and file ownership
+        run: python3 tools/test-desktop-packages.py
+      - name: Kernel selection and release identity
+        run: bash tools/test-local-kernel.sh
+      - name: Shell redirections, pipelines and controlling terminals
+        run: make -C user/bin/stsh host-test
+      - name: Session supervision and evidence fixtures (offline)
+        run: |
+          sh tools/test-vigil-launch.sh
+          sh tools/test-vigil-diagnostics.sh
+          sh tools/test-vigil-power.sh
+          python3 -B tools/test-power.py --host-check
+          python3 -B tools/session_accounts.py --host-check
+          python3 -B tools/test-desktop-accounts.py --host-check
+          python3 -B tools/test-app-lifecycle.py
+          python3 -B tools/test-app-actions.py --host-check
+          python3 -B tools/test-session-lifetime.py --host-check
+          python3 -B tools/test-desktop-recovery.py --host-check
+          python3 -B tools/test-panel-recovery.py --host-check
+          python3 -B tools/test-session-endurance.py --host-check
+          python3 -B tools/test-session-endurance.py --host-check --metrics --sessions 6
+          python3 -B tools/test-session-endurance.py --host-check --sessions 100 --lock-each --metrics
+          python3 -B tools/test-soak-checks.py
+          bash tools/test-boot-integrity.sh
+          python3 -B tools/test-boot-assets.py --host-check
       - name: Glyph text bounds regression
         run: make -C user/lib/glyph test
+      - name: Setup, login changes and filesystem checks
+        run: |
+          python3 user/tests/auth-migration/run.py
+          python3 tools/test-install-media.py
+          bash tools/test-ext2-grow.sh
+          bash tools/test-ext2-repair.sh
       - name: Herald protected-state regression
-        run: sudo bash tools/test-herald-state.sh
+        run: |
+          make -C user/bin/herald selftest
+          python3 -B tools/test-update-policy.py
+          sudo bash tools/test-herald-state.sh
+
+  # Source alphas use matching development trees, never the stable package
+  # lock or published kernel. Check the actual app handoffs without signing.
+  alpha:
+    needs: parity
+    if: needs.parity.outputs.source_alpha == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the tagged sources and replay the app handoffs
+        run: python3 -B tools/check-alpha.py "$RUNNER_TEMP/sources"
 
   # ── x86-64: desktop + server ISOs ──────────────────────────────────────
   x86:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: parity
+    if: needs.parity.outputs.source_alpha != 'true'
+    env:
+      CXX_TOOLCHAIN_PREFIX: ${{ github.workspace }}/build/aegis-cxx
+      CXX_TOOLCHAIN_CACHE: ${{ github.workspace }}/build/xtc
     steps:
       - uses: actions/checkout@v4
-      - name: Ephemeral herald signing key (no production key in CI)
-        # The desktop meta-package is signed with tools/herald-keys/herald.key
-        # (the PRODUCTION private key, gitignored) — unavailable in CI. Mint a
-        # throwaway P-256 keypair and overwrite the committed public-only anchor
-        # with its match, so herald and the meta share a trust anchor. These are
-        # build-validation ISOs, not production releases (they can only install
-        # dev-key-signed packages).
+      - name: Check release identity and all published SDK declarations
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p tools/herald-keys
-          openssl ecparam -name prime256v1 -genkey -noout -out tools/herald-keys/herald.key
-          POINT=$(openssl ec -in tools/herald-keys/herald.key -pubout -outform DER 2>/dev/null \
-                  | tail -c 65 | od -An -v -tx1 | tr -d ' \n')
-          {
-            echo "/* CI ephemeral dev signing key — not for release. */"
-            echo "#ifndef HERALD_TRUSTED_KEY_H"
-            echo "#define HERALD_TRUSTED_KEY_H"
-            echo "static const unsigned char herald_trusted_key[65] = {"
-            echo "$POINT" | sed 's/\(..\)/0x\1,/g' | fold -w 60 | sed 's/^/    /'
-            echo "};"
-            echo "#endif"
-          } > tools/herald-keys/trusted_key.h
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$(cat VERSION)"; fi
+          python3 tools/desktop-cohort.py --check-protocol
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential musl musl-tools nasm \
-            xorriso e2fsprogs mtools git curl wget pkg-config qemu-system-x86
-      - name: Build musl + FFmpeg static libs
-        # A base user binary (ffsmoke) and lumen-video link the trimmed FFmpeg
-        # decode libs, built with the in-tree musl-gcc. Do it before the ISO
-        # build so the user-progs step finds build/ffmpeg-install/. (On a warm
-        # dev box these are cached; a fresh CI runner must build them.)
-        run: |
-          bash tools/build-musl.sh
-          CC="$PWD/build/musl-dynamic/usr/bin/musl-gcc" bash tools/build-ffmpeg.sh
+            xorriso e2fsprogs dosfstools mtools git curl wget pkg-config qemu-system-x86
+          rustup target add x86_64-unknown-linux-musl
+      - name: Release consistency checks (disposable media and catalog)
+        run: python3 tools/test-release.py
       - name: Build + boot-test desktop, server, and capability ISOs
         # `make` fetches the kernel (tools/fetch-kernel.sh), components
         # (tools/fetch-components.sh) and Limine (tools/fetch-limine.sh).
-        run: make test
+        run: make test desktop-test
       - uses: actions/upload-artifact@v4
         with:
           name: loricaos-x86
@@ -82,64 +127,84 @@ jobs:
             build/loricaos-server.iso
           if-no-files-found: error
 
-  # ── arm64: desktop + server rootfs + RPi5 native kernel image ──────────
+  microvm:
+    runs-on: ubuntu-24.04
+    needs: x86
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: loricaos-x86
+          path: build
+      - name: Test the server root on the pinned PVH kernel
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 xorriso e2fsprogs
+          xorriso -osirrox on -indev build/loricaos-server.iso -extract /boot/rootfs.img build/rootfs-server.img
+          bash tools/build-microvm-image.sh build/rootfs-server.img
+          mkdir build/extracted
+          tar -C build/extracted -xzf "build/loricaos-microvm-$(cat VERSION).tar.gz"
+          python3 tools/test-platform.py microvm build/extracted
+
   arm64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: parity
+    if: needs.parity.outputs.source_alpha != 'true'
     steps:
       - uses: actions/checkout@v4          # loricaos itself
-      # build-arm64-*.sh hardcode /root/<repo>; we check out to a temp dir and
-      # symlink /root/<repo> at each one. SRC is set here (not job-level env)
-      # because the `runner` context is not available in job-level `env` — using
-      # it there fails the whole workflow at parse time (0s, no logs).
       - name: Set source dir
         run: echo "SRC=${{ runner.temp }}/src" >> "$GITHUB_ENV"
-      - name: Ephemeral herald signing key (no production key in CI)
-        run: |
-          mkdir -p tools/herald-keys
-          openssl ecparam -name prime256v1 -genkey -noout -out tools/herald-keys/herald.key
-          POINT=$(openssl ec -in tools/herald-keys/herald.key -pubout -outform DER 2>/dev/null \
-                  | tail -c 65 | od -An -v -tx1 | tr -d ' \n')
-          {
-            echo "/* CI ephemeral dev signing key — not for release. */"
-            echo "#ifndef HERALD_TRUSTED_KEY_H"
-            echo "#define HERALD_TRUSTED_KEY_H"
-            echo "static const unsigned char herald_trusted_key[65] = {"
-            echo "$POINT" | sed 's/\(..\)/0x\1,/g' | fold -w 60 | sed 's/^/    /'
-            echo "};"
-            echo "#endif"
-          } > tools/herald-keys/trusted_key.h
       - name: Install aarch64 cross toolchain + image tools
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            build-essential nasm xorriso e2fsprogs git curl python3-venv
-      - name: Fetch kernel + component repos
-        # Public repos under github.com/LoricaOS/. If any move org / need auth,
-        # switch to actions/checkout with a token here.
+            build-essential nasm xorriso e2fsprogs git curl wget qemu-system-arm qemu-efi-aarch64
+      - name: Fetch source mirrors and record the revisions tested
         run: |
           mkdir -p "$SRC"
-          repos="aegis glyph coreutils lumen bastion citadel-dock lumen-shell \
-                 lumen-applications-menu lumen-dbg lumen-settings lumen-terminal \
-                 lumen-calculator lumen-editor lumen-filemanager lumen-run \
-                 lumen-tunes lumen-calendar lumen-imageviewer lumen-sysmon \
-                 lumen-netman lumen-video"
-          for r in $repos; do
-            git clone --depth 1 "https://github.com/LoricaOS/$r.git" "$SRC/$r" \
-              || { echo "::error::clone failed for $r"; exit 1; }
-            sudo ln -sfn "$SRC/$r" "/root/$r"
+          desktop=$(python3 tools/desktop_packages.py list)
+          git clone --depth 1 --branch "v$(cat COREUTILS_VERSION)" https://github.com/LoricaOS/coreutils.git "$SRC/coreutils"
+          git -C "$SRC/coreutils" apply "$GITHUB_WORKSPACE/docs/coreutils-pass10.patch"
+          for r in glyph $desktop; do
+            git clone --depth 1 "https://github.com/LoricaOS/$r.git" "$SRC/$r"
           done
-          sudo ln -sfn "$GITHUB_WORKSPACE" /root/loricaos
-      - name: Build aegis arm64 kernel
-        # build-arm64-server.sh cp's $AEGIS/build/arm64/isodir/boot/aegis.elf,
-        # produced by `make -f Makefile.arm64 iso` — nothing built it, so the
-        # rootfs step failed "cannot stat .../aegis.elf". The kernel's Kconfig
-        # config is normally generated by the PRIVATE `kconf`; use the public
-        # kconfiglib instead (same approach as the Aegis repo's own CI).
+          for r in coreutils glyph $desktop; do
+            echo "$r $(git -C "$SRC/$r" rev-parse HEAD)"
+          done | tee sources.txt
+          sha256sum docs/coreutils-pass10.patch >> sources.txt
+      - name: Build both profiles without root; exercise live images
         run: |
+          COMPONENT_ROOT="$SRC" COREUTILS="$SRC/coreutils" OUT="$PWD/build/arm64-images" \
+            bash tools/build-arm64-release.sh
+          for p in server desktop; do
+            python3 tools/test-platform.py "arm64-$p" "build/arm64-$p" \
+              --firmware /usr/share/AAVMF/AAVMF_CODE.fd \
+              --live "build/arm64-images/loricaos-$(cat VERSION)-arm64-$p.iso"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loricaos-arm64
+          path: |
+            sources.txt
+            build/arm64-images/
+            build/arm64-*/boot.iso
+            build/arm64-*/rootfs.ext2
+          if-no-files-found: error
+
+  pi5:
+    runs-on: ubuntu-24.04
+    needs: parity
+    if: needs.parity.outputs.source_alpha != 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the separate native Pi kernel (compile only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3-venv
+          git clone --depth 1 --branch "v$(cat KERNEL_VERSION)" https://github.com/LoricaOS/Aegis.git aegis
           python3 -m venv /tmp/kcvenv
-          /tmp/kcvenv/bin/pip install --quiet kconfiglib
-          cd "$SRC/aegis"
+          /tmp/kcvenv/bin/pip install --quiet kconfiglib==14.1.0
+          cd aegis
           mkdir -p build/generated
           /tmp/kcvenv/bin/python - <<'PY'
           import kconfiglib
@@ -150,25 +215,9 @@ jobs:
           kc.write_autoconf("build/generated/autoconf.h")
           PY
           touch .config build/auto.conf build/generated/autoconf.h
-          make -f Makefile.arm64 iso -j"$(nproc)"
-      - name: Build arm64 server + desktop rootfs
-        # build-arm64-server.sh builds the musl sysroot + base userland;
-        # build-arm64-desktop.sh overlays the (source-compiled) GUI stack.
-        run: |
-          sudo -E bash tools/build-arm64-server.sh
-          sudo -E bash tools/build-arm64-desktop.sh
-      - name: Build RPi5 native kernel image
-        # The bootable RPi5 image is the aegis pi5-native kernel + the desktop
-        # rootfs.ext2 (loaded as the initramfs by the Pi firmware). The aegis
-        # kernel step above generated the Kconfig config Makefile.pi5native now
-        # includes.
-        run: |
-          make -C "$SRC/aegis" -f Makefile.pi5native kernel
+          make -f Makefile.pi5native kernel
       - uses: actions/upload-artifact@v4
         with:
-          name: loricaos-arm64
-          path: |
-            build/arm64-desktop/rootfs.ext2
-            build/arm64-server/rootfs.ext2
-            ${{ env.SRC }}/aegis/build/pi5native/pi5-kernel.img
+          name: pi5-kernel-build-only
+          path: aegis/build/pi5native/pi5-kernel.img
           if-no-files-found: error

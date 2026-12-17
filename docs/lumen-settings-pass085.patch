@@ -1,0 +1,26 @@
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <unistd.h>
+ 
+ settings_t app;
+@@ -77,6 +78,14 @@
+     for (int i=0; i<PAGE_COUNT; ++i) {
+         app.target[i] = 0;
+         app.label[i] = "";
++        /* An exact page name outranks every alias and control, e.g.
++         * "system" must open System, not Storage via "filesystem". */
++        if (!strcasecmp(pages[i].name,app.query)) {
++            memmove(app.matches+1,app.matches,app.found*sizeof(app.matches[0]));
++            app.matches[0] = i;
++            ++app.found;
++            continue;
++        }
+         for (size_t j=0; *app.query && j<sizeof(links)/sizeof(links[0]); ++j) {
+             if (links[j].page == i && (glyph_name_matches(links[j].label,app.query) ||
+                                        glyph_name_matches(links[j].aliases,app.query))) {

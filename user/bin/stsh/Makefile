@@ -9,6 +9,7 @@ stsh.elf: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS)
 
 caps.o: ../../lib/libinstall/admin_targets.h
+main.o: ../../lib/console_session.h
 
 %.o: %.c stsh.h
 	$(CC) $(CFLAGS) -c -o $@ $<

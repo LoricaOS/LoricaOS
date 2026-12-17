@@ -27,28 +27,39 @@ OUT="${3:?usage: build-pi5-sdimg.sh <pi5-kernel.img> <rootfs.ext2> <out.img>}"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 FW_CACHE="$REPO/references/pi-firmware"
-FW_BASE="https://github.com/raspberrypi/firmware/raw/master/boot"
+FW_REV=12de368723b8825d0b06e2227ada0fa5680b55b0
+FW_BASE="https://raw.githubusercontent.com/raspberrypi/firmware/$FW_REV/boot"
 
 for f in "$KERNEL" "$ROOTFS"; do
-    [ -f "$f" ] || { echo "build-pi5-sdimg: missing input $f" >&2; exit 1; }
+    [ -f "$f" ] && [ -s "$f" ] || { echo "build-pi5-sdimg: missing input $f" >&2; exit 1; }
 done
+if [[ -e $OUT || -L $OUT ]]; then
+    echo "build-pi5-sdimg: supply a new output file, not an existing path: $OUT" >&2
+    exit 1
+fi
 
 # ── firmware (DTB + optional overlay), cached ────────────────────────────────
 mkdir -p "$FW_CACHE/overlays"
-fetch() { # <rel-path>
+fetch() { # <rel-path> <sha256>
     local rel="$1" dest="$FW_CACHE/$1"
-    [ -s "$dest" ] && return 0
-    echo "[pi5-sdimg] fetching $rel"
-    curl -fsSL -o "$dest.tmp" "$FW_BASE/$rel" && mv "$dest.tmp" "$dest"
+    if [[ ! -s $dest ]]; then
+        echo "[pi5-sdimg] fetching $rel"
+        curl -fsSL -o "$dest.tmp" "$FW_BASE/$rel" || return 1
+        mv "$dest.tmp" "$dest" || return 1
+    fi
+    echo "$2  $dest" | sha256sum -c -
 }
-fetch bcm2712-rpi-5-b.dtb
-fetch overlays/bcm2712d0.dtbo || echo "[pi5-sdimg] note: optional overlay skipped"
+fetch bcm2712-rpi-5-b.dtb 5dc2627ac581eb9f82366bc28011e1e70a7da41a63a10ecca908ab2719766945
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 STAGE="$WORK/stage"; mkdir -p "$STAGE/overlays"
 
 cp "$FW_CACHE/bcm2712-rpi-5-b.dtb" "$STAGE/"
-[ -s "$FW_CACHE/overlays/bcm2712d0.dtbo" ] && cp "$FW_CACHE/overlays/bcm2712d0.dtbo" "$STAGE/overlays/"
+if fetch overlays/bcm2712d0.dtbo b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec; then
+    cp "$FW_CACHE/overlays/bcm2712d0.dtbo" "$STAGE/overlays/"
+else
+    echo "[pi5-sdimg] note: optional overlay missing or invalid; skipped" >&2
+fi
 cp "$KERNEL" "$STAGE/kernel_2712.img"
 cp "$ROOTFS" "$STAGE/rootfs.ext2"
 
@@ -76,7 +87,7 @@ FAT_MB=$(( (CONTENT_KB / 1024) + 32 ))
 FAT="$WORK/boot.fat"
 dd if=/dev/zero of="$FAT" bs=1M count="$FAT_MB" status=none
 mkfs.vfat -F 32 -n LORICA "$FAT" >/dev/null
-mmd   -i "$FAT" ::/overlays 2>/dev/null || true
+mmd   -i "$FAT" ::/overlays
 for f in "$STAGE"/*; do
     [ -d "$f" ] && continue
     mcopy -i "$FAT" "$f" "::/$(basename "$f")"
@@ -84,8 +95,13 @@ done
 [ -s "$STAGE/overlays/bcm2712d0.dtbo" ] && mcopy -i "$FAT" "$STAGE/overlays/bcm2712d0.dtbo" ::/overlays/
 
 # ── partitioned disk image: 1 MiB gap + the FAT32 partition (type 0x0c) ──────
-dd if=/dev/zero of="$OUT" bs=1M count=$(( FAT_MB + 1 )) status=none
+dd if=/dev/zero of="$OUT" bs=1M count=$(( FAT_MB + 1 )) conv=excl status=none
 echo "2048,,c" | sfdisk "$OUT" >/dev/null      # start LBA 2048 (1 MiB), type W95 FAT32 (LBA)
 dd if="$FAT" of="$OUT" bs=1M seek=1 conv=notrunc status=none
 
+# Verify the final partition, not just the staging directory.
+for f in "$STAGE"/* "$STAGE"/overlays/*; do
+    [ -f "$f" ] || continue
+    mcopy -i "$OUT@@1048576" "::/${f#"$STAGE"/}" - | cmp "$f" -
+done
 echo "[pi5-sdimg] -> $OUT ($(( $(stat -c%s "$OUT") / 1048576 )) MiB, FAT32 ${FAT_MB} MiB)"

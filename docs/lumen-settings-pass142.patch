@@ -1,0 +1,332 @@
+diff --git a/pkg/etc/aegis/caps.d/settings b/pkg/etc/aegis/caps.d/settings
+--- a/pkg/etc/aegis/caps.d/settings
++++ b/pkg/etc/aegis/caps.d/settings
+@@ -1 +1,2 @@
+-admin POWER NET_SOCKET
++admin POWER
++service NET_SOCKET
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -50,4 +50,7 @@
+ and hit targets, `src/system.c` reads system state and applies administrative
+-requests. They share `src/settings.h`. The existing `pkg/etc/aegis/caps.d/settings`
+-policy is `admin POWER NET_SOCKET`. This is a first-party `class=system` herald
++requests. They share `src/settings.h`. `pkg/etc/aegis/caps.d/settings`
++keeps `POWER` admin-only. As in the shell, `service NET_SOCKET` allows
++ordinary desktop launches to query the interface. This also permits sockets;
++Aegis has no narrower network status capability. Settings gets neither
++`NET_ADMIN` nor `INSTALL`. This is a first-party `class=system` herald
+ package; `pkg/apps/settings/app.ini` names the executable `settings`.
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -20,7 +20,7 @@ const category_t pages[PAGE_COUNT] = {
+     [DESKTOP] = {"Desktop & Dock","display resolution screen",GLYPH_DISPLAY,0x3668c8},
+     [POINTER] = {"Pointer","input trackpad",GLYPH_POINTER,0x207c88},
+     [TERMINAL] = {"Terminal","shell",GLYPH_TERMINAL,0x505774},
+-    [NETWORK] = {"Network","internet wifi wi-fi ethernet address ip gateway mac connection",GLYPH_NETWORK,0x217ec6},
++    [NETWORK] = {"Network","internet wifi wi-fi ethernet address gateway mac connection dns resolver subnet mask eth0",GLYPH_NETWORK,0x217ec6},
+     [ALERTS] = {"Sound & Alerts","notifications",GLYPH_SPEAKER,0xc24d69},
+     [CLOCK] = {"Date & Time","menu bar sync ntp",GLYPH_CLOCK,0x4d60bd},
+     [STORAGE] = {"Storage","drives disk mounts filesystem health space nvme smart",GLYPH_DISK,0x287c6a},
+@@ -62,6 +62,8 @@ static const struct { int page, id; const char *label, *aliases; } links[] = {
+     {TERMINAL,BLINK,"Blink cursor","blink"},
+     {TERMINAL,HISTORY,"History lines","scrollback"},
+     {TERMINAL,SCHEME,"Color scheme","palette"},
++    {NETWORK,NETMAN,"Network Manager","netman"},
++    {NETWORK,IPCONFIG,"Configure IPv4","ipconfig dhcp manual ip"},
+     {CLOCK,SECONDS,"Show seconds","seconds"},
+     {CLOCK,DATE,"Show date","date"},
+     {CLOCK,ZONE_DOWN,"Fixed UTC offset","time zone timezone"},
+@@ -271,8 +273,15 @@ void activate(int id)
+         app.choosing = 1;
+         break;
+     case PREVIOUS: case NEXT: turn(id == NEXT ? 1 : -1); break;
+-    case REFRESH: inspect(app.page); app.first = 0; status("Updated",0); break;
++    case REFRESH:
++        inspect(app.page);
++        app.first = 0;
++        if (app.page == NETWORK && app.info.network.net.state == GLYPH_NET_UNKNOWN)
++            status("Can’t read interface details",1);
++        else status("Updated",0);
++        break;
+     case NETMAN: request("netman"); break;
++    case IPCONFIG: request("ipconfig"); break;
+     case MONITOR: request("sysmon"); break;
+     case TUNES: request("tunes"); break;
+     case LOCK: request("lock"); break;
+@@ -401,6 +410,11 @@ static void menu(void)
+     lumen_window_set_menu(app.win,&m);
+ }
+ 
++static int watch_network(void)
++{
++    return app.page == NETWORK && !*app.query && app.info.network.net.state != GLYPH_NET_UNKNOWN;
++}
++
+ int main(void)
+ {
+     int fd = lumen_connect_retry();
+@@ -422,7 +436,7 @@ int main(void)
+     while (!stopped && !app.done) {
+         lumen_event_t ev;
+         int live = app.page == CLOCK && !app.confirm && !*app.query;
+-        int network = app.page == NETWORK && !*app.query && app.info.network.state != GLYPH_NET_UNKNOWN;
++        int network = watch_network();
+         int n = lumen_wait_event(fd,&ev,live || network ? 1000 : -1);
+         if (n < 0) break;
+         if (n && app.choosing && (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY))
+@@ -446,8 +460,8 @@ int main(void)
+         case LUMEN_EV_MOUSE: pointer(&ev); break;
+         }
+         if (live && time(NULL) != last) { last = time(NULL); app.dirty = 1; }
+-        if (network && app.page == NETWORK && !*app.query && milliseconds() >= next_network) {
+-            glyph_network_t before = app.info.network;
++        if (network && watch_network() && milliseconds() >= next_network) {
++            network_info_t before = app.info.network;
+             inspect(NETWORK);
+             if (memcmp(&before,&app.info.network,sizeof(before))) app.dirty = 1;
+             next_network = milliseconds()+1000;
+diff --git a/src/settings.h b/src/settings.h
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -7,9 +7,10 @@
+ #include <glyph_term.h>
+ #include <file_dialog.h>
+ #include <network.h>
++#include <arpa/inet.h>
+ #include <time.h>
+ 
+-enum { WIDTH = 864, HEIGHT = 600, ROWS = 6, MAX_DISKS = 24 };
++enum { WIDTH = 864, HEIGHT = 600, ROWS = 6, MAX_DISKS = 24, MAX_DNS = 3 };
+ enum page {
+     APPEARANCE, DESKTOP, POINTER, TERMINAL,
+     NETWORK, ALERTS, CLOCK, STORAGE,
+@@ -20,7 +21,7 @@ enum action {
+     MOTION, NIGHT, LIFT, NATURAL, TEST_CLICK, BLINK, CLOCK24, SECONDS, DATE,
+     ZONE_DOWN, ZONE_UP, SYNC, LOGIN, HOST, RENAME, NETMAN, TUNES, MONITOR,
+     LOCK, SIGNOUT, RESTART, HALT, BANNERS, BADGE, CHOOSE, RESET,
+-    QUIETER, LOUDER, VOLUME,
++    QUIETER, LOUDER, VOLUME, IPCONFIG,
+     RESULT = 40, NAV = 64, STYLE = 80, GLASS = 90, ACCENT = 100, WALL = 110, SPEED = 120,
+     INTERVAL = 130, SCHEME = 140, FONT = 150, CURSOR = 160, HISTORY = 170
+ };
+@@ -35,10 +36,15 @@ typedef struct {
+     char point[64], type[24];
+     unsigned long long total, free;
+ } disk_t;
++typedef struct {
++    glyph_network_t net;
++    char dns[MAX_DNS][INET6_ADDRSTRLEN];
++    int dns_count; /* Negative when the resolver file could not be read. */
++} network_info_t;
+ typedef struct {
+     char version[40], kernel[80], hostname[65], cpu[80], arch[32], cores[16];
+     char memory[80], uptime[48], display[48], user[64], uid[24], home[128];
+-    glyph_network_t network;
++    network_info_t network;
+     char automatic[64], smart[96], wear[96];
+     int ntp, login, root_account, disks, count;
+     disk_t disk[MAX_DISKS];
+diff --git a/src/system.c b/src/system.c
+--- a/src/system.c
++++ b/src/system.c
+@@ -97,6 +97,40 @@ static void storage(info_t *i)
+     snprintf(i->wear,sizeof(i->wear),"Spare %s  ·  Used %s  ·  %s hours  ·  %s cycles",spare,used,hours,cycles);
+ }
+ 
++/* The system resolver list is separate from the interface query. It may
++ * be readable without that query, or still be present without a route.
++ * Accept only numeric nameservers, never comments or search domains. */
++static void network(network_info_t *s)
++{
++    memset(s,0,sizeof(*s));
++    glyph_network_read(&s->net);
++    FILE *fp = fopen("/etc/resolv.conf","r");
++    if (!fp) {
++        if (errno != ENOENT) s->dns_count = -1;
++        return;
++    }
++    char line[256];
++    while (s->dns_count < MAX_DNS && fgets(line,sizeof(line),fp)) {
++        if (!strchr(line,'\n') && !feof(fp)) {
++            int c;
++            do c = fgetc(fp); while (c != '\n' && c != EOF);
++            continue;
++        }
++        char *p = line+strspn(line," \t");
++        if (strncmp(p,"nameserver",10) || (p[10] != ' ' && p[10] != '\t')) continue;
++        p += 10;
++        p += strspn(p," \t");
++        p[strcspn(p," \t\r\n#;")] = 0;
++        unsigned char addr[16];
++        int family = strchr(p,':') ? AF_INET6 : AF_INET;
++        if (inet_pton(family,p,addr) == 1 &&
++            inet_ntop(family,addr,s->dns[s->dns_count],sizeof(s->dns[0])))
++            ++s->dns_count;
++    }
++    if (ferror(fp)) s->dns_count = -1;
++    fclose(fp);
++}
++
+ static void permissions(info_t *i)
+ {
+     i->count = glyph_apps_scan(i->apps,GLYPH_APPS_MAX);
+@@ -134,7 +168,7 @@ void inspect(enum page page)
+         const char *w = getenv("LUMEN_FB_W"), *h = getenv("LUMEN_FB_H");
+         if (w && h) snprintf(i->display,sizeof(i->display),"%s × %s",w,h);
+         else strcpy(i->display,"Unavailable");
+-    } else if (page == NETWORK) glyph_network_read(&i->network);
++    } else if (page == NETWORK) network(&i->network);
+     else if (page == STORAGE) storage(i);
+     else if (page == ACCESS) permissions(i);
+     else if (page == ACCOUNT) {
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -449,39 +449,107 @@ static void system_page(void)
+     hint(y+43,"Changing the name requires permission and lasts until restart.");
+ }
+ 
++static const char *network_note(enum glyph_ipv4_state state)
++{
++    switch (state) {
++    case GLYPH_NET_CONFIGURED: return "An IPv4 address and a default gateway are set.";
++    case GLYPH_NET_LOCAL: return "No router is set for addresses outside this subnet.";
++    case GLYPH_NET_NO_ADDRESS: return "Check DHCP or set an address in Configure IPv4.";
++    case GLYPH_NET_ABSENT: return "The system hasn’t registered an IPv4 interface.";
++    default: return "Settings can’t read interface details in this session.";
++    }
++}
++
++static void interface_card(const glyph_network_t *n, int y, int head, int cell)
++{
++    card(y,head+2*cell);
++    int mid = y+head/2;
++    box(rect(x+18,mid-23,46,46),13,p.tint);
++    symbol(rect(x+26,mid-15,30,30),GLYPH_NETWORK,p.accent);
++    text(rect(x+79,mid-28,width-168,31),24,glyph_network_status(n),p.ink);
++    text(rect(x+79,mid+3,width-97,24),16,network_note(n->state),p.muted);
++    y += head;
++    if (cell) {
++        /* eth0 is the interface name, not evidence of a wired link. */
++        box(rect(x+width-76,mid-26,58,26),9,p.recessed);
++        center(rect(x+width-76,mid-26,58,26),15,"eth0",p.muted);
++        rule(y);
++        box(rect(x+width/2,y+10,1,2*cell-20),0,p.line);
++        const char *names[] = {"IPv4 address","Subnet mask","Default gateway","MAC address"};
++        const char *values[] = {*n->address ? n->address : "Not assigned",n->mask,
++                                n->state == GLYPH_NET_LOCAL ? "Not set" : n->gateway,n->mac};
++        for (int j=0; j<4; ++j) {
++            int a = x+18+(j%2)*width/2, b = y+(j/2)*cell+cell/2;
++            text(rect(a,b-20,width/2-36,19),15,names[j],p.muted);
++            text(rect(a,b-1,width/2-36,22),18,*values[j] ? values[j] : "—",p.ink);
++        }
++    }
++}
++
++static void network_page(void)
++{
++    const network_info_t *s = &app.info.network;
++    const glyph_network_t *n = &s->net;
++    int present = *n->mac != 0;
++    const char *radio = glyph_wifi_status(n);
++    char wifi[96];
++    if (n->associated >= 0 && n->wifi[n->associated].channel)
++        snprintf(wifi,sizeof(wifi),"%s   ·   Channel %u",radio,n->wifi[n->associated].channel);
++    else if (n->wifi_count > 0 && n->associated < 0)
++        snprintf(wifi,sizeof(wifi),"%s   ·   %d listed",radio,n->wifi_count);
++    else snprintf(wifi,sizeof(wifi),"%s",radio);
++    const char separator[] = "   ·   ";
++    char dns[MAX_DNS*(INET6_ADDRSTRLEN+sizeof(separator))] = "";
++    if (s->dns_count <= 0) strcpy(dns,s->dns_count ? "Unavailable" : "None listed");
++    for (int j=0; j<s->dns_count; ++j) {
++        if (j) strcat(dns,separator);
++        strcat(dns,s->dns[j]);
++    }
++
++    /* Prefer a single row. Reserve extra lines for long nameservers and
++     * use the space left by a missing or unreadable interface for DNS. */
++    int stack = s->dns_count > 1 && (!present || glyph_ui_width(ui,17,dns) > width-186);
++    int small = ui->height-top < (stack ? 520 : 490);
++    int tight = small && stack && present;
++    int gap = tight ? 7 : small ? 10 : 16;
++    int head = small ? 66 : 86, cell = small ? 46 : 61;
++    if (!present) { cell = 0; head += small ? 20 : 32; }
++    interface_card(n,top,head,cell);
++    int y = top+head+2*cell+gap;
++    int line = small ? 34 : 48, pitch = tight ? 18 : small || present ? 21 : 25;
++    int dns_h = stack ? s->dns_count*pitch+(present ? 6 : 14) : line;
++    if (!present && dns_h < 60) dns_h = 60;
++    card(y,line+dns_h);
++    pair(y,line,"Wi-Fi",wifi);
++    rule(y+=line);
++    if (!present) {
++        text(rect(x+18,y+dns_h/2-22,148,23),17,"DNS servers",p.ink);
++        text(rect(x+18,y+dns_h/2+1,148,21),15,"From /etc/resolv.conf",p.muted);
++    } else text(rect(x+18,y,148,dns_h),16,"DNS servers",p.muted);
++    if (stack) {
++        int start = y+(dns_h-s->dns_count*pitch)/2;
++        for (int j=0; j<s->dns_count; ++j)
++            right(rect(x+168,start+j*pitch,width-186,pitch),16,s->dns[j],p.ink);
++    } else right(rect(x+168,y,width-186,dns_h),17,dns,p.ink);
++
++    y += dns_h+gap;
++    int step = tight ? 42 : small ? 46 : 62, bh = small ? 32 : 38;
++    card(y,2*step);
++    symbol(rect(x+18,y,24,step),GLYPH_WIFI,p.accent);
++    text(rect(x+54,y,width-256,step),16,"View interface details and manage Wi-Fi",p.ink);
++    button(NETMAN,rect(x+width-190,y+(step-bh)/2,172,bh),"Network Manager",GLYPH_PRIMARY);
++    rule(y+=step);
++    symbol(rect(x+18,y,24,step),GLYPH_NETWORK,p.accent);
++    text(rect(x+54,y,width-256,step),16,"Use DHCP or set a manual address",p.ink);
++    button(IPCONFIG,rect(x+width-190,y+(step-bh)/2,172,bh),"Configure IPv4",GLYPH_SUBTLE);
++    hint(y+step+5,"Link state isn’t reported. Internet access hasn’t been tested.");
++}
++
+ static void other_pages(void)
+ {
+     info_t *i = &app.info;
+     int y = top, h = compact ? 72 : 108;
+-    if (app.page == NETWORK) {
+-        const glyph_network_t *net = &i->network;
+-        if (net->state == GLYPH_NET_UNKNOWN) {
+-            /* Some sessions can launch Network Manager but cannot read
+-             * interface data here. Don't present a failed query as no NIC. */
+-            card(y,h);
+-            badge(x+18,y+h/2-20,40,NETWORK);
+-            text(rect(x+76,y+h/2-30,width-292,34),21,"Network Manager",p.ink);
+-            text(rect(x+76,y+h/2+4,width-250,26),16,"Interface details and Wi-Fi",p.muted);
+-            button(NETMAN,rect(x+width-142,y+(h-38)/2,124,38),"Open",GLYPH_PRIMARY);
+-            y += h+16;
+-            hint(y,"Settings can’t read network status in this session.");
+-            hint(y+26,"Open Network Manager to see the current configuration.");
+-            return;
+-        }
+-        card(y,h);
+-        badge(x+18,y+h/2-20,40,NETWORK);
+-        text(rect(x+76,y+h/2-29,width-300,32),21,glyph_network_status(net),p.ink);
+-        text(rect(x+76,y+h/2+3,width-300,25),16,
+-             net->associated >= 0 ? "Wi-Fi associated" : glyph_wifi_status(net),p.muted);
+-        button(NETMAN,rect(x+width-208,y+(h-38)/2,190,38),"Network Manager",GLYPH_TINTED);
+-        y += h+15;
+-        card(y,4*row);
+-        pair(y,row,"IPv4 address",net->address);
+-        pair(y+row,row,"Subnet mask",net->mask);
+-        pair(y+2*row,row,"Gateway",net->state == GLYPH_NET_LOCAL ? "Not set" : net->gateway);
+-        pair(y+3*row,row,"MAC address",net->mac);
+-        hint(y+4*row+9,"Addresses describe configuration, not internet access.");
+-    } else if (app.page == ALERTS) {
++    if (app.page == ALERTS) {
+         card(y,2*row);
+         toggle(BANNERS,y,"Show Wi-Fi availability banners",g_glyph_theme.wifi_banners);
+         rule(y+row);
+@@ -629,6 +697,7 @@ void render(void)
+         case TERMINAL: terminal(); break;
+         case CLOCK: clock_page(); break;
+         case SYSTEM: system_page(); break;
++        case NETWORK: network_page(); break;
+         case STORAGE: case ACCESS: lists(); break;
+         default: other_pages(); break;
+         }

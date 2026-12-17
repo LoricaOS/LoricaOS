@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include "glyph_theme.h"
+#include "material.h"
 
 #define FONT_W 10
 #define FONT_H 20
@@ -21,6 +22,9 @@ void draw_char(surface_t *s, int x, int y, char ch, uint32_t fg, uint32_t bg);
 void draw_text(surface_t *s, int x, int y, const char *str, uint32_t fg, uint32_t bg);
 void draw_text_t(surface_t *s, int x, int y, const char *str, uint32_t fg);
 void draw_blit(surface_t *dst, int dx, int dy, const uint32_t *src, int sw, int sh);
+/* Opaque, tightly packed wallpaper. Fill the target with a centered,
+ * aspect-preserving crop, sampling at pixel centers. */
+void draw_cover(surface_t *dst, const uint32_t *src, int sw, int sh);
 void draw_line(surface_t *s, int x0, int y0, int x1, int y1, uint32_t color);
 void draw_circle(surface_t *s, int cx, int cy, int r, uint32_t color);
 void draw_circle_filled(surface_t *s, int cx, int cy, int r, uint32_t color);
@@ -33,13 +37,18 @@ void draw_blit_scaled(surface_t *dst, int dx, int dy, int dw, int dh,
                       const uint32_t *src, int sw, int sh);
 void draw_text_center(surface_t *s, int x, int y, int w, const char *str,
                       uint32_t fg, uint32_t bg);
-void draw_box_blur(surface_t *s, int x, int y, int w, int h, int radius);
+/* Returns zero if there was nothing to blur or scratch allocation failed. */
+int draw_box_blur(surface_t *s, int x, int y, int w, int h, int radius);
 void draw_blend_rect(surface_t *s, int x, int y, int w, int h,
                      uint32_t color, int alpha);
 void draw_blend_rounded_rect(surface_t *s, int x, int y, int w, int h,
                              int r, uint32_t color, int alpha);
 void draw_blit_keyed(surface_t *dst, int dx, int dy,
                      const uint32_t *src, int sw, int sh, uint32_t key_color);
+/* Area-filter straight ARGB into a tightly packed sprite, independent of
+ * its eventual background. May reduce in place if dw <= sw and dh <= sh. */
+void draw_resample_argb(uint32_t *dst, int dw, int dh,
+                        const uint32_t *src, int sw, int sh);
 /* Blit an ARGB image (alpha in the high byte, 0xAARRGGBB) with per-pixel
  * alpha compositing over existing surface content, nearest-neighbor scaled
  * to dw x dh. Fully-transparent pixels are skipped. */
@@ -55,6 +64,10 @@ void draw_blit_scaled_alpha(surface_t *dst, int dx, int dy, int dw, int dh,
 
 /* TTF-aware text measurement helpers (fall back to bitmap FONT_W/FONT_H) */
 int glyph_text_width(const char *text);
+int glyph_label_width(const char *text, int size);
+/* Like glyph_text_elide, at any UI size. Set keep_end for numeric readouts. */
+const char *glyph_label_fit(const char *src, int size, int max_w, int keep_end,
+                            char *out, int outsz);
 int glyph_text_height(void);
 int glyph_char_width(void);
 /* Draw text using TTF UI font if available, bitmap fallback */
@@ -99,6 +112,12 @@ void draw_text_ui_elided(surface_t *s, int x, int y, int max_w,
 #define C_SHADOW    THEME_KEY_SHADOW    /* chrome transparency key — fixed */
 #define C_TERM_FG   THEME_TEXT
 #define C_TERM_BG   THEME_KEY_FROST     /* frosted-window key — fixed      */
+/* Panel cut-out key. A chromeless (panel) window is frosted across its WHOLE
+ * rectangle, so a panel that grows to hold a dropdown would frost the empty
+ * space around it too. Filling that space with C_PANEL_CLEAR tells the
+ * compositor to leave the desktop untouched there. Only meaningful in a
+ * chromeless window. */
+#define C_PANEL_CLEAR THEME_KEY_CLEAR
 /* Widget-specific colors */
 #define C_INPUT_BG  THEME_INPUT_BG      /* text field / list background */
 #define C_INPUT_BD  THEME_BORDER        /* text field / list border */

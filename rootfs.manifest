@@ -1,6 +1,7 @@
 # Aegis rootfs manifest — single source of truth for disk contents
 #
-# Format: SOURCE DEST
+# Format: SOURCE DEST [TEST_PROFILE]. Unmarked rows ship in both profiles.
+# Test profiles are selected by the matching Make targets only.
 # - Lines starting with # are comments, blank lines ignored
 # - Parent directories are created automatically
 # - Everything under /bin, /lib and /apps gets mode 0100755
@@ -16,7 +17,7 @@ build/musl-dynamic/usr/lib/libc.so  /lib/ld-musl-x86_64.so.1
 user/bin/shell/shell.elf        /bin/sh
 # C++ runtime smoke test (browser-port P1 gate) — built with the Aegis C++
 # cross toolchain (GCC 15.1 musl). Proves exceptions/RTTI/STL/iostream on Aegis.
-build/cpptest                   /bin/cpptest
+build/cpptest                   /bin/cpptest diagnostics
 user/bin/login/login.elf        /bin/login
 user/bin/vigil/vigil            /bin/vigil
 user/bin/vigictl/vigictl        /bin/vigictl
@@ -33,13 +34,13 @@ build/tinyssh/tinysshd-makekey  /bin/tinysshd-makekey
 # detached signature are staged for the demo and tests/tests/herald_test.rs.
 user/bin/herald/herald.elf      /bin/herald
 user/bin/lorica-update/lorica-update.elf /bin/lorica-update
-build/herald-sample.hpkg        /usr/share/herald/sample.hpkg
-build/herald-sample.hpkg.sig    /usr/share/herald/sample.hpkg.sig
+build/herald-sample.hpkg        /usr/share/herald/sample.hpkg diagnostics
+build/herald-sample.hpkg.sig    /usr/share/herald/sample.hpkg.sig diagnostics
 
-# Signed system-update staging. lorica-update copies only a validated kernel
-# from this INSTALL-protected tree to the fixed ESP slots.
+# Signed system-update staging. lorica-update compares the staged kernel
+# against the installed slot without changing the enrolled UEFI boot chain.
 build/aegis-stripped.elf         /etc/aegis/update/aegis.elf
-KERNEL_VERSION                   /etc/aegis/update/kernel-version
+build/kernel-identity            /etc/aegis/update/kernel-version
 build/lorica-release             /etc/lorica-release
 build/lorica-release.db          /etc/aegis/herald/db
 
@@ -79,9 +80,8 @@ vendor/coreutils/bin/ln              /bin/ln
 vendor/coreutils/bin/chmod        /bin/chmod
 vendor/coreutils/bin/chown        /bin/chown
 vendor/coreutils/bin/readlink  /bin/readlink
-# poll-test is used by tests/tests/poll_concurrent_pollers_test.rs (test ISOs
-# share this rootfs). The older /bin/polltest had no test references — dropped.
-user/bin/poll-test/poll-test.elf /bin/poll-test
+# poll-test is used by tests/tests/poll_concurrent_pollers_test.rs.
+user/bin/poll-test/poll-test.elf /bin/poll-test diagnostics
 
 # Coreutils added in 1.0.3
 vendor/coreutils/bin/head          /bin/head
@@ -111,32 +111,31 @@ vendor/coreutils/bin/less          /bin/less
 
 # Network / services
 user/bin/httpd/httpd.elf        /bin/httpd
-user/bin/nettest/nettest.elf    /bin/nettest
-user/bin/dltest/dltest.elf      /bin/dltest
-user/bin/perfbench-ipc/perfbench-ipc.elf /bin/perfbench-ipc
-user/bin/sockreftest/sockreftest.elf /bin/sockreftest
-user/bin/fdpasstest/fdpasstest.elf /bin/fdpasstest
-user/bin/captest/captest.elf    /bin/captest
-user/bin/selftest/selftest.elf  /bin/selftest
-# FFmpeg-port smoke test (cmdline-gated vigil service; media fetched into
-# build/ by tools/ffsmoke-test.sh — both skipped from the image when absent)
-user/bin/ffsmoke/ffsmoke.elf    /bin/ffsmoke
-build/ffsmoke-media/clip.mp4    /usr/share/ffsmoke/clip.mp4
-user/bin/cowtest/cowtest.elf    /bin/cowtest
-user/bin/contresume/contresume.elf /bin/contresume
-user/bin/spawnleak/spawnleak.elf /bin/spawnleak
-user/bin/elffuzz/elffuzz.elf /bin/elffuzz
-user/bin/sysfuzz/sysfuzz.elf /bin/sysfuzz
-user/bin/fduaf/fduaf.elf /bin/fduaf
-user/bin/blkuaf/blkuaf.elf /bin/blkuaf
-user/bin/extabtest/extabtest.elf /bin/extabtest
-user/bin/smpstress/smpstress.elf /bin/smpstress
-user/bin/futexstress/futexstress.elf /bin/futexstress
-user/bin/mmfaultstress/mmfaultstress.elf /bin/mmfaultstress
-user/bin/vforkstress/vforkstress.elf /bin/vforkstress
-user/bin/forkbench/forkbench.elf /bin/forkbench
-user/bin/schedverify/schedverify.elf /bin/schedverify
+user/bin/nettest/nettest.elf    /bin/nettest diagnostics
+user/bin/dltest/dltest.elf      /bin/dltest diagnostics
+user/bin/perfbench-ipc/perfbench-ipc.elf /bin/perfbench-ipc diagnostics
+user/bin/sockreftest/sockreftest.elf /bin/sockreftest diagnostics
+user/bin/fdpasstest/fdpasstest.elf /bin/fdpasstest diagnostics
+user/bin/captest/captest.elf    /bin/captest selftest
+user/bin/selftest/selftest.elf  /bin/selftest selftest
+user/bin/ffsmoke/ffsmoke.elf    /bin/ffsmoke ffsmoke
+build/ffsmoke-media/clip.mp4    /usr/share/ffsmoke/clip.mp4 ffsmoke
+user/bin/cowtest/cowtest.elf    /bin/cowtest diagnostics
+user/bin/contresume/contresume.elf /bin/contresume diagnostics
+user/bin/spawnleak/spawnleak.elf /bin/spawnleak diagnostics
+user/bin/elffuzz/elffuzz.elf /bin/elffuzz diagnostics
+user/bin/sysfuzz/sysfuzz.elf /bin/sysfuzz diagnostics
+user/bin/fduaf/fduaf.elf /bin/fduaf diagnostics
+user/bin/blkuaf/blkuaf.elf /bin/blkuaf diagnostics
+user/bin/extabtest/extabtest.elf /bin/extabtest diagnostics
+user/bin/smpstress/smpstress.elf /bin/smpstress diagnostics
+user/bin/futexstress/futexstress.elf /bin/futexstress diagnostics
+user/bin/mmfaultstress/mmfaultstress.elf /bin/mmfaultstress diagnostics
+user/bin/vforkstress/vforkstress.elf /bin/vforkstress diagnostics
+user/bin/forkbench/forkbench.elf /bin/forkbench diagnostics
+user/bin/schedverify/schedverify.elf /bin/schedverify diagnostics
 user/bin/dhcp/dhcp              /bin/dhcp
+user/bin/netprofile/netprofile.elf /bin/netprofile
 user/bin/chronos/chronos        /bin/chronos
 build/curl/curl                 /bin/curl
 tools/cacert.pem                /etc/ssl/certs/ca-certificates.crt
@@ -147,8 +146,8 @@ user/bin/reboot/reboot.elf      /bin/reboot
 user/bin/aegisctl/aegisctl.elf  /bin/aegisctl
 user/bin/adminpw/adminpw.elf    /bin/adminpw
 user/bin/useradd/useradd.elf    /bin/useradd
-user/bin/stresstest/stresstest.elf  /bin/stresstest
-user/bin/rune                   /bin/rune
+user/bin/stresstest/stresstest.elf  /bin/stresstest soak
+build/rune                      /bin/rune
 
 # The Ladybird-engine browser bundle (/lib/ladybird) is NOT baked into the base
 # image — it ships in the signed herald package "lantern" (engine .so closure +

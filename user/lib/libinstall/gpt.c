@@ -1,7 +1,8 @@
 /* gpt.c — GPT partition table writing + CRC32 (libinstall) */
-#include "libinstall.h"
+#include "install_internal.h"
 #include "syscalls.h"
 #include <string.h>
+#include <sys/random.h>
 
 /* ── CRC32 (file-local) ─────────────────────────────────────────────── */
 
@@ -63,12 +64,21 @@ static const unsigned char AEGIS_ROOT_GUID[16] = {
 /* ESP layout in bytes (ESP_ALIGN_BYTES / ESP_SIZE_BYTES in libinstall.h,
  * shared with copy.c) — converted to native LBAs at runtime */
 
-/* ── Error reporting helper ─────────────────────────────────────────── */
-
-static void report_err(install_progress_t *p, const char *msg)
+/* Number of logical 512-byte sectors the rescan must report for p1.
+ * Validate before subtracting: even a 1-sector device must fail closed. */
+uint64_t install_root_sectors(uint64_t blocks, uint32_t bs)
 {
-    if (p && p->on_error)
-        p->on_error(msg, p->ctx);
+    if (bs != 512 && bs != 4096) return 0;
+    uint64_t overhead = (ESP_ALIGN_BYTES + ESP_SIZE_BYTES + GPT_ENTRIES_BYTES) / bs + 1;
+    if (blocks <= overhead + 1 || blocks > UINT64_MAX / bs) return 0;
+    return (blocks - overhead) * (bs / SECTOR);
+}
+
+static void make_guid(unsigned char *id)
+{
+    /* EFI_GUID stores the first three fields little endian. */
+    id[7] = (id[7] & 15) | 0x40;
+    id[8] = (id[8] & 63) | 0x80;
 }
 
 /* ── Write one full block, zero-padding data shorter than block_size ── */
@@ -77,11 +87,13 @@ static int write_block(const char *devname, unsigned long long lba,
                        const unsigned char *data, unsigned int data_len,
                        unsigned int block_size)
 {
-    static unsigned char s_blkbuf[4096];
+    static unsigned char s_blkbuf[4096], check[4096];
     memset(s_blkbuf, 0, block_size);
     if (data_len > block_size) data_len = block_size;
     memcpy(s_blkbuf, data, data_len);
-    return (int)li_blkdev_io(devname, lba, 1, s_blkbuf, 1);
+    return li_blkdev_io(devname, lba, 1, s_blkbuf, 1) ||
+           li_blkdev_io(devname, lba, 1, check, 0) ||
+           memcmp(check, s_blkbuf, block_size) ? -1 : 0;
 }
 
 /* ── Public: install_write_gpt ──────────────────────────────────────── */
@@ -90,33 +102,33 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
                       uint32_t block_size, install_progress_t *p)
 {
     static unsigned char sector[512];
-    static unsigned char entries[128 * 128];
+    static unsigned char entries[GPT_ENTRIES_BYTES];
+    unsigned char ids[3][16];
+    if (!install_root_sectors(disk_blocks, block_size))
+        return install_error(p, "Invalid disk size or sector format.");
+    if (getrandom(ids, sizeof(ids), 0) != sizeof(ids))
+        return install_error(p, "Could not generate disk identifiers.");
+    for (int i = 0; i < 3; ++i) make_guid(ids[i]);
 
     /* All LBA values in native block_size units */
     unsigned long long esp_start    = ESP_ALIGN_BYTES / block_size;
     unsigned long long esp_lbas     = ESP_SIZE_BYTES  / block_size;
     unsigned long long esp_end      = esp_start + esp_lbas - 1ULL;
     unsigned long long root_start   = esp_end + 1ULL;
-    unsigned long long entry_bytes  = 128ULL * 128;
+    unsigned long long entry_bytes  = sizeof(entries);
     unsigned long long entry_lbas   = (entry_bytes + block_size - 1) / block_size;
     unsigned long long last_lba     = disk_blocks - 1;
     unsigned long long first_usable = 2ULL + entry_lbas;
     unsigned long long last_usable  = last_lba - entry_lbas - 1ULL;
     unsigned long long root_end     = last_usable;
 
-    if (p && p->on_step)
-        p->on_step("Writing partition table", p->ctx);
-
-    if (root_end <= root_start) {
-        report_err(p, "disk too small");
-        return -1;
-    }
+    install_step(p, "Writing and checking partition tables");
 
     /* ── Protective MBR (LBA 0) ──────────────────────────────────────── */
     write_protective_mbr(sector, disk_blocks);
+    p->writes_started = 1;
     if (write_block(devname, 0, sector, 512, block_size) < 0) {
-        report_err(p, "write protective MBR failed");
-        return -1;
+        return install_error(p, "Could not write or verify the protective MBR.");
     }
 
     /* ── Build partition entries ─────────────────────────────────────── */
@@ -124,8 +136,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
 
     /* Entry 0: EFI System Partition */
     memcpy(&entries[0], ESP_GUID, 16);
-    entries[16] = 0x01; entries[17] = 0x02;
-    entries[18] = 0x03; entries[19] = 0x04;
+    memcpy(entries + 16, ids[1], 16);
     {
         unsigned long long s = esp_start, e = esp_end;
         memcpy(&entries[32], &s, 8);
@@ -134,8 +145,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
 
     /* Entry 1: Aegis Root */
     memcpy(&entries[128], AEGIS_ROOT_GUID, 16);
-    entries[128+16] = 0x05; entries[128+17] = 0x06;
-    entries[128+18] = 0x07; entries[128+19] = 0x08;
+    memcpy(entries + 128 + 16, ids[2], 16);
     {
         unsigned long long s = root_start, e = root_end;
         memcpy(&entries[128+32], &s, 8);
@@ -158,8 +168,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
         v = first_usable;  memcpy(&sector[40], &v, 8); /* first_usable */
         v = last_usable;   memcpy(&sector[48], &v, 8); /* last_usable */
     }
-    sector[56] = 0xAE; sector[57] = 0x61;
-    sector[58] = 0x15; sector[59] = 0x00;
+    memcpy(sector + 56, ids[0], 16);
     {
         unsigned long long v = 2;
         memcpy(&sector[72], &v, 8); /* partition_entry_lba */
@@ -172,8 +181,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
     unsigned int hcrc = crc32_calc(sector, 92);
     memcpy(&sector[16], &hcrc, 4);
     if (write_block(devname, 1, sector, 512, block_size) < 0) {
-        report_err(p, "write primary GPT header failed");
-        return -1;
+        return install_error(p, "Could not write or verify the primary GPT header.");
     }
 
     /* ── Primary partition entries (LBAs 2 .. 2+entry_lbas-1) ────────── */
@@ -186,8 +194,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
                 to_copy = (unsigned int)(sizeof(entries) - (size_t)off);
             if (write_block(devname, 2 + i,
                             entries + off, to_copy, block_size) < 0) {
-                report_err(p, "write partition entries failed");
-                return -1;
+                return install_error(p, "Could not write or verify the partition entries.");
             }
         }
     }
@@ -203,8 +210,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
             unsigned long long dst_lba = last_lba - entry_lbas + i;
             if (write_block(devname, dst_lba,
                             entries + off, to_copy, block_size) < 0) {
-                report_err(p, "write backup entries failed");
-                return -1;
+                return install_error(p, "Could not write or verify the backup entries.");
             }
         }
     }
@@ -221,8 +227,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
         v = first_usable;              memcpy(&sector[40], &v, 8);
         v = last_usable;               memcpy(&sector[48], &v, 8);
     }
-    sector[56] = 0xAE; sector[57] = 0x61;
-    sector[58] = 0x15; sector[59] = 0x00;
+    memcpy(sector + 56, ids[0], 16);
     {
         unsigned long long v = last_lba - entry_lbas;
         memcpy(&sector[72], &v, 8); /* partition_entry_lba for backup */
@@ -234,18 +239,10 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
     hcrc = crc32_calc(sector, 92);
     memcpy(&sector[16], &hcrc, 4);
     if (write_block(devname, last_lba, sector, 512, block_size) < 0) {
-        report_err(p, "write backup GPT header failed");
-        return -1;
+        return install_error(p, "Could not write or verify the backup GPT header.");
     }
 
     if (p && p->on_progress)
         p->on_progress(100, p->ctx);
     return 0;
-}
-
-/* ── Public: install_rescan_gpt ─────────────────────────────────────── */
-
-int install_rescan_gpt(const char *devname)
-{
-    return (int)li_gpt_rescan(devname);
 }

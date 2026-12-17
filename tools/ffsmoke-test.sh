@@ -18,10 +18,10 @@ MEDIA="$MEDIA_DIR/clip.mp4"
 # A small clip carrying BOTH an H.264 video track and an AAC audio track.
 MEDIA_URL="https://download.samplelib.com/mp4/sample-5s.mp4"
 
-[ -f build/ffmpeg-install/lib/libavcodec.a ] || bash tools/build-ffmpeg.sh
-if [ ! -f "$MEDIA" ]; then
+if [ ! -s "$MEDIA" ]; then
     mkdir -p "$MEDIA_DIR"
-    wget -q -O "$MEDIA" "$MEDIA_URL" || { echo "[ffsmoke] FAIL: media fetch"; exit 1; }
+    wget -q -O "$MEDIA.part" "$MEDIA_URL" && mv "$MEDIA.part" "$MEDIA" ||
+        { echo "[ffsmoke] FAIL: media fetch"; exit 1; }
 fi
 
 make ffsmoke-iso || exit 1
@@ -30,8 +30,9 @@ LOG="$(mktemp)"
 timeout 150 qemu-system-x86_64 -machine pc -cdrom build/loricaos-ffsmoke.iso \
     -boot order=d -display none -vga std -nodefaults -serial stdio \
     -no-reboot -m 2048M -smp 4 \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
     -audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
-    > "$LOG" 2>&1 || true
+    </dev/null > "$LOG" 2>&1 || true
 
 video_ok=0; audio_ok=0
 grep -q "\[FFSMOKE\] PASS" "$LOG" && video_ok=1

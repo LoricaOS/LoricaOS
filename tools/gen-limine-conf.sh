@@ -12,6 +12,8 @@
 #   live            aegis.iso              graphical default; graphical/text/debug; modules
 #   test            aegis-test.iso         single text entry; timeout 0; modules
 #   installer-test  aegis-installer-test.iso  single graphical autologin entry; timeout 0; modules
+#   desktop-probe   probe.iso             candidate menu probe; timeout 0; modules
+#   session-probe   disposable desktop with process lifecycle diagnostics
 #   installed       esp.img (on-disk ESP)  graphical/text/debug/recovery; NO normal-root module
 #
 # The kernel boots via the Limine protocol (its primary path since the boot
@@ -22,6 +24,13 @@
 set -eu
 
 mode="${1:?usage: gen-limine-conf.sh <live|test|installer-test|installed>}"
+resolution=${2:-}
+if [ -n "$resolution" ]; then
+    case "$mode:$resolution" in
+        live:800x600|live:1600x900|live:1920x1080|live:1920x1200|live:2560x1440) ;;
+        *) echo 'Unsupported resolution override (live desktop test modes only)' >&2; exit 2 ;;
+    esac
+fi
 
 # Every mode loads the kernel from the partition Limine itself booted from
 # (`boot()`): the ISO9660 volume for the live ISOs, or the FAT ESP for the
@@ -73,7 +82,7 @@ case "$mode" in
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
         ;;
-    test|installer-test|dltest|perfbench|selftest|infer|soak|ffsmoke|videoplay)
+    test|installer-test|desktop-probe|session-probe|dltest|perfbench|selftest|infer|soak|ffsmoke|videoplay)
         WITH_MODULES=1
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
@@ -87,6 +96,7 @@ esac
 emit_entry() {  # $1 = title, $2 = cmdline
     printf '/%s\n' "$1"
     printf '    protocol: limine\n'
+    if [ -n "$resolution" ]; then printf '    resolution: %sx32\n' "$resolution"; fi
     printf '    path: %s\n' "$(hashed_path "$KPATH" "${KERNEL_HASH:-}")"
     if [ "$WITH_MODULES" = 1 ]; then
         printf '    module_path: %s\n' "$(hashed_path 'boot():/boot/rootfs.img' "${ROOTFS_HASH:-}")"
@@ -137,6 +147,11 @@ case "$mode" in
     test)
         emit_entry "LoricaOS (test)" "boot=text quiet$LIVE_ARG"
         ;;
+    session-probe)
+        # Diskless recovery fixture only. No installer template or normal
+        # boot entry should carry this opt-in process log.
+        emit_entry "LoricaOS (session probe)" "boot=graphical quiet proc_trace$LIVE_ARG"
+        ;;
     dev)
         # NON-quiet so vigil's [UBOOT] timeline + service logs hit the serial
         # console for boot profiling. Autologin comes from /etc/aegis/autologin
@@ -147,8 +162,16 @@ case "$mode" in
         # Graphical stability soak: production graphical config, passwordless
         # autologin (so the compositor actually starts, unattended), and the
         # `stresssoak` token that starts the stresstest vigil service.
+        seconds=${SOAK_SECONDS-600}
+        case "$seconds" in
+            ''|0*|*[!0-9]*|??????*) echo 'invalid SOAK_SECONDS' >&2; exit 2 ;;
+        esac
+        if [ "$seconds" -lt 120 ] || [ "$seconds" -gt 86400 ] || [ $((seconds % 10)) -ne 0 ]; then
+            echo 'expected SOAK_SECONDS=120..86400 in steps of 10' >&2
+            exit 2
+        fi
         emit_entry "LoricaOS (soak)" \
-            "boot=graphical quiet bastion_autologin=live stresssoak$LIVE_ARG"
+            "boot=graphical quiet bastion_autologin=live stresssoak soak_seconds=$seconds$LIVE_ARG"
         ;;
     videoplay)
         # Autoplay a test clip with lumen-video: graphical autologin + the
@@ -158,6 +181,11 @@ case "$mode" in
         ;;
     installer-test)
         emit_entry "LoricaOS (installer-test)" "boot=graphical quiet bastion_autologin=root$LIVE_ARG"
+        ;;
+    desktop-probe)
+        # Only the diagnostic image starts the interactive menu probe. Use
+        # the same live session as the normal desktop; no login override.
+        emit_entry "LoricaOS (menu test)" "boot=graphical quiet lumen_menu_test=1$LIVE_ARG"
         ;;
     dltest)
         emit_entry "LoricaOS (dltest)" "boot=text quiet dltest$LIVE_ARG"

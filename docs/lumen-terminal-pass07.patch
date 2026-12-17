@@ -1,0 +1,288 @@
+diff --git a/Makefile b/Makefile
+index d2c7ec2..27959a5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -26,7 +26,7 @@ all: package
+ toolkit/include/glyph.h:
+ 	sh tools/fetch-glyph.sh $(GLYPH_VERSION) toolkit
+ 
+-component.elf: $(SRCS) toolkit/include/glyph.h
++component.elf: $(SRCS) $(wildcard src/*.h toolkit/lib/*.a toolkit/include/*.h) toolkit/include/glyph.h
+ 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -laudio -lauth -lglyph
+ 
+ package: component.elf
+diff --git a/README.md b/README.md
+index 4ca8250..88e126b 100644
+--- a/README.md
++++ b/README.md
+@@ -28,32 +28,15 @@ of the graphical stack:
+ 
+ ## What it does
+ 
+-Grounded in `src/main.c`:
+-
+-- Connects to Lumen (`lumen_connect_retry`), opens a PTY and spawns `/bin/stsh`
+-  on the slave (`glyph_pty_open_and_spawn`), and bridges the two halves:
+-  - PTY master output is fed to glyph's `glyph_term` emulator core, rendered
+-    into the window backbuffer, and presented to Lumen as damage.
+-  - `LUMEN_EV_KEY` events are translated back to VT input on the PTY master
+-    (`glyph_term_translate_key`). Mouse down/move/up drive `glyph_term`
+-    selection.
+-- **Key translation:** Lumen delivers one byte per key event. Synthetic arrow
+-  codes (`0xF1..0xF4`) are re-expanded to VT sequences (`\033[A`..`\033[D`);
+-  everything else, including `^C` and bare Esc, writes through verbatim.
+-- **Window sizing:** aims for 100x48 cells at the mono font's cell metrics,
+-  clamped to roughly 7/8 of the framebuffer when Lumen passes
+-  `LUMEN_FB_W`/`LUMEN_FB_H` in the environment (the v1 protocol has no resize
+-  op). A 500-line scrollback covers taller output.
+-- **Event loop** is `poll(2)` over the Lumen socket and the PTY master, with a
+-  250 ms timeout that drives cursor blink while idle.
+-- **Signal handling** reflects PTY foreground-group subtleties: SIGTERM closes
+-  gracefully; SIGINT/SIGQUIT are ignored so a stray `^C` delivered before the
+-  shell claims the foreground cannot kill the emulator; SIGPIPE is ignored so a
+-  dead compositor socket fails with `EPIPE` rather than a signal.
+-- On shell exit or socket loss it tears down cleanly — `SIGHUP`s a still-live
+-  shell, closes the master, destroys the emulator and window.
+-- Tracks the shell's admin-session state via an OSC and asks Lumen
+-  (`lumen_window_set_admin`) to tint the titlebar accordingly.
++Files can pass the initial working directory as `argv[1]`. Terminal
++changes directory before launching stsh, preserving the account home.
++The footer shows the **launch** directory and the live grid dimensions.
++Resizing and font changes refit the PTY. Scroll using the wheel or thumb.
++
++The Terminal menu copies selected text or pastes a single line from the
++session clipboard. Dropped paths are quoted, without an appended Enter.
++Review input before submitting. Ctrl+C still interrupts the foreground
++job. The emulator remains a byte-oriented terminal, not a Unicode shaper.
+ 
+ ## Capabilities
+ 
+@@ -69,16 +52,11 @@ The `service` profile and **no** elevated capabilities — terminal runs as an
+ ordinary client. The shell it spawns inherits the session's own identity and
+ authority; the terminal grants it nothing extra.
+ 
+-## Status
+-
+-terminal is a working but deliberately minimal emulator: a single window, one
+-shell, fixed size (no resize op in the v1 protocol), with selection, scrollback,
+-and the admin-tint signal already in place. Richer behavior (tabs, configurable
+-fonts/profiles, resize) is expected to land as LoricaOS and the Lumen protocol
+-mature.
+-
+ ## Building
+ 
++For this preview stage a clean development Glyph SDK in `toolkit/` and
++use the matching Lumen compositor. The released pin predates these APIs.
++
+ terminal builds with a musl cross-compiler against a **pinned**
+ [glyph](https://github.com/LoricaOS/glyph) toolkit artifact (the GUI libraries it
+ links), then packs a signed herald package.
+diff --git a/src/main.c b/src/main.c
+index 3738c75..0bd9a49 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -17,9 +17,7 @@
+  * sequences ("\033[A".."\033[D") for the PTY. Everything else —
+  * including 0x03 (^C) and bare 0x1B (Esc) — writes through verbatim.
+  *
+- * Window sizing: 80x24 cells at the mono font's cell size, clamped to
+- * 3/5 of the framebuffer when Lumen passes LUMEN_FB_W/LUMEN_FB_H in
+- * the environment (the v1 protocol has no resize op).
++ * Optional argv[1] is a working directory, not a shell command.
+  */
+ #define _GNU_SOURCE
+ #include <stdio.h>
+@@ -38,7 +36,12 @@
+ #include <lumen_client.h>
+ #include <font.h>
+ 
+-#define TERM_PAD 4   /* pixels between window edge and the cell grid */
++#include <controls.h>
++#include <document.h>
++
++#define TERM_PAD 12
++#define FOOT 36
++static char origin[GLYPH_PATH+16], note[96];
+ 
+ static volatile sig_atomic_t s_term_requested;
+ 
+@@ -68,7 +71,7 @@ term_refit(glyph_term_t *term, lumen_window_t *lwin, int font_px, int scrollback
+     int cw, ch;
+     cell_metrics(font_px, &cw, &ch);
+     int cols = (lwin->w - 2 * TERM_PAD - GLYPH_TERM_SB_WIDTH) / cw;
+-    int rows = (lwin->h - 2 * TERM_PAD) / ch;
++    int rows = (lwin->h - 2 * TERM_PAD - FOOT) / ch;
+     if (cols < 10) cols = 10;
+     if (rows < 4)  rows = 4;
+     term->scrollback = scrollback;
+@@ -106,10 +109,48 @@ mono_ms(void)
+     return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+ }
+ 
+-/* Top-bar app menu. The only app-level action is closing the window (which
+- * hangs up the shell on the way out); clear/copy/paste live in the shell and
+- * the terminal's own key/mouse handling, not here. */
+-enum { CMD_CLOSE = 1 };
++enum { CMD_CLOSE = 1, CMD_COPY, CMD_PASTE };
++
++static void render(glyph_term_t *term, surface_t *s, lumen_window_t *win)
++{
++    surface_t grid = *s;
++    grid.h -= FOOT;
++    glyph_term_render(term,&grid,0,0,grid.w,grid.h);
++    glyph_ui_t ui = {0};
++    glyph_ui_begin(&ui,s,s->w);
++    glyph_colors_t p = ui.colors;
++    int y = grid.h;
++    draw_fill_rect(s,0,y,s->w,FOOT,p.canvas);
++    draw_fill_rect(s,0,y,s->w,1,p.line);
++    glyph_ui_box(&ui,(glyph_rect_t){14,y+14,8,8},4,p.accent);
++    char dims[64];
++    snprintf(dims,sizeof(dims),"stsh    %d × %d",term->cols,term->rows);
++    glyph_ui_text(&ui,(glyph_rect_t){30,y,s->w-196,FOOT},15,GLYPH_LEFT,
++                  note[0] ? note : origin,note[0] ? p.ink : p.muted);
++    glyph_ui_text(&ui,(glyph_rect_t){s->w-162,y,146,FOOT},15,GLYPH_RIGHT,dims,p.muted);
++    lumen_window_present(win);
++}
++
++/* Do not submit an unseen command. Accept a single printable line, and
++ * insert a dropped file as a quoted shell word, never followed by Enter. */
++static void paste(int fd, const lumen_clip_t *clip)
++{
++    char buf[4*sizeof(clip->data)+3];
++    size_t n = 0;
++    if (fd < 0 || !clip->data[0]) return;
++    if (!lumen_terminal_line(clip->data)) {
++        strcpy(note,"Paste a single line without controls");
++        return;
++    }
++    if (clip->kind) buf[n++] = '\'';
++    for (const unsigned char *s = (const unsigned char *)clip->data; *s; ++s) {
++        if (clip->kind && *s == '\'') { memcpy(buf+n,"'\\''",4); n += 4; }
++        else buf[n++] = *s;
++    }
++    if (clip->kind) buf[n++] = '\'';
++    if (write(fd,buf,n) != (ssize_t)n) strcpy(note,"Incomplete paste · Check the line");
++    else strcpy(note,"Pasted · Review before pressing Enter");
++}
+ 
+ static void
+ publish_menu(lumen_window_t *lwin)
+@@ -117,6 +158,9 @@ publish_menu(lumen_window_t *lwin)
+     lumen_set_menu_t m;
+     glyph_menu_reset(&m, lwin->id);
+     int t = glyph_menu_add_col(&m, "Terminal");
++    glyph_menu_add_item(&m, t, "Copy Selection", CMD_COPY);
++    glyph_menu_add_item(&m, t, "Paste", CMD_PASTE);
++    glyph_menu_add_sep(&m,t);
+     glyph_menu_add_item(&m, t, "Close", CMD_CLOSE);
+     lumen_window_set_menu(lwin, &m);
+ }
+@@ -124,7 +168,13 @@ publish_menu(lumen_window_t *lwin)
+ int
+ main(int argc, char **argv)
+ {
+-    (void)argc; (void)argv;
++    if (argc > 1 && (strlen(argv[1]) >= GLYPH_PATH || chdir(argv[1]))) {
++        dprintf(2,"[TERM] cannot enter requested folder\n");
++        return 1;
++    }
++    char cwd[GLYPH_PATH];
++    if (!getcwd(cwd,sizeof(cwd))) return 1;
++    snprintf(origin,sizeof(origin),"Started in  %s",cwd);
+ 
+     /* Connect to Lumen (retries on ECONNREFUSED). */
+     int lfd = lumen_connect_retry();
+@@ -139,15 +189,13 @@ main(int argc, char **argv)
+     int cell_w, cell_h;
+     cell_metrics(font_px, &cell_w, &cell_h);
+ 
+-    /* Large by default: aim for 100x48 but fill most (≈7/8) of the framebuffer
+-     * when Lumen tells us the screen size, so long output (e.g. /proc/hda) is
+-     * readable. The 500-line scrollback covers anything taller. */
++    /* Reserve the desktop panels, title, padding and status row. */
+     int cols = 100, rows = 48;
+     int fb_w = env_int("LUMEN_FB_W");
+     int fb_h = env_int("LUMEN_FB_H");
+     if (fb_w > 0 && fb_h > 0) {
+-        int max_cols = (fb_w * 7 / 8) / cell_w;
+-        int max_rows = (fb_h * 7 / 8 - GLYPH_TITLEBAR_HEIGHT) / cell_h;
++        int max_cols = (fb_w-48-2*TERM_PAD-GLYPH_TERM_SB_WIDTH) / cell_w;
++        int max_rows = (fb_h-162-2*TERM_PAD-FOOT) / cell_h;
+         if (cols > max_cols) cols = max_cols;
+         if (rows > max_rows) rows = max_rows;
+     }
+@@ -159,7 +207,7 @@ main(int argc, char **argv)
+      * (verified: lumen_server.c handle_create_common passes w,h to
+      * glyph_window_create as client dimensions). */
+     int win_w = TERM_PAD + cols * cell_w + GLYPH_TERM_SB_WIDTH + TERM_PAD;
+-    int win_h = TERM_PAD + rows * cell_h + TERM_PAD;
++    int win_h = TERM_PAD + rows * cell_h + TERM_PAD + FOOT;
+ 
+     lumen_window_t *lwin = lumen_window_create_ex(lfd, "Terminal", win_w, win_h,
+                                                   LUMEN_WIN_FLAG_RESIZABLE);
+@@ -220,11 +268,11 @@ main(int argc, char **argv)
+         glyph_term_puts(term, "\n\nNo shell. Close this window.");
+     }
+ 
+-    glyph_term_render(term, &surf, 0, 0, lwin->w, lwin->h);
+-    lumen_window_present(lwin);
++    render(term,&surf,lwin);
+ 
+     /* Publish the top-bar app menu once the window exists. */
+     publish_menu(lwin);
++    dprintf(2,"[TERM] cwd=%s\n",cwd);
+ 
+     dprintf(2, "[TERM] connected %dx%d cols=%d rows=%d\n",
+             lwin->w, lwin->h, cols, rows);
+@@ -280,17 +328,37 @@ main(int argc, char **argv)
+                         break;
+                     }
+                     if (ev.type == LUMEN_EV_MENU_INVOKE) {
+-                        if (ev.menu.command == CMD_CLOSE)
+-                            done = 1;
++                        if (ev.menu.command == CMD_CLOSE) done = 1;
++                        if (ev.menu.command == CMD_COPY) {
++                            char text[sizeof(ev.clip.data)+1];
++                            int len = glyph_term_copy_selection(term,text,sizeof(text));
++                            strcpy(note,!len ? "Select text to copy" :
++                                   lumen_copy(lwin,LUMEN_CLIP_TEXT,text) ? "Selection too long" : "Copied selection");
++                            dirty = 1;
++                        }
++                        if (ev.menu.command == CMD_PASTE) lumen_paste(lwin);
+                         continue;
+                     }
++                    if (ev.type == LUMEN_EV_PASTE) {
++                        paste(mfd,&ev.clip);
++                        dirty = 1;
++                    }
++                    if (ev.type == LUMEN_EV_DROP) {
++                        lumen_clip_t file = {.kind = LUMEN_CLIP_FILE};
++                        strcpy(file.data,ev.drop.path);
++                        paste(mfd,&file);
++                        dirty = 1;
++                    }
+                     if (ev.type == LUMEN_EV_KEY && ev.key.pressed && mfd >= 0) {
++                        if (note[0]) { note[0] = 0; dirty = 1; }
+                         int n = glyph_term_translate_key(
+                             (unsigned char)ev.key.keycode, keybuf);
+                         write(mfd, keybuf, (size_t)n);
+                     }
+                     if (ev.type == LUMEN_EV_MOUSE) {
+-                        if (ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
++                        if (ev.mouse.evtype == LUMEN_MOUSE_WHEEL)
++                            dirty |= glyph_term_scroll(term,ev.mouse.scroll);
++                        else if (ev.mouse.evtype == LUMEN_MOUSE_DOWN && ev.mouse.y < lwin->h-FOOT &&
+                             (ev.mouse.buttons & 1))
+                             dirty |= glyph_term_mouse_down(term, ev.mouse.x,
+                                                            ev.mouse.y);
+@@ -352,8 +420,7 @@ main(int argc, char **argv)
+         }
+ 
+         if (dirty) {
+-            glyph_term_render(term, &surf, 0, 0, lwin->w, lwin->h);
+-            lumen_window_present(lwin);
++            render(term,&surf,lwin);
+         }
+     }
+ 

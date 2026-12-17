@@ -73,7 +73,9 @@ typedef struct {
 
 /* Structural tokenizer: splits raw text into tokens WITHOUT expanding words
  * (expansion is deferred to execution time in run.c so loop bodies re-expand
- * each pass). Returns token count (T_EOF appended), or -1 on overflow. */
+ * each pass). Returns token count (T_EOF appended), -1 on error, or
+ * LEX_NEEDS_BODY when a here-document still needs its delimiter. */
+enum { LEX_NEEDS_BODY = -2 };
 int tokenize(const char *text, tok_t *toks, int maxtoks, char *arena, int arenalen);
 
 /* Run `cmd` and append its stdout (trailing newlines stripped) to a buffer —
@@ -141,7 +143,8 @@ int  redir_install(const int fds[3]);
 void redir_close(int fds[3]);
 int  sh_save_fd(int fd);       /* duplicate into the private namespace (>2) */
 int  sh_wait(pid_t pid, const char *name);
-void sh_reap_background(void);
+int  sh_reap_background(void); /* true only if no waitable children remain */
+int  sh_exit_status(int status);
 
 /* Parent-only bounded pipe preparation. Oversized bodies fail, never truncate. */
 int  heredoc_stdin(const char *body);

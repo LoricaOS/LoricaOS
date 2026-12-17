@@ -11,6 +11,7 @@ static int file_io(void *ctx, uint64_t sector, uint64_t count,
                    void *buf, int write)
 {
     int fd = *(int *)ctx;
+    if (write && !count) return fsync(fd);
     size_t bytes = (size_t)(count * 512u), done = 0;
     off_t off = (off_t)(sector * 512u);
     while (done < bytes) {

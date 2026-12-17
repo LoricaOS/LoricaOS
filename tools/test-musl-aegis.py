@@ -32,13 +32,18 @@ def check_builder(root, archive):
     # A legacy cached libc without the recipe stamp must NOT be accepted.
     libc = workspace / "build/musl-dynamic/usr/lib/libc.so"
     libc.write_text("legacy libc\n")
+    ssp = workspace / "libssp_nonshared.a"
+    ssp.write_bytes(b"compiler trampoline")
     scripts = {
+        "gcc": f'#!/bin/sh\ntest "$1" = -print-file-name=libssp_nonshared.a || exit 1\necho {shlex.quote(str(ssp))}\n',
         "file": '#!/bin/sh\necho "$1: ELF x86-64"\n',
         "nproc": '#!/bin/sh\necho 2\n',
         "tar": f"""#!/bin/sh
 {shlex.quote(shutil.which("tar"))} "$@"
 cat > build/musl-aegis-source/musl-1.2.5/configure <<'SH'
 #!/bin/sh
+# Auto-detection skips the wrapper on a musl-based Linux builder.
+case " $* " in *" --enable-wrapper=gcc "*) ;; *) exit 1 ;; esac
 echo 'ARCH = x86_64' > config.mak
 SH
 """,
@@ -57,7 +62,7 @@ fi
         path = workspace / "mockbin" / name
         path.write_text(contents)
         path.chmod(0o755)
-    env = dict(os.environ, PATH=str(workspace / "mockbin") + ":" + os.environ["PATH"])
+    env = dict(os.environ, REALGCC="gcc", PATH=str(workspace / "mockbin") + ":" + os.environ["PATH"])
 
     def build(success=True):
         result = subprocess.run(["bash", "tools/build-musl.sh"], cwd=workspace,
@@ -67,6 +72,7 @@ fi
         return result.stdout + result.stderr
 
     assert "Building..." in build()
+    assert (libc.parent / ssp.name).read_bytes() == ssp.read_bytes()
     assert "skipping." in build()
     source = workspace / "build/musl-aegis-source/musl-1.2.5/src/process/posix_spawn.c"
     source.write_text("stale source which must not survive a recipe change\n")

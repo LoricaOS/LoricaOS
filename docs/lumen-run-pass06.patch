@@ -1,0 +1,180 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,8 +1,8 @@
+-/* user/bin/run/main.c — Aegis "Run…" launcher (external Lumen client)
++/* user/bin/run/main.c — LoricaOS "Run…" launcher (external Lumen client)
+  *
+  * A small chromed window with a single text field. Type an application
+  * name; the field live-matches it against the /apps bundle registry
+- * (case-insensitive prefix on id or display name) and Enter asks Lumen to
++ * (case-insensitive substring of ID or display name) and Enter asks Lumen to
+  * spawn the match via LUMEN_OP_INVOKE, then the dialog exits. Esc or the
+  * close button dismisses.
+  *
+@@ -18,17 +18,14 @@
+ #include <stdint.h>
+ 
+ #include <glyph.h>
++#include <controls.h>
++#include <icons.h>
+ #include <lumen_client.h>
+ #include "font.h"
+ #include "apps.h"
+ 
+ #define WIN_W   460
+-#define WIN_H   120
+-
+-#define FIELD_X 16
+-#define FIELD_Y 42
+-#define FIELD_H 34
+-#define PAD     12
++#define WIN_H   164
+ 
+ #define KEY_ESC 0x1B
+ #define KEY_BS1 0x08
+@@ -38,7 +35,6 @@
+     int             lfd;
+     lumen_window_t *lwin;
+     surface_t       surf;
+-    int             w, h;
+ 
+     glyph_app_t     apps[GLYPH_APPS_MAX];
+     int             count;
+@@ -71,24 +67,12 @@
+     }
+ }
+ 
+-static char lc(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+-
+-/* Case-insensitive: does s start with prefix? Empty prefix never matches. */
+-static int ci_starts_with(const char *s, const char *prefix)
+-{
+-    if (!*prefix) return 0;
+-    for (; *prefix; s++, prefix++)
+-        if (!*s || lc(*s) != lc(*prefix)) return 0;
+-    return 1;
+-}
+-
+-/* First app whose id or display name prefix-matches the typed text, or -1. */
++/* Preserve the registry order used by Overview and Applications. */
+ static int find_match(void)
+ {
+-    for (int i = 0; i < g_st.count; i++)
+-        if (ci_starts_with(g_st.apps[i].id, g_st.text) ||
+-            ci_starts_with(g_st.apps[i].name, g_st.text))
+-            return i;
++    if (!g_st.len) return -1;
++    for (int i = 0; i < g_st.count; ++i)
++        if (glyph_app_matches(&g_st.apps[i], g_st.text)) return i;
+     return -1;
+ }
+ 
+@@ -96,35 +80,25 @@
+ {
+     if (!g_st.dirty) return;
+     g_st.dirty = 0;
+-    surface_t *s = &g_st.surf;
+-
+-    draw_fill_rect(s, 0, 0, g_st.w, g_st.h, THEME_SURFACE);
+-    draw_text_ui(s, FIELD_X, 14, "Run application", C_SUBTLE);
+-
+-    /* Input field. */
+-    int fw = g_st.w - 2 * FIELD_X;
+-    draw_rounded_rect(s, FIELD_X, FIELD_Y, fw, FIELD_H, R_SM, THEME_INPUT_BG);
+-    draw_rounded_outline(s, FIELD_X, FIELD_Y, fw, FIELD_H, R_SM, 1, THEME_BORDER);
+-
+-    int ty = FIELD_Y + (FIELD_H - glyph_text_height()) / 2;
+-    int tx = FIELD_X + PAD;
+-    if (g_st.len)
+-        draw_text_ui(s, tx, ty, g_st.text, THEME_TEXT);
+-    /* Caret after the text. */
+-    int cx = tx + glyph_text_width(g_st.text);
+-    draw_fill_rect(s, cx + 1, ty, 2, glyph_text_height(), THEME_ACCENT);
+-
+-    /* Hint / match line. */
+-    int hy = FIELD_Y + FIELD_H + 12;
+-    if (g_st.len == 0)
+-        draw_text_ui(s, FIELD_X, hy, "Type a name, press Enter to launch", C_SUBTLE);
+-    else if (g_st.match >= 0) {
+-        char line[96];
+-        snprintf(line, sizeof(line), "\xE2\x86\xB5 %s", g_st.apps[g_st.match].name);
+-        draw_text_ui(s, FIELD_X, hy, line, THEME_ACCENT);
+-    } else
+-        draw_text_ui(s, FIELD_X, hy, "No matching application", THEME_TEXT_DIM);
+-
++    glyph_ui_t ui = {0};
++    glyph_ui_begin(&ui, &g_st.surf, WIN_W);
++    glyph_ui_box(&ui, (glyph_rect_t){0,0,WIN_W,WIN_H}, 0, ui.colors.canvas);
++    ui.focus = 1;
++    glyph_ui_field(&ui, 1, (glyph_rect_t){20,18,420,46}, 0, g_st.text,
++                   "Find an application", GLYPH_SEARCH);
++    glyph_rect_t row = {20,80,420,64};
++    if (g_st.match < 0) {
++        glyph_ui_text(&ui, row, GLYPH_BODY, GLYPH_CENTER, g_st.len ?
++                      "No matching application" : "Type a name, then press Enter to open.", ui.colors.muted);
++        lumen_window_present(g_st.lwin);
++        return;
++    }
++    const glyph_app_t *app = &g_st.apps[g_st.match];
++    glyph_ui_box(&ui, row, R_LG, ui.colors.tint);
++    glyph_icon_draw(&g_st.surf, app->id, app->name,
++                    glyph_px(&ui,34), glyph_px(&ui,92), glyph_px(&ui,40));
++    glyph_ui_text(&ui, (glyph_rect_t){90,80,230,64}, GLYPH_LABEL, GLYPH_LEFT, app->name, ui.colors.ink);
++    glyph_ui_text(&ui, (glyph_rect_t){326,80,92,64}, GLYPH_SMALL, GLYPH_RIGHT, "Open", ui.colors.accent);
+     lumen_window_present(g_st.lwin);
+ }
+ 
+@@ -140,7 +114,10 @@
+         }
+         return 1;                       /* no match: ignore Enter */
+     }
+-    if (k == KEY_BS1 || k == KEY_BS2) {
++    if (k == 21) {
++        g_st.len = 0;
++        g_st.text[0] = 0;
++    } else if (k == KEY_BS1 || k == KEY_BS2) {
+         if (g_st.len) g_st.text[--g_st.len] = '\0';
+     } else if (k >= 0x20 && k < 0x7F && g_st.len < (int)sizeof(g_st.text) - 1) {
+         g_st.text[g_st.len++] = (char)k;
+@@ -163,17 +140,15 @@
+         return 1;
+     }
+ 
+-    g_st.lwin = lumen_window_create(g_st.lfd, "Run", WIN_W, WIN_H);
++    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Run", WIN_W, WIN_H, LUMEN_WIN_FLAG_ADAPTIVE);
+     if (!g_st.lwin) {
+         dprintf(2, "[RUN] lumen_window_create failed\n");
+         close(g_st.lfd);
+         return 1;
+     }
+-    g_st.w = g_st.lwin->w;
+-    g_st.h = g_st.lwin->h;
+     g_st.surf = (surface_t){
+         .buf = (uint32_t *)g_st.lwin->backbuf,
+-        .w = g_st.w, .h = g_st.h, .pitch = g_st.lwin->stride,
++        .w = g_st.lwin->w, .h = g_st.lwin->h, .pitch = g_st.lwin->stride,
+     };
+ 
+     g_st.count = glyph_apps_scan(g_st.apps, GLYPH_APPS_MAX);
+@@ -181,7 +156,7 @@
+     g_st.match = -1;
+ 
+     font_init();
+-    dprintf(2, "[RUN] connected %dx%d apps=%d\n", g_st.w, g_st.h, g_st.count);
++    dprintf(2, "[RUN] connected %dx%d apps=%d\n", g_st.lwin->w, g_st.lwin->h, g_st.count);
+ 
+     struct sigaction sa;
+     memset(&sa, 0, sizeof(sa));
+@@ -201,6 +176,12 @@
+                 break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE)
+                 menu_invoke(ev.menu.command);
++            if (ev.type == LUMEN_EV_MOUSE && ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
++                (ev.mouse.buttons & 1)) {
++                int x = ev.mouse.x * WIN_W / g_st.surf.w;
++                int y = ev.mouse.y * WIN_W / g_st.surf.w;
++                if (x >= 20 && x < 440 && y >= 80 && y < 144 && !handle_key('\r')) break;
++            }
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed &&
+                 !handle_key((uint8_t)ev.key.keycode))
+                 break;

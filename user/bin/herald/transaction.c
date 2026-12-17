@@ -6,13 +6,36 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define TXN_BACKUP  HERALD_TXN_DIR "/backup"
 #define TXN_STATE   HERALD_TXN_DIR "/state"
 #define TXN_JOURNAL HERALD_TXN_DIR "/journal"
 #define TXN_DELETE  HERALD_TXN_DIR "/delete"
+#define TXN_RESTORE HERALD_TXN_DIR "/restore.tmp"
+#define TXN_RETIRED HERALD_DB_DIR "/transaction.retired"
 #define TXN_PATH_MAX 768
+#define TXN_SCHEMA "schema=1\n"
+
+enum phase { INVALID = -1, ABSENT, PREPARED, APPLYING, PENDING, COMMITTED };
+static const char *const phases[] = {
+    [PREPARED] = "prepared\n" TXN_SCHEMA,
+    [APPLYING] = "applying\n" TXN_SCHEMA,
+    [PENDING] = "pending-kernel\n" TXN_SCHEMA,
+    [COMMITTED] = "committed\n" TXN_SCHEMA,
+};
+
+/* Aegis reports device-barrier errors. libc sync() discards the result. */
+static int barrier(void)
+{
+#ifdef __APPLE__
+    sync(); /* host-only tests */
+    return 0;
+#else
+    return syscall(SYS_sync) == 0 ? 0 : -1;
+#endif
+}
 
 static int mkdir_p(const char *path)
 {
@@ -43,7 +66,14 @@ static int parent_dirs(const char *path)
 static int safe_rel(const char *path)
 {
     const char *p;
-    if (!path || !path[0] || path[0] == '/') return 0;
+    if (!path || !path[0] || path[0] == '/' || strpbrk(path, "\r\n\t") ||
+        path[strlen(path)-1] == '/') return 0;
+    /* Neither staging nor replay may target the journal or its garbage. */
+    const char *reserved[] = {&HERALD_TXN_DIR[1], &TXN_RETIRED[1]};
+    for (size_t i = 0; i < sizeof(reserved)/sizeof(*reserved); ++i) {
+        size_t n = strlen(reserved[i]);
+        if (!strncmp(path, reserved[i], n) && (!path[n] || path[n] == '/')) return 0;
+    }
     for (p = path; *p;) {
         const char *e = strchr(p, '/');
         size_t n = e ? (size_t)(e - p) : strlen(p);
@@ -68,14 +98,17 @@ static int copy_file(const char *src, const char *dst)
     char buf[16384];
     struct stat st;
     int in = open(src, O_RDONLY), out = -1, rc = -1;
-    if (in < 0 || fstat(in, &st) != 0 || parent_dirs(dst) != 0) goto done;
+    if (in < 0 || fstat(in, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || parent_dirs(dst) != 0) goto done;
+    off_t remaining = st.st_size;
     out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
     if (out < 0) goto done;
     for (;;) {
         ssize_t n = read(in, buf, sizeof(buf)), off = 0;
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) goto done;
+        if (n < 0 || n > remaining) goto done;
         if (n == 0) break;
+        remaining -= n;
         while (off < n) {
             ssize_t w = write(out, buf + off, (size_t)(n - off));
             if (w < 0 && errno == EINTR) continue;
@@ -83,7 +116,9 @@ static int copy_file(const char *src, const char *dst)
             off += w;
         }
     }
-    if (fsync(out) != 0) goto done;
+    /* Aegis ext2 can report EOF instead of a read error. Never publish
+     * a short backup or replacement. */
+    if (remaining || fsync(out) != 0) goto done;
     rc = 0;
 done:
     if (out >= 0 && close(out) != 0) rc = -1;
@@ -113,23 +148,64 @@ static int remove_tree(const char *path)
     return rmdir(path) == 0 || errno == ENOENT ? 0 : -1;
 }
 
-static int write_state(const char *state)
+/* Only a retired tree may be partially deleted. Until the same-parent
+ * rename, the active record and every backup must still be replayable. */
+static int discard_retired(void)
+{
+    struct stat st;
+    if (lstat(TXN_RETIRED, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode) || barrier() || remove_tree(TXN_RETIRED) != 0) return -1;
+    return barrier();
+}
+
+static int cleanup_transaction(void)
+{
+    if (barrier() || rename(HERALD_TXN_DIR, TXN_RETIRED))
+        return -1;
+    return discard_retired();
+}
+
+/* The old one-line records are schema 0. Accept only complete records,
+ * never a prefix or a future schema. In particular "not committed" is
+ * not sufficient evidence that it is safe to replay a rollback journal. */
+static enum phase read_state(void)
+{
+    FILE *f = fopen(TXN_STATE, "rb");
+    if (!f) {
+        struct stat st;
+        if (errno == ENOENT && lstat(HERALD_TXN_DIR, &st) < 0 && errno == ENOENT)
+            return ABSENT;
+        return INVALID;
+    }
+    char buf[64];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    int complete = feof(f) && !ferror(f);
+    if (fclose(f) || !complete) return INVALID;
+    for (int i = PREPARED; i <= COMMITTED; ++i) {
+        size_t len = strlen(phases[i]);
+        if ((n == len || n == len - (sizeof(TXN_SCHEMA)-1)) &&
+            !memcmp(buf, phases[i], n))
+            return i;
+    }
+    return INVALID;
+}
+
+static int write_state(enum phase phase)
 {
     char tmp[] = TXN_STATE ".tmp";
+    const char *state = phases[phase];
     int fd, failed;
     if (mkdir_p(HERALD_TXN_DIR) != 0) return -1;
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return -1;
-    failed = write(fd, state, strlen(state)) != (ssize_t)strlen(state) ||
-             write(fd, "\n", 1) != 1 || fsync(fd) != 0;
+    failed = write(fd, state, strlen(state)) != (ssize_t)strlen(state) || fsync(fd) != 0;
     if (close(fd) != 0) failed = 1;
     if (failed) {
         unlink(tmp);
         return -1;
     }
     if (rename(tmp, TXN_STATE) != 0) { unlink(tmp); return -1; }
-    sync();
-    return 0;
+    return barrier();
 }
 
 static int journal(int fd, char op, const char *path)
@@ -154,6 +230,15 @@ static int prepare_target(int jfd, const char *rel)
         if (journal(jfd, 'N', rel) != 0) return -1;
     } else return -1;
     return parent_dirs(dst);
+}
+
+/* Aegis ext2 can return -1 rather than -ENOENT from unlink on a missing
+ * name. Verify absence explicitly, never ignore a failed removal. */
+static int remove_if_present(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
+    return S_ISREG(st.st_mode) ? unlink(path) : -1;
 }
 
 static int apply_delete(int jfd, const char *rel)
@@ -192,83 +277,88 @@ static int apply_stage_dir(int jfd, const char *dir, const char *relbase)
     return 0;
 }
 
-static int rollback(void)
+/* Validate the entire journal before touching any live file. In particular
+ * a missing later backup must not leave an earlier replacement restored. */
+static int replay(FILE *f, off_t length, int apply)
 {
-    FILE *f = fopen(TXN_JOURNAL, "r");
     char line[TXN_PATH_MAX + 4];
-    if (!f) return errno == ENOENT ? 0 : -1;
     while (fgets(line, sizeof(line), f)) {
-        char *rel = line + 2, *nl = strchr(rel, '\n');
+        char *rel = line + 2, *nl = strchr(line, '\n');
         char dst[TXN_PATH_MAX], bak[TXN_PATH_MAX];
-        if (nl) *nl = '\0';
+        struct stat st;
+        if (!nl || nl <= rel) return -1;
+        *nl = '\0';
         if ((line[0] != 'R' && line[0] != 'N') || line[1] != '\t' || !safe_rel(rel) ||
-            snprintf(dst, sizeof(dst), "/%s", rel) >= (int)sizeof(dst)) {
-            fclose(f); return -1;
-        }
+            snprintf(dst, sizeof(dst), "/%s", rel) >= (int)sizeof(dst))
+            return -1;
         if (line[0] == 'N') {
-            if (unlink(dst) != 0 && errno != ENOENT) { fclose(f); return -1; }
+            if (apply && remove_if_present(dst)) return -1;
         } else {
             if (snprintf(bak, sizeof(bak), "%s/%s", TXN_BACKUP, rel) >= (int)sizeof(bak) ||
-                parent_dirs(dst) != 0 || copy_file(bak, dst) != 0) {
-                fclose(f); return -1;
-            }
+                lstat(bak, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+            if (!apply) continue;
+            /* Never truncate a live file or consume the only backup.
+             * A stopped copy can leave a scratch inode with another mode. */
+            if (remove_if_present(TXN_RESTORE) ||
+                parent_dirs(dst) || copy_file(bak, TXN_RESTORE) ||
+                rename(TXN_RESTORE, dst)) return -1;
         }
     }
-    fclose(f);
-    sync();
-    return 0;
+    return ferror(f) || ftello(f) != length ? -1 : 0;
+}
+
+static int rollback(enum phase phase)
+{
+    FILE *f = fopen(TXN_JOURNAL, "r");
+    if (!f) return -1;
+    struct stat st;
+    /* Once explicit rollback starts, a restart must continue restoring,
+     * not offer to finalize a mixture of old and new files. */
+    int failed = fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+                 (phase == PENDING && !st.st_size) || replay(f, st.st_size, 0) ||
+                 fseek(f, 0, SEEK_SET) || (phase == PENDING && write_state(APPLYING)) ||
+                 replay(f, st.st_size, 1);
+    if (fclose(f) || failed) return -1;
+    return cleanup_transaction();
 }
 
 int txn_recover(void)
 {
-    FILE *f = fopen(TXN_STATE, "r");
-    char state[32] = "";
-    int rc = 0;
-    if (!f) return errno == ENOENT ? 0 : -1;
-    if (!fgets(state, sizeof(state), f)) { fclose(f); return -1; }
-    fclose(f);
-    if (strncmp(state, "pending-kernel", 14) == 0)
-        return 1;
-    if (strncmp(state, "committed", 9) != 0 && rollback() != 0) rc = -1;
-    if (strncmp(state, "committed", 9) == 0 &&
-        unlink(HERALD_UPDATE_PENDING) != 0 && errno != ENOENT)
-        rc = -1;
-    if (rc == 0 && remove_tree(HERALD_TXN_DIR) != 0) rc = -1;
-    return rc;
+    switch (read_state()) {
+    case ABSENT: return discard_retired();
+    case PREPARED: break; /* No live writes before APPLYING. */
+    case APPLYING: return rollback(APPLYING);
+    case PENDING: return 1;
+    case COMMITTED:
+        if (remove_if_present(HERALD_UPDATE_PENDING)) return -1;
+        break;
+    default: return -1;
+    }
+    return cleanup_transaction();
 }
 
 int txn_finalize(void)
 {
-    FILE *f = fopen(TXN_STATE, "r");
-    char state[32] = "";
-    if (!f) return -1;
-    if (!fgets(state, sizeof(state), f)) { fclose(f); return -1; }
-    fclose(f);
-    if (strncmp(state, "pending-kernel", 14) != 0) return -1;
-    if (write_state("committed") != 0) return -1;
-    if (unlink(HERALD_UPDATE_PENDING) != 0 && errno != ENOENT)
-        return -1;
-    sync();
-    return remove_tree(HERALD_TXN_DIR);
+    if (read_state() != PENDING || write_state(COMMITTED) != 0) return -1;
+    return txn_recover();
 }
 
 int txn_rollback(void)
 {
-    if (rollback() != 0) return -1;
-    return remove_tree(HERALD_TXN_DIR);
+    return read_state() == PENDING ? rollback(PENDING) : -1;
 }
 
 int txn_begin(void)
 {
     int fd;
-    if (txn_recover() != 0 || mkdir_p(HERALD_TXN_STAGE) != 0 ||
-        mkdir_p(TXN_BACKUP) != 0 || write_state("prepared") != 0)
+    if (txn_recover() != 0 || write_state(PREPARED) != 0 ||
+        mkdir_p(HERALD_TXN_STAGE) != 0 || mkdir_p(TXN_BACKUP) != 0)
         return -1;
     fd = open(TXN_JOURNAL, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0 || fsync(fd) != 0 || close(fd) != 0) return -1;
     fd = open(TXN_DELETE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0 || fsync(fd) != 0 || close(fd) != 0) return -1;
-    return txn_stage_existing(HERALD_DB_PATH + 1);
+    return txn_stage_existing(&HERALD_DB_PATH[1]);
 }
 
 void txn_abort(void)
@@ -373,7 +463,8 @@ int txn_commit(void)
     char line[TXN_PATH_MAX];
     int jfd, rc = -1;
     int pending = access(HERALD_TXN_STAGE HERALD_UPDATE_PENDING, F_OK) == 0;
-    if (write_state("applying") != 0) return -1;
+    if (!pending && errno != ENOENT) return -1;
+    if (read_state() != PREPARED || write_state(APPLYING) != 0) return -1;
     jfd = open(TXN_JOURNAL, O_WRONLY | O_APPEND);
     if (jfd < 0) return -1;
     df = fopen(TXN_DELETE, "r");
@@ -382,18 +473,16 @@ int txn_commit(void)
         line[strcspn(line, "\r\n")] = '\0';
         if (line[0] && apply_delete(jfd, line) != 0) { fclose(df); goto done; }
     }
-    fclose(df);
-    if (apply_stage_dir(jfd, HERALD_TXN_STAGE, "") != 0) goto done;
-    sync();
-    if (write_state(pending ? "pending-kernel" : "committed") != 0) goto done;
+    int failed = ferror(df);
+    if (fclose(df) || failed) goto done;
+    if (apply_stage_dir(jfd, HERALD_TXN_STAGE, "") != 0 || barrier()) goto done;
+    if (write_state(pending ? PENDING : COMMITTED) != 0) goto done;
     rc = 0;
 done:
     close(jfd);
-    if (rc != 0) {
-        rollback();
-        return -1;
-    }
+    /* The caller aborts via txn_recover(). Read the published phase there;
+     * a failed barrier after a rename does not imply APPLYING is current. */
+    if (rc != 0) return -1;
     /* Kernel updates retain rollback data until lorica-update verifies the ESP. */
-    if (!pending) remove_tree(HERALD_TXN_DIR);
-    return 0;
+    return pending ? 0 : cleanup_transaction();
 }

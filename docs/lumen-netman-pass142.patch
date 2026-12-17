@@ -1,0 +1,989 @@
+diff --git a/src/main.c b/src/main.c
+index 221f8d1..6319dc9 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -12,9 +12,12 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#include "preference.h"
+ 
+ enum { WIDTH = 748, HEIGHT = 542, SYS_NETCFG = 500 };
+-enum { REFRESH = 1, COPY, RESCAN, PREV, NEXT, CANCEL, JOIN, PASSWORD, CLOSE, ROW = 16 };
++enum { REFRESH = 1, COPY, RESCAN, PREV, NEXT, CANCEL, JOIN, PASSWORD, CLOSE, CONFIGURE,
++       REMEMBER, FORGET, ROW = 16 };
++enum { NO_PROMPT, CONFIRM_OPEN, ENTER_PASSWORD };
+ 
+ typedef struct {
+     char ssid[33], pass[64];
+@@ -33,6 +36,8 @@ static struct {
+     snapshot_t data;
+     int first, rows, dirty, done, prompt, error;
+     wifi_connect_t choice;
++    int remember;
++    wifi_preference_t saved;
+     const char *message;
+     long long message_until;
+ } app;
+@@ -69,6 +74,79 @@ static void read_dns(snapshot_t *s, FILE *file)
+     }
+ }
+ 
++static void menu(void);
++
++static int can_configure(const glyph_network_t *n)
++{
++    return n->state == GLYPH_NET_NO_ADDRESS || n->state == GLYPH_NET_LOCAL ||
++           n->state == GLYPH_NET_CONFIGURED;
++}
++
++static const char *radio_help(int count)
++{
++    switch (-count) {
++    case ENODEV: return "No supported radio was detected.";
++    case ENOSYS: case EINVAL: case EOPNOTSUPP: return "This system does not support Wi-Fi.";
++    case EPERM: case EACCES: return "Permission to read Wi-Fi was denied.";
++    case 0: return "Rescan to update the list.";
++    default: return "Could not read Wi-Fi. Try Refresh.";
++    }
++}
++
++/* The join ABI names a network by SSID alone. Don't follow a row number
++ * across refreshes, a change in security, or an ambiguous name. */
++static int find_network(const glyph_network_t *n, const char *ssid, int secured)
++{
++    int found = -1;
++    if (!*ssid || (secured != 0 && secured != 1)) return -1;
++    for (int i=0; i<n->wifi_count; ++i) {
++        if (strcmp(n->wifi[i].ssid,ssid)) continue;
++        if (found >= 0 || n->wifi[i].sec != secured) return -1;
++        found = i;
++    }
++    return found;
++}
++
++static void clear_choice(void)
++{
++    memset(&app.choice,0,sizeof(app.choice));
++    app.remember = 0;
++    app.prompt = NO_PROMPT;
++    app.ui.focus = app.ui.hover = app.ui.pressed = 0;
++    app.dirty = 1;
++}
++
++static int selected_row(const glyph_network_t *n)
++{
++    int row = find_network(n,app.choice.ssid,app.prompt == ENTER_PASSWORD);
++    if (row >= 0 && n->associated < 0) return row;
++    clear_choice();
++    if (n->wifi_count < 0) notice(radio_help(n->wifi_count),1);
++    else if (row < 0) notice("Network changed or disappeared. Choose again.",1);
++    else notice("Wi-Fi association changed. Check the list.",0);
++    return -1;
++}
++
++static void update_selection(const glyph_network_t *next)
++{
++    int row = -1;
++    /* Never release a click onto a different network. */
++    if (app.ui.pressed >= ROW) app.ui.pressed = 0;
++    if (app.ui.hover >= ROW) app.ui.hover = 0;
++    if (app.prompt) {
++        row = selected_row(next);
++    } else if (app.ui.focus >= ROW) {
++        int old = app.ui.focus-ROW;
++        if (old < app.data.net.wifi_count) {
++            const glyph_wifi_t *w = &app.data.net.wifi[old];
++            row = find_network(next,w->ssid,w->sec);
++        }
++        app.ui.focus = row < 0 ? REFRESH : ROW+row;
++    }
++    if (row >= 0 && app.rows) app.first = row/app.rows*app.rows;
++    else if (app.first >= next->wifi_count) app.first = 0;
++}
++
+ static void refresh(void)
+ {
+     snapshot_t next = {0};
+@@ -79,16 +157,15 @@ static void refresh(void)
+     if (!memcmp(&app.data,&next,sizeof(next))) return;
+     if (next.net.wifi_count != app.data.net.wifi_count ||
+         memcmp(next.net.wifi,app.data.net.wifi,sizeof(next.net.wifi))) {
+-        /* A row is a position, not an identity. Don't release a click
+-         * onto another network after the list is replaced. */
+-        app.first = 0;
+-        if (app.ui.pressed >= ROW) app.ui.pressed = 0;
+-        if (!app.prompt && app.ui.focus >= ROW) app.ui.focus = REFRESH;
++        update_selection(&next.net);
+     }
+     if (app.data.net.state != next.net.state) {
+         dprintf(2,"[NETMAN] %s\n",glyph_network_status(&next.net));
+     }
++    int menu_changed = can_configure(&next.net) != can_configure(&app.data.net) ||
++                       (next.net.wifi_count < 0) != (app.data.net.wifi_count < 0);
+     app.data = next;
++    if (menu_changed) menu();
+     app.dirty = 1;
+ }
+ 
+@@ -96,6 +173,7 @@ static const char *explanation(const glyph_network_t *n)
+ {
+     switch (n->state) {
+     case GLYPH_NET_ABSENT:
++        if (n->associated >= 0) return "Wi-Fi joined. No IPv4 interface is registered.";
+         return n->wifi_count >= 0 ? "Join a Wi-Fi network to request an address." :
+                                     "The system has not registered a network interface.";
+     case GLYPH_NET_NO_ADDRESS: return "The interface is present but has no IPv4 address.";
+@@ -169,21 +247,35 @@ static void networks(int y, int h)
+     label(rect(396,y+5,120,45),20,"Wi-Fi",p.ink);
+     if (count >= 0)
+         button(RESCAN,rect(594,y+10,114,33),GLYPH_SUBTLE,"Rescan",GLYPH_REFRESH,0);
++    int saved = find_network(n,app.saved.ssid,app.saved.sec);
++    y += 54;
++    if (*app.saved.ssid) {
++        glyph_ui_box(ui,rect(388,y,324,54),10,p.tint);
++        const char *tag = app.saved.sec ? "Saved · Secured" : "Saved · Open";
++        if (saved < 0) tag = app.saved.sec ? "Saved · Secured · Not listed" :
++                                            "Saved · Open · Not listed";
++        label(rect(398,y+2,204,23),15,tag,p.accent);
++        label(rect(398,y+24,204,27),16,app.saved.ssid,p.ink);
++        button(FORGET,rect(610,y+11,92,32),GLYPH_NEUTRAL,"Forget",GLYPH_NONE,0);
++        y += 60;
++    }
+     if (count <= 0) {
+-        int mid = y+h/2+13;
++        app.rows = 0;
++        int mid = (y+bottom)/2;
+         glyph_ui_box(ui,rect(522,mid-68,56,56),19,p.tint);
+         glyph_ui_symbol(ui,rect(534,mid-56,32,32),GLYPH_WIFI,p.accent);
+         glyph_ui_text(ui,rect(386,mid,328,32),20,GLYPH_CENTER,glyph_wifi_status(n),p.ink);
+-        const char *help = count == -ENODEV ? "No supported radio was detected." :
+-                           count < 0 ? "Could not read the radio status." :
+-                           "Rescan to update the list.";
+-        glyph_ui_text(ui,rect(384,mid+34,332,26),16,GLYPH_CENTER,help,p.muted);
++        glyph_ui_text(ui,rect(384,mid+34,332,26),16,GLYPH_CENTER,radio_help(count),p.muted);
+         return;
+     }
+-    int step = h < 330 ? 40 : 49;
+-    y += 54;
+-    app.rows = (bottom-y-49)/step;
+-    if (app.rows < 1) app.rows = 1;
++    int step = h < 330 ? 40 : 48;
++    int rows = (bottom-y-49)/step;
++    if (rows < 1) rows = 1;
++    if (rows != app.rows) {
++        int anchor = ui->focus >= ROW ? ui->focus-ROW : app.first;
++        app.first = anchor/rows*rows;
++        app.rows = rows;
++    }
+     for (int k=0;k<app.rows && app.first+k<count;k++,y+=step) {
+         int i = app.first+k, id = ROW+i;
+         const glyph_wifi_t *w = &n->wifi[i];
+@@ -192,12 +284,15 @@ static void networks(int y, int h)
+         if (w->connected || state == GLYPH_WS_HOVER || state == GLYPH_WS_PRESSED)
+             glyph_ui_box(ui,r,10,p.tint);
+         if (ui->focus == id) glyph_ui_outline(ui,r,10,2,p.accent);
+-        if (w->sec) glyph_ui_symbol(ui,rect(396,y,17,step-3),GLYPH_LOCK,p.muted);
+-        label(rect(420,y,198,step-3),17,*w->ssid ? w->ssid : "Hidden network",p.ink);
+-        char channel[20] = "";
+-        if (w->channel) snprintf(channel,sizeof(channel),"Ch %u",w->channel);
++        char shortcut[] = {(char)('1'+k),0};
++        if (k < 9) label(rect(397,y,17,step-3),15,shortcut,p.muted);
++        if (w->sec) glyph_ui_symbol(ui,rect(415,y,17,step-3),GLYPH_LOCK,p.muted);
++        if (i == saved) glyph_ui_symbol(ui,rect(598,y,18,step-3),GLYPH_CHECK,p.accent);
++        label(rect(438,y,i == saved ? 156 : 180,step-3),17,
++              *w->ssid ? w->ssid : "Hidden network",i == saved ? p.accent : p.ink);
+         glyph_ui_text(ui,rect(620,y,80,step-3),15,GLYPH_RIGHT,
+-                      w->connected ? "Joined" : channel,w->connected ? p.accent : p.muted);
++                      w->connected ? "Joined" : w->sec ? "Secured" : "Open",
++                      w->connected ? p.accent : p.muted);
+     }
+     char range[40];
+     int end = app.first+app.rows;
+@@ -209,20 +304,40 @@ static void networks(int y, int h)
+     }
+ }
+ 
++static int already_saved(void)
++{
++    return app.saved.sec == (app.prompt == ENTER_PASSWORD) &&
++           !strcmp(app.saved.ssid,app.choice.ssid);
++}
++
+ static void prompt(void)
+ {
+     draw_blend_rect(&app.surface,0,0,app.surface.w,app.surface.h,0x080c1a,152);
+     glyph_ui_begin(ui,&app.surface,WIDTH);
+     glyph_colors_t p = ui->colors;
+-    int y = (ui->height-222)/2;
+-    glyph_ui_box(ui,rect(134,y,480,222),18,p.canvas);
+-    glyph_ui_outline(ui,rect(134,y,480,222),18,1,p.line);
+-    label(rect(158,y+14,432,38),22,"Join Wi-Fi",p.ink);
+-    label(rect(158,y+54,432,29),18,app.choice.ssid,p.muted);
+-    glyph_ui_field(ui,PASSWORD,rect(158,y+94,432,44),GLYPH_SECRET,app.choice.pass,
+-                   "Password · 8–63 characters",GLYPH_LOCK);
+-    button(CANCEL,rect(346,y+161,112,38),GLYPH_NEUTRAL,"Cancel",GLYPH_NONE,0);
+-    button(JOIN,rect(470,y+161,120,38),GLYPH_PRIMARY,"Join",GLYPH_NONE,strlen(app.choice.pass)<8);
++    int y = (ui->height-298)/2;
++    glyph_ui_box(ui,rect(134,y,480,298),18,p.canvas);
++    glyph_ui_outline(ui,rect(134,y,480,298),18,1,p.line);
++    int secured = app.prompt == ENTER_PASSWORD;
++    label(rect(158,y+14,432,38),22,secured ? "Join Wi-Fi" : "Join open Wi-Fi?",p.ink);
++    int size = 18;
++    while (size > 12 && glyph_ui_width(ui,size,app.choice.ssid) > 432) --size;
++    label(rect(158,y+54,432,29),size,app.choice.ssid,p.muted);
++    if (secured)
++        glyph_ui_field(ui,PASSWORD,rect(158,y+94,432,44),GLYPH_SECRET,app.choice.pass,
++                       "Password · 8–63 characters",GLYPH_LOCK);
++    else
++        label(rect(158,y+94,432,44),17,"This network does not encrypt Wi-Fi traffic.",p.ink);
++    if (already_saved())
++        label(rect(158,y+148,432,38),18,"Saved network",p.accent);
++    else
++        glyph_ui_switch(ui,REMEMBER,rect(158,y+148,432,38),
++                        *app.saved.ssid ? "Replace saved network on join" : "Remember on join",
++                        app.remember);
++    label(rect(158,y+187,432,28),16,"No password saved. Joining is always manual.",p.muted);
++    button(CANCEL,rect(346,y+237,112,38),GLYPH_NEUTRAL,"Cancel",GLYPH_NONE,0);
++    button(JOIN,rect(470,y+237,120,38),GLYPH_PRIMARY,"Join",GLYPH_NONE,
++           secured && strlen(app.choice.pass)<8);
+ }
+ 
+ static void render(void)
+@@ -241,42 +356,54 @@ static void render(void)
+     button(REFRESH,rect(596,center-20,128,40),GLYPH_NEUTRAL,"Refresh",GLYPH_REFRESH,0);
+     details(top,footer-top);
+     networks(top,footer-top);
+-    label(rect(27,footer,514,ui->height-footer),16,
++    label(rect(27,footer,400,ui->height-footer),16,
+           app.message ? app.message : "Live configuration  ·  Link state not reported",
+           app.error ? p.error : p.muted);
+-    button(COPY,rect(568,footer+(ui->height-footer-36)/2,156,36),GLYPH_TINTED,
+-           "Copy details",GLYPH_NONE,0);
++    int actions = footer+(ui->height-footer-36)/2;
++    button(CONFIGURE,rect(438,actions,138,36),GLYPH_NEUTRAL,"Configure…",GLYPH_NONE,
++           !can_configure(n));
++    button(COPY,rect(586,actions,138,36),GLYPH_TINTED,"Copy details",GLYPH_NONE,0);
+     if (app.prompt) prompt();
+     lumen_window_present(app.win);
+     app.dirty = 0;
+ }
+ 
+-static void clear_choice(void)
+-{
+-    memset(&app.choice,0,sizeof(app.choice));
+-    app.prompt = 0;
+-    ui->focus = ui->hover = ui->pressed = 0;
+-    app.dirty = 1;
+-}
+-
+ static void connect_wifi(void)
+ {
+-    /* Preserve the selected network if a background refresh reorders rows. */
+-    app.prompt = 0;
++    /* Recheck cached state even between timer ticks. A stale prompt is
++     * dismissed by update_selection without issuing a join. */
++    refresh();
++    if (!app.prompt) return;
++    int secured = app.prompt == ENTER_PASSWORD;
++    int row = selected_row(&app.data.net);
++    if (row < 0) return;
++    int remember = app.remember;
++    app.prompt = NO_PROMPT;
+     notice("Joining Wi-Fi…",0);
+     render();
+     int rc = syscall(SYS_NETCFG,3,(long)&app.choice,0,0);
+     int error = errno;
+     clear_choice();
++    ui->focus = ROW+row;
+     if (rc != 0) {
+-        notice(error == EBUSY ? "Already associated with a different network." :
+-               error == EINVAL ? "Check the Wi-Fi password format." :
+-               error == EPERM ? "Permission to join was denied." :
+-               "Could not join this network.",1);
+-    } else if (system("/bin/vigictl restart dhcp") != 0) {
+-        notice("Wi-Fi joined. Could not restart DHCP.",1);
++        notice(error == EBUSY ? "Already joined another network. Cannot switch." :
++               error == ENODEV ? "Wi-Fi adapter unavailable. Try Refresh." :
++               error == EINVAL && secured ? "Check the Wi-Fi password format." :
++               error == EPERM || error == EACCES ? "Permission to join was denied." :
++               "Join failed. Check the network and try again.",1);
+     } else {
+-        notice("Wi-Fi joined. Address requested.",0);
++        int save_error = 0;
++        if (remember) {
++            wifi_preference_t selected = {.sec = secured};
++            strcpy(selected.ssid,app.data.net.wifi[row].ssid);
++            save_error = preference_save(&selected);
++            if (!save_error) app.saved = selected;
++        }
++        if (system("/bin/vigictl restart dhcp") != 0)
++            notice(save_error ? "Joined. DHCP restart and save failed." :
++                                "Wi-Fi joined. Could not restart DHCP.",1);
++        else if (save_error) notice("Wi-Fi joined, but the name was not saved.",1);
++        else notice("Wi-Fi joined. Address requested.",0);
+     }
+     refresh();
+ }
+@@ -287,25 +414,50 @@ static void select_wifi(int row)
+     const glyph_wifi_t *w = &app.data.net.wifi[row];
+     if (!*w->ssid) { notice("A network name is required.",1); return; }
+     if (w->connected) { notice("Already associated.",0); return; }
++    if (app.data.net.associated >= 0) {
++        notice("Already joined another network. Cannot switch.",1);
++        return;
++    }
++    if (find_network(&app.data.net,w->ssid,w->sec) != row) {
++        notice("Cannot distinguish these network names.",1);
++        return;
++    }
+     clear_choice();
+     strcpy(app.choice.ssid,w->ssid);
+-    if (!w->sec) { connect_wifi(); return; }
+-    app.prompt = 1;
+-    ui->focus = PASSWORD;
++    app.prompt = w->sec ? ENTER_PASSWORD : CONFIRM_OPEN;
++    ui->focus = w->sec ? PASSWORD : CANCEL;
+ }
+ 
+ static void activate(int id)
+ {
+     app.dirty = 1;
+-    if (id == CLOSE) { app.done = 1; return; }
++    if (id == CLOSE) { clear_choice(); app.done = 1; return; }
+     if (app.prompt) {
+         if (id == CANCEL) clear_choice();
+-        else if ((id == JOIN || id == PASSWORD) && strlen(app.choice.pass) >= 8) connect_wifi();
++        else if (id == REMEMBER && !already_saved()) app.remember ^= 1;
++        else if (app.prompt == CONFIRM_OPEN && id == JOIN) connect_wifi();
++        else if (app.prompt == ENTER_PASSWORD && (id == JOIN || id == PASSWORD)
++                 && strlen(app.choice.pass) >= 8) connect_wifi();
+         return;
+     }
+     switch (id) {
+     case REFRESH: refresh(); notice("Updated configuration.",0); break;
+     case COPY: copy_details(); break;
++    case FORGET:
++        if (!*app.saved.ssid) break;
++        if (preference_forget()) notice("Could not forget the saved network.",1);
++        else {
++            app.saved = (wifi_preference_t){0};
++            ui->focus = REFRESH;
++            notice("Forgot the name. Connection unchanged.",0);
++        }
++        break;
++    case CONFIGURE:
++        refresh();
++        if (!can_configure(&app.data.net)) notice("No accessible IPv4 interface.",1);
++        else if (lumen_invoke(app.win->fd,"ipconfig")) notice("Could not open IPv4 settings.",1);
++        else notice("Requested IPv4 settings.",0);
++        break;
+     case RESCAN:
+         if (app.data.net.wifi_count >= 0) {
+             notice("Scanning for Wi-Fi networks…",0);
+@@ -313,7 +465,7 @@ static void activate(int id)
+             int rc = syscall(SYS_NETCFG,4,0,0,0);
+             refresh();
+             notice(rc < 0 ? "Wi-Fi scan failed." : "Wi-Fi scan complete.",rc < 0);
+-        } else notice(glyph_wifi_status(&app.data.net),1);
++        } else notice(radio_help(app.data.net.wifi_count),1);
+         break;
+     case PREV: case NEXT: {
+         int pos = app.first+(id == NEXT ? app.rows : -app.rows);
+@@ -352,6 +504,7 @@ static void key(unsigned k)
+         }
+     } else if (k == ' ') activate(ui->focus ? ui->focus : REFRESH);
+     else if (k == 'r') activate(REFRESH);
++    else if (k == 'i') activate(CONFIGURE);
+     else if (k == 3) activate(COPY);
+     else if (k >= '1' && k <= '9' && k-'1' < (unsigned)app.rows)
+         select_wifi(app.first+k-'1');
+@@ -379,7 +532,8 @@ static void menu(void)
+     glyph_menu_reset(&m,app.win->id);
+     int c = glyph_menu_add_col(&m,"Network");
+     glyph_menu_add_item(&m,c,"Refresh   R",REFRESH);
+-    glyph_menu_add_item(&m,c,"Rescan Wi-Fi",RESCAN);
++    if (can_configure(&app.data.net)) glyph_menu_add_item(&m,c,"Configure…   I",CONFIGURE);
++    if (app.data.net.wifi_count >= 0) glyph_menu_add_item(&m,c,"Rescan Wi-Fi",RESCAN);
+     glyph_menu_add_item(&m,c,"Copy details   Ctrl+C",COPY);
+     glyph_menu_add_item(&m,c,"Close",CLOSE);
+     lumen_window_set_menu(app.win,&m);
+@@ -396,6 +550,7 @@ int main(void)
+     signal(SIGTERM,stop);
+     signal(SIGPIPE,SIG_IGN);
+     font_init();
++    if (preference_load(&app.saved) < 0) notice("Could not read the saved Wi-Fi preference.",1);
+     menu();
+     refresh();
+     render();
+diff --git a/src/preference.h b/src/preference.h
+new file mode 100644
+index 0000000..f7ac9e8
+--- /dev/null
++++ b/src/preference.h
+@@ -0,0 +1,94 @@
++/* One per-user Wi-Fi preference. Never serialize a join request or a
++ * scan record: the only fields on disk are security, length, SSID bytes. */
++#ifndef NETMAN_PREFERENCE_H
++#define NETMAN_PREFERENCE_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++typedef struct {
++    char ssid[33];
++    uint8_t sec;
++} wifi_preference_t;
++
++static int private_file(const struct stat *st)
++{
++    return S_ISREG(st->st_mode) && st->st_uid == geteuid() && st->st_nlink == 1 &&
++           (st->st_mode & 07777) == 0600;
++}
++
++/* Match Glyph's configuration directory. Never fall back to the current
++ * directory. Return 1 for a private regular file, 0 if absent, -1 on error. */
++static int preference_path(char path[256], int create)
++{
++    const char *home = getenv("HOME");
++    const char *dirs[] = {"", "/.config", "/.config/aegis"};
++    struct stat st;
++    if (!home || home[0] != '/' || !home[1] ||
++        strlen(home)+sizeof("/.config/aegis/wifi.preferred.XXXXXX") > 256) return -1;
++    for (int i=0; i<3; ++i) {
++        snprintf(path,256,"%s%s",home,dirs[i]);
++        if (create && i && mkdir(path,0700) && errno != EEXIST) return -1;
++        if (lstat(path,&st)) return i && !create && errno == ENOENT ? 0 : -1;
++        if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) return -1;
++    }
++    strcat(path,"/wifi.preferred");
++    if (lstat(path,&st)) return errno == ENOENT ? 0 : -1;
++    return private_file(&st) ? 1 : -1;
++}
++
++static int preference_load(wifi_preference_t *out)
++{
++    *out = (wifi_preference_t){0};
++    char path[256];
++    int exists = preference_path(path,0);
++    if (exists <= 0) return exists;
++    int fd = open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    if (fd < 0) return -1;
++    struct stat st;
++    uint8_t record[34];
++    int ok = !fstat(fd,&st) && private_file(&st) && st.st_size >= 3 && st.st_size <= 34 &&
++             read(fd,record,sizeof(record)) == st.st_size;
++    if (close(fd) || !ok || record[0] > 1 || record[1] != st.st_size-2 ||
++        memchr(record+2,0,record[1])) return -1;
++    out->sec = record[0];
++    memcpy(out->ssid,record+2,record[1]);
++    return 1;
++}
++
++static int preference_save(const wifi_preference_t *value)
++{
++    size_t len = strnlen(value->ssid,sizeof(value->ssid));
++    if (!len || len > 32 || value->sec > 1) return -1;
++    char path[256], tmp[256];
++    if (preference_path(path,1) < 0) return -1;
++    strcpy(tmp,path);
++    strcat(tmp,".XXXXXX");
++    int fd = mkstemp(tmp);
++    if (fd < 0) return -1;
++    uint8_t record[34] = {value->sec,(uint8_t)len};
++    memcpy(record+2,value->ssid,len);
++    struct stat st;
++    int ok = !fchmod(fd,0600) && !fstat(fd,&st) && private_file(&st) &&
++             write(fd,record,len+2) == (ssize_t)len+2 && !fsync(fd);
++    if (close(fd) || !ok || rename(tmp,path)) {
++        unlink(tmp);
++        return -1;
++    }
++    return 0;
++}
++
++static int preference_forget(void)
++{
++    char path[256];
++    int exists = preference_path(path,0);
++    if (exists <= 0) return exists;
++    return unlink(path);
++}
++#endif
+diff --git a/tests/wifi-selection.c b/tests/wifi-selection.c
+index 5c0b722..3a58bed 100644
+--- a/tests/wifi-selection.c
++++ b/tests/wifi-selection.c
+@@ -7,31 +7,75 @@
+ #include <stdlib.h>
+ #include <unistd.h>
+ 
++#ifdef NDEBUG
++#error Run the fixture with assertions enabled
++#endif
+ static long mock_syscall(long number, ...);
+ static int mock_system(const char *command);
+ static FILE *mock_open(const char *path, const char *mode);
++static int mock_rename(const char *from, const char *to);
++#define rename mock_rename
+ #define syscall mock_syscall
+ #define system mock_system
+ #define fopen mock_open
+ #define main netman_main
+ #include "../src/main.c"
+ #undef main
++#undef rename
+ #undef fopen
+ #undef system
+ #undef syscall
+ 
+ static glyph_network_t fixture;
+-static wifi_connect_t request;
+-static int joins, restarts, join_error;
++static char requested[33];
++static int joins, restarts, join_error, restart_error;
++static int copies, launches, launch_error, configure_item, rescan_item;
++static int fail_rename, saves;
++
++static int mock_rename(const char *from, const char *to)
++{
++    struct stat st;
++    assert(!lstat(from,&st) && private_file(&st));
++    if (fail_rename) { errno = EIO; return -1; }
++    saves++;
++    return rename(from,to);
++}
+ 
+ void glyph_network_read(glyph_network_t *n) { *n = fixture; }
+ const char *glyph_network_status(const glyph_network_t *n) { (void)n; return "No IPv4 address"; }
+ const char *glyph_wifi_status(const glyph_network_t *n) { (void)n; return "Not associated"; }
+ void lumen_window_present(lumen_window_t *win) { (void)win; }
++int lumen_invoke(int fd, const char *name)
++{
++    assert(fd == 42 && !strcmp(name,"ipconfig"));
++    launches++;
++    return launch_error;
++}
++void glyph_menu_reset(lumen_set_menu_t *m, uint32_t id)
++{
++    (void)m; (void)id;
++    configure_item = rescan_item = 0;
++}
++int glyph_menu_add_col(lumen_set_menu_t *m, const char *title)
++{
++    (void)m; (void)title;
++    return 0;
++}
++void glyph_menu_add_item(lumen_set_menu_t *m, int col, const char *label, uint32_t command)
++{
++    (void)m; (void)col; (void)label;
++    if (command == CONFIGURE) configure_item++;
++    if (command == RESCAN) rescan_item++;
++}
++void lumen_window_set_menu(lumen_window_t *win, const lumen_set_menu_t *m)
++{
++    (void)win; (void)m;
++}
+ int lumen_copy(lumen_window_t *w, unsigned kind, const char *data)
+ {
+     (void)w;
+     assert(kind == LUMEN_CLIP_TEXT && !strstr(data,"Studio"));
++    copies++;
+     return 0;
+ }
+ static FILE *mock_open(const char *path, const char *mode)
+@@ -46,8 +90,15 @@ static long mock_syscall(long number, ...)
+     va_list args;
+     va_start(args,number);
+     assert(number == SYS_NETCFG && va_arg(args,int) == 3);
+-    memcpy(&request,(void *)va_arg(args,long),sizeof(request));
++    const wifi_connect_t *request = (const wifi_connect_t *)va_arg(args,long);
+     va_end(args);
++    strcpy(requested,request->ssid);
++    int i = find_network(&fixture,requested,*request->pass != 0);
++    assert(i >= 0 && !fixture.wifi[i].connected);
++    if (!join_error) {
++        fixture.associated = i;
++        fixture.wifi[i].connected = 1;
++    }
+     joins++;
+     errno = join_error;
+     return join_error ? -1 : 0;
+@@ -57,11 +108,288 @@ static int mock_system(const char *command)
+ {
+     assert(!strcmp(command,"/bin/vigictl restart dhcp"));
+     restarts++;
++    return restart_error;
++}
++
++static int has_control(int id)
++{
++    for (int i=0; i<ui->count; i++) if (ui->order[i].id == id) return 1;
+     return 0;
+ }
+ 
++static void check_cleared(void)
++{
++    wifi_connect_t empty = {0};
++    assert(!app.prompt && !app.remember && !memcmp(&app.choice,&empty,sizeof(empty)));
++}
++
++static void check_controls(void)
++{
++    for (int i=0; i<ui->count; ++i) {
++        glyph_rect_t r = ui->order[i].pixels;
++        assert(r.x>=0 && r.y>=0 && r.x+r.w<=app.surface.w && r.y+r.h<=app.surface.h);
++        assert(glyph_ui_hit(ui,r.x+r.w/2,r.y+r.h/2) == ui->order[i].id);
++        for (int j=0; j<i; ++j) {
++            glyph_rect_t t = ui->order[j].pixels;
++            assert(r.x+r.w<=t.x || t.x+t.w<=r.x || r.y+r.h<=t.y || t.y+t.h<=r.y);
++        }
++    }
++}
++
++/* Verify the entire private record, not just a round trip. */
++static void check_saved(const char *ssid, int secured)
++{
++    char path[256];
++    assert(preference_path(path,0) == 1);
++    uint8_t record[35];
++    int fd = open(path,O_RDONLY);
++    size_t len = strlen(ssid);
++    assert(fd >= 0 && read(fd,record,sizeof(record)) == (ssize_t)len+2 && !close(fd));
++    assert(record[0] == secured && record[1] == len && !memcmp(record+2,ssid,len));
++    wifi_preference_t loaded;
++    assert(preference_load(&loaded) == 1 && loaded.sec == secured && !strcmp(loaded.ssid,ssid));
++}
++
++static void preferences(const char *home)
++{
++    wifi_preference_t saved = {.ssid="  Project\nName\t ",.sec=1}, loaded;
++    char path[256];
++    assert(preference_load(&loaded) == 0 && !*loaded.ssid);
++    assert(!setenv("HOME","relative",1));
++    assert(preference_save(&saved) < 0 && preference_load(&loaded) < 0);
++    assert(!setenv("HOME",home,1));
++    assert(!preference_save(&saved));
++    check_saved(saved.ssid,1);
++    memset(saved.ssid,'A',32);
++    saved.ssid[32] = 0;
++    saved.sec = 0;
++    assert(!preference_save(&saved));
++    check_saved(saved.ssid,0);
++    assert(preference_path(path,0) == 1);
++    assert(!chmod(path,0644));
++    assert(preference_load(&loaded) < 0 && !*loaded.ssid && preference_save(&saved) < 0);
++    assert(!chmod(path,0600));
++    int fd = open(path,O_WRONLY|O_TRUNC);
++    assert(fd >= 0 && write(fd,"\1\4ab",4) == 4 && !close(fd));
++    assert(preference_load(&loaded) < 0 && !*loaded.ssid);
++    assert(!preference_forget());
++    assert(!symlink("missing",path));
++    assert(preference_load(&loaded) < 0 && preference_save(&saved) < 0);
++    assert(!unlink(path));
++    saves = 0;
++}
++
++static void configuration(void)
++{
++    assert(configure_item && has_control(CONFIGURE));
++    key('i');
++    assert(launches == 1 && !app.error);
++    launch_error = -EIO;
++    activate(CONFIGURE);
++    assert(launches == 2 && app.error);
++    launch_error = 0;
++    for (int i=0; i<2; i++) {
++        fixture.state = i ? GLYPH_NET_ABSENT : GLYPH_NET_UNKNOWN;
++        key('i'); /* recheck even before the next refresh */
++        render();
++        assert(app.error && launches == 2 && !configure_item && !has_control(CONFIGURE));
++    }
++    fixture.state = GLYPH_NET_CONFIGURED;
++    key('r');
++    render();
++    assert(!app.error && configure_item && has_control(CONFIGURE));
++    assert(glyph_ui_width(ui,16,explanation(&fixture)) <= 488);
++}
++
++static void connection(void)
++{
++    /* The visible list and focus follow identity, not the previous index. */
++    int last = app.first;
++    ui->pressed = ui->hover = ROW+last;
++    glyph_wifi_t tmp = fixture.wifi[1];
++    fixture.wifi[1] = fixture.wifi[last];
++    fixture.wifi[last] = tmp;
++    refresh();
++    render();
++    assert(!ui->pressed && !ui->hover && !app.first && ui->focus == ROW+1);
++    key('2');
++    render();
++    check_controls();
++    assert(app.prompt == ENTER_PASSWORD && ui->focus == PASSWORD && has_control(REMEMBER));
++    assert(!app.remember && !saves);
++    assert(glyph_ui_width(ui,16,"No password saved. Joining is always manual.") <= 432);
++    activate(REMEMBER);
++    assert(app.remember);
++    key('i');
++    assert(launches == 2);
++    key(21);
++    for (int i=0; i<7; ++i) key('x');
++    key('\n');
++    assert(!joins);
++    fixture.wifi[last] = fixture.wifi[1];
++    fixture.wifi[1] = tmp;
++    refresh();
++    assert(app.first == last && ui->focus == PASSWORD);
++    key('x');
++    key('\n');
++    check_cleared();
++    assert(joins == 1 && restarts == 1 && !strcmp(requested,fixture.wifi[last].ssid));
++    assert(!app.error && ui->focus == ROW+last);
++    assert(saves == 1);
++    check_saved(requested,1);
++    memset(&app.saved,0,sizeof(app.saved));
++    assert(preference_load(&app.saved) == 1);
++    refresh();
++    render();
++    check_controls();
++    assert(app.rows == (ui->height < 500 ? 3 : 4));
++    assert(has_control(FORGET) && has_control(ROW+last) && joins == 1);
++    assert(find_network(&app.data.net,app.saved.ssid,app.saved.sec) == last);
++    assert(find_network(&app.data.net,app.saved.ssid,0) < 0);
++    select_wifi(last);
++    assert(!app.prompt && !app.error);
++    select_wifi(1);
++    assert(!app.prompt && app.error && joins == 1);
++
++    fixture.wifi[last].connected = 0;
++    fixture.associated = -1;
++    refresh();
++    select_wifi(last);
++    render();
++    assert(already_saved() && !has_control(REMEMBER));
++    key(27);
++    fixture.wifi_count = 4;
++    fixture.wifi[3].sec = 0;
++    refresh();
++    render();
++    select_wifi(2);
++    activate(REMEMBER);
++    key('x');
++    key(27);
++    check_cleared();
++    assert(!app.done && joins == 1 && saves == 1);
++    select_wifi(2);
++    for (int i=0; i<8; ++i) key('x');
++    fixture.wifi[2].sec = 0;
++    key('\n'); /* security changed since the displayed prompt */
++    check_cleared();
++    assert(app.error && joins == 1);
++    select_wifi(1);
++    activate(REMEMBER);
++    for (int i=0; i<8; ++i) key('x');
++    join_error = EPERM;
++    key('\n');
++    check_cleared();
++    assert(app.error && strstr(app.message,"denied") && joins == 2 && restarts == 1 && saves == 1);
++    select_wifi(3);
++    render();
++    check_controls();
++    assert(app.prompt == CONFIRM_OPEN && ui->focus == CANCEL && !has_control(PASSWORD));
++    key('\n'); /* default action is not Join */
++    check_cleared();
++    assert(joins == 2);
++    select_wifi(3);
++    render();
++    key('\t');
++    assert(ui->focus == JOIN);
++    join_error = EIO;
++    key('\n');
++    check_cleared();
++    assert(app.error && joins == 3 && restarts == 1 && ui->focus == ROW+3);
++    key('\n'); /* reselect, not retry without confirmation */
++    assert(app.prompt == CONFIRM_OPEN && joins == 3);
++    join_error = 0;
++    restart_error = 1;
++    assert(!app.remember);
++    activate(REMEMBER);
++    fail_rename = 1;
++    activate(JOIN);
++    check_cleared();
++    assert(app.error && strstr(app.message,"DHCP") && joins == 4 && restarts == 2);
++    assert(strstr(app.message,"save") && saves == 1);
++    assert(!strcmp(app.saved.ssid,fixture.wifi[last].ssid));
++    check_saved(app.saved.ssid,1);
++    restart_error = fail_rename = 0;
++    fixture.wifi[3].connected = 0;
++    fixture.associated = -1;
++    refresh();
++    select_wifi(3);
++    activate(JOIN); /* no opt-in: leave the old preference intact */
++    assert(joins == 5 && restarts == 3 && saves == 1 && !app.error);
++    check_saved(app.saved.ssid,1);
++    fixture.wifi[3].connected = 0;
++    fixture.associated = -1;
++    refresh();
++    select_wifi(3);
++    activate(REMEMBER);
++    activate(JOIN);
++    assert(joins == 6 && restarts == 4 && saves == 2 && !app.error);
++    check_saved(fixture.wifi[3].ssid,0);
++    fixture.wifi[3].connected = 0;
++    fixture.associated = -1;
++    refresh();
++    select_wifi(3);
++    assert(already_saved() && app.prompt == CONFIRM_OPEN && ui->focus == CANCEL);
++    key(27);
++}
++
++static void unavailable(void)
++{
++    fixture.associated = -1;
++    fixture.wifi_count = 3;
++    refresh();
++    select_wifi(0);
++    assert(app.prompt == ENTER_PASSWORD);
++    key('x');
++    fixture.wifi[1] = fixture.wifi[0];
++    refresh();
++    check_cleared();
++    assert(app.error);
++    select_wifi(0);
++    assert(!app.prompt && app.error);
++    fixture.wifi[1].ssid[0] = 0;
++    refresh();
++    select_wifi(1);
++    assert(!app.prompt && app.error);
++    select_wifi(0);
++    assert(app.prompt == ENTER_PASSWORD);
++    key('x');
++    int errors[] = {ENODEV, EINVAL, EPERM, EIO, 0};
++    for (unsigned i=0; i<sizeof(errors)/sizeof(errors[0]); ++i) {
++        fixture.wifi_count = -errors[i];
++        refresh();
++        render();
++        check_cleared();
++        check_controls();
++        assert(has_control(FORGET) && *app.saved.ssid && saves == 2);
++        assert(glyph_ui_width(ui,15,"Saved · Secured · Not listed") <= 204);
++        assert(!app.rows && !app.first && launches == 2);
++        assert(has_control(RESCAN) == !errors[i] && rescan_item == !errors[i]);
++        assert(glyph_ui_width(ui,16,radio_help(-errors[i])) <= 332);
++        if (errors[i]) {
++            activate(RESCAN); /* never issues a radio call while unavailable */
++            assert(app.error);
++        }
++    }
++    fixture.wifi_count = -ENODEV;
++    refresh();
++    render();
++    char path[256];
++    assert(preference_path(path,0) == 1 && !chmod(path,0644));
++    activate(FORGET);
++    assert(app.error && *app.saved.ssid);
++    assert(!chmod(path,0600));
++    activate(FORGET);
++    render();
++    assert(!app.error && !*app.saved.ssid && !has_control(FORGET));
++    assert(!preference_path(path,0) && joins == 6 && restarts == 4);
++}
++
+ static void layout(int w, int h)
+ {
++    lumen_window_t window = {.fd=42};
++    app.win = &window;
++    memset(&fixture,0,sizeof(fixture));
+     app.surface = (surface_t){calloc((size_t)w*h,4),w,h,w};
+     assert(app.surface.buf);
+     for (int i=0; i<GLYPH_WIFI_MAX; ++i) {
+@@ -74,52 +402,37 @@ static void layout(int w, int h)
+     refresh();
+     render();
+     assert(app.rows > 0);
++    assert(glyph_ui_width(ui,16,"Live configuration  ·  Link state not reported") <= 400);
++    configuration();
+     int seen = 0;
+     for (;;) {
++        check_controls();
+         for (int i=0; i<ui->count; ++i) {
+-            glyph_rect_t r = ui->order[i].pixels;
+-            assert(r.x>=0 && r.y>=0 && r.x+r.w<=w && r.y+r.h<=h);
+-            assert(glyph_ui_hit(ui,r.x+r.w/2,r.y+r.h/2) == ui->order[i].id);
+             if (ui->order[i].id >= ROW) assert(ui->order[i].id == ROW+seen++);
+         }
+         if (seen == GLYPH_WIFI_MAX) break;
+         activate(NEXT);
+         render();
+     }
+-    ui->pressed = ROW+app.first;
+-    strcpy(fixture.wifi[0].ssid,"Reordered");
+-    refresh();
+-    assert(!ui->pressed && !app.first);
+-    select_wifi(1);
+-    assert(app.prompt);
+-    strcpy(fixture.wifi[1].ssid,"Changed after selection");
+-    refresh();
+-    render();
+-    assert(ui->focus == PASSWORD && ui->count == 2);
+-    for (int i=0; i<7; ++i) key('x');
+-    key('\n');
+-    assert(!joins);
+-    key('x');
+-    key('\n');
+-    assert(joins == 1 && restarts == 1 && !strcmp(request.ssid,"Studio 01"));
+-    assert(!app.prompt && !*app.choice.pass);
+-    select_wifi(2);
+-    key('x');
++    connection();
++    unavailable();
++    key(3);
++    assert(copies == 1);
+     key(27);
+-    assert(!app.prompt && !*app.choice.pass && joins == 1);
+-    join_error = EIO;
+-    app.data.net.wifi[3].sec = 0;
+-    select_wifi(3);
+-    assert(app.error && joins == 2 && restarts == 1);
+-    copy_details();
++    assert(app.done);
+     free(app.surface.buf);
+     memset(&app,0,sizeof(app));
+-    joins = restarts = join_error = 0;
++    joins = restarts = copies = launches = saves = 0;
+ }
+ 
+ int main(int argc, char **argv)
+ {
+     assert(argc == 2);
++    const char *tmp = getenv("TMPDIR");
++    char home[192], dir[256];
++    assert((size_t)snprintf(home,sizeof(home),"%s/netman.XXXXXX",tmp ? tmp : "/tmp") < sizeof(home));
++    assert(mkdtemp(home) && !setenv("HOME",home,1));
++    preferences(home);
+     g_font_ui = font_load(argv[1]);
+     assert(g_font_ui);
+     snapshot_t s = {0};
+@@ -131,9 +444,14 @@ int main(int argc, char **argv)
+     read_dns(&s,file);
+     fclose(file);
+     assert(s.dns_count == 3 && !strcmp(s.dns[0],"10.0.0.2") && !strcmp(s.dns[2],"10.0.0.4"));
++    /* Adaptive client sizes for 800×600 and 1280×800 desktops. */
+     layout(748,438);
+     layout(748,542);
+     glyph_theme_set_light(1);
+     layout(1122,813);
+-    puts("Network Manager: PASS (24 entries, reorder, modal, join result, DNS and layout)");
++    snprintf(dir,sizeof(dir),"%s/.config/aegis",home);
++    assert(!rmdir(dir)); /* no leftover temporary files, including failed rename */
++    snprintf(dir,sizeof(dir),"%s/.config",home);
++    assert(!rmdir(dir) && !rmdir(home));
++    puts("Network Manager: PASS (reorder, confirmation, private opt-in/forget, join/DHCP, missing radio, IPv4 launcher, DNS and layout)");
+ }

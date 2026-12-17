@@ -50,7 +50,7 @@ redraw(const char *prompt, const char *buf, int len, int pos)
 
 /*
  * editor_readline — raw terminal line editor.
- * Returns length of line, or -1 on EOF (Ctrl-D on empty line).
+ * Returns length of line, -1 on EOF, or -2 on cancellation.
  */
 int
 editor_readline(const char *prompt, char *buf, int buflen)
@@ -94,7 +94,7 @@ editor_readline(const char *prompt, char *buf, int buflen)
             pos = 0;
             raw_mode_off();
             write(STDOUT_FILENO, "\n", 1);
-            return 0;
+            return -2;
 
         case 1:  /* Ctrl-A — Home */
             pos = 0;

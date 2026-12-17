@@ -108,10 +108,43 @@ static void test_version_gt(void)
                              "1.0.1754870400000000001"));
 }
 
+static void test_release_compatibility(void)
+{
+    herald_manifest_t m;
+    const char *base = "id=loricaos-release\nname=OS\nclass=system\nversion=2.1\narch=x86_64\n";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%supdate-schema=1\nupdate-profile=both\n", base);
+    CHECK(parses(buf, &m));
+    CHECK(release_compatible(&m, "x86_64", 0, "2.0.0"));
+    CHECK(release_compatible(&m, "x86_64", 1, "2.1"));
+    CHECK(!release_compatible(&m, "x86_64", 1, "2.10"));
+    CHECK(!release_compatible(&m, "arm64", 1, "2.0"));
+    CHECK(!release_compatible(&m, "x86_64", 1, "2.0-dev"));
+    CHECK(!release_compatible(&m, "x86_64", 1, "1.99999999999999999999"));
+    CHECK(!release_compatible(&m, "x86_64", 0, NULL));
+    strcpy(m.update_profile, "desktop");
+    CHECK(release_compatible(&m, "x86_64", 1, "2"));
+    CHECK(!release_compatible(&m, "x86_64", 0, "2"));
+    strcpy(m.update_profile, "server");
+    CHECK(!release_compatible(&m, "x86_64", 1, "2"));
+    CHECK(release_compatible(&m, "x86_64", 0, "2"));
+    strcpy(m.update_schema, "2");
+    CHECK(!release_compatible(&m, "x86_64", 0, "2"));
+    CHECK(parses(base, &m) && !release_compatible(&m, "x86_64", 0, "2"));
+    strcat(buf, "update-schema=1\n");
+    CHECK(!parses(buf, &m));
+    snprintf(buf, sizeof(buf), "%sversion=3\n", base);
+    CHECK(!parses(buf, &m));
+    snprintf(buf, sizeof(buf), "%supdate-profile=desktopXXXXXXXXXXXX\n", base);
+    CHECK(!parses(buf, &m));
+    CHECK(!parses("id=app\nname=A\nexec=a\nversion=2\nupdate-schema=1\n", &m));
+}
+
 int main(void)
 {
     test_bare_names();
     test_version_gt();
+    test_release_compatibility();
     if (fails) {
         printf("herald selftest: %d FAILED\n", fails);
         return 1;

@@ -1,0 +1,373 @@
+diff --git a/lumen-calendar/src/main.c b/lumen-calendar/src/main.c
+index 12ee17f..96ed125 100644
+--- a/lumen-calendar/src/main.c
++++ b/lumen-calendar/src/main.c
+@@ -27,7 +27,7 @@ static struct {
+     int count,dirty,modified,review,done,read_error;
+     char edit[NOTE_SIZE],path[GLYPH_PATH],clock[32];
+     char *original;
+-    const char *message;
++    const char *message, *notice;
+ } cal;
+ static volatile sig_atomic_t stopped;
+ static void stop(int sig) { (void)sig; stopped=1; }
+@@ -115,6 +115,7 @@ static int load(void)
+ 
+ static void modified(int value)
+ {
++    cal.notice=NULL;
+     if (value!=cal.modified && cal.win) lumen_window_modified(cal.win,value);
+     cal.modified=value;
+ }
+@@ -281,13 +282,14 @@ static void action(int id)
+     else if (id==PREV || id==NEXT) navigate(shift(d,0,id==NEXT?1:-1));
+     else if (id==REVERT) { if (discard()) select_date(d); }
+     else if (id==DRAFT || id==KEEP) {
+-        if (!cal.modified) { cal.message="No changes to keep."; return; }
++        if (!cal.modified) { cal.notice="No changes to keep."; return; }
+         char date[11];
+         iso(date,d);
+         int rc=glyph_recovery_checkpoint(&cal.recovery,GLYPH_DRAFT_CALENDAR,cal.path,
+             cal.original,cal.original?strlen(cal.original):0,date,cal.edit,strlen(cal.edit));
+-        cal.message=rc?"Draft failed · Not saved":"Draft kept · Not saved";
++        cal.message=rc?"Draft failed · Not saved":NULL;
+         if (!rc) {
++            cal.notice="Draft kept · Not saved";
+             dprintf(2,"[CAL] draft kept\n");
+             if (id==KEEP) cal.done=1;
+         }
+@@ -399,9 +401,10 @@ static void render(void)
+     glyph_ui_field(u,NOTE,(glyph_rect_t){x,185,224,43},cal.read_error?GLYPH_DISABLED:0,
+                    cal.edit,"Write a reminder…",GLYPH_NONE);
+     const char *label=cal.read_error ? "File unreadable · read only" : cal.message ? cal.message :
+-                      cal.modified ? "Unsaved · Enter to save" : *cal.edit ? "Saved" : "One note per day";
++                      cal.notice ? cal.notice : cal.modified ? "Unsaved · Enter to save" :
++                      *cal.edit ? "Saved" : "One note per day";
+     glyph_ui_text(u,(glyph_rect_t){x,236,224,28},15,GLYPH_LEFT,label,
+-                  cal.message || cal.read_error ? p.error : p.muted);
++                  cal.message || cal.read_error ? p.error : cal.notice ? p.accent : p.muted);
+     glyph_ui_button(u,REVERT,(glyph_rect_t){x,280,102,38},GLYPH_SUBTLE,cal.modified?0:GLYPH_DISABLED,
+                     "Revert",17,0);
+     glyph_ui_button(u,SAVE,(glyph_rect_t){x+114,280,110,38},GLYPH_PRIMARY,cal.modified?0:GLYPH_DISABLED,
+diff --git a/lumen-feeds/src/main.c b/lumen-feeds/src/main.c
+index 4cf28f5..0e62103 100644
+--- a/lumen-feeds/src/main.c
++++ b/lumen-feeds/src/main.c
+@@ -52,32 +52,32 @@
+ #define WIN_W       1024
+ #define WIN_H       680
+ 
+-#define TOPBAR_H    64
++/* The toolbar uses Glyph units. The lists, text wrapping and pointer
++ * arithmetic share the same scale, but work in framebuffer pixels. */
++#define TOPBAR_H    glyph_px(&A.ui,64)
+ #define PANE_Y      TOPBAR_H            /* panes start below the top bar      */
+-#define PANE_HDR_H  34                  /* "Feeds"/"Articles"/"Reader" header */
++#define PANE_HDR_H  glyph_px(&A.ui,34)
+ 
+ #define P1_W        250                 /* Feeds pane preferred width         */
+ #define P2_W        360                 /* Articles pane preferred width      */
+ #define P3_MIN      280                 /* Reader pane minimum usable width   */
+ #define DIV_W       1                   /* divider line between panes         */
+ 
+-#define FEED_ROW_H  40                  /* one subscription row               */
+-#define ART_ROW_H   51                  /* one article row (title + date)     */
++#define FEED_ROW_H  glyph_px(&A.ui,40)
++#define ART_ROW_H   glyph_px(&A.ui,51)
+ 
+-#define PAD         12                  /* inner padding inside a pane        */
++#define PAD         glyph_px(&A.ui,12)
+ #define SBAR_W      8                   /* reader scrollbar width             */
+ 
+ /* Font sizes (pixels). */
+-#define FS_TITLE    20                  /* top-bar "Feeds"                    */
+-#define FS_HDR      13                  /* pane header labels                 */
+-#define FS_FEED     15                  /* subscription title                 */
+-#define FS_ART      15                  /* article title                      */
+-#define FS_DATE     12                  /* article / reader dates             */
+-#define FS_BIG      24                  /* reader article title               */
+-#define FS_BODY     16                  /* reader body                        */
+-#define FS_HINT     13                  /* top-bar status / hint              */
++#define FS_HDR      glyph_px(&A.ui,15)
++#define FS_FEED     glyph_px(&A.ui,16)
++#define FS_ART      glyph_px(&A.ui,15)
++#define FS_DATE     glyph_px(&A.ui,12)
++#define FS_BIG      glyph_px(&A.ui,24)
++#define FS_BODY     glyph_px(&A.ui,16)
+ 
+-#define LINE_H      22                  /* reader body line advance (px)      */
++#define LINE_H      glyph_px(&A.ui,22)
+ 
+ /* Synthetic arrow keycodes Lumen delivers to proxy windows (same as 2048). */
+ #define KEY_UP      ((char)0xF1)
+@@ -216,9 +216,9 @@ static feed_item_t *cur_item(void)
+  * narrow framebuffers. p1w/p2w are stored in state; the reader takes the rest. */
+ static void layout_panes(void)
+ {
+-    A.p1w = P1_W;
+-    A.p2w = P2_W;
+-    int min_total = A.p1w + DIV_W + A.p2w + DIV_W + P3_MIN;
++    A.p1w = glyph_px(&A.ui,P1_W);
++    A.p2w = glyph_px(&A.ui,P2_W);
++    int min_total = A.p1w + DIV_W + A.p2w + DIV_W + glyph_px(&A.ui,P3_MIN);
+     if (A.fb_w < min_total) {
+         int over = min_total - A.fb_w;
+         /* steal from pane 2 first, then pane 1, keeping floors */
+@@ -352,37 +352,29 @@ static int wrap_body(const char *body, int sz, int wrap_w,
+ }
+ 
+ /* ── Rendering ───────────────────────────────────────────────────────── */
+-enum { UPDATE=20, ADD, REMOVE };
++enum { UPDATE=20, ADD, REMOVE, URL_FIELD, CANCEL_ADD, SUBSCRIBE };
+ static void render_topbar(void)
+ {
+     surface_t *s = &A.surf;
+-    glyph_ui_begin_glass(&A.ui,s,A.fb_w);
+     glyph_colors_t p=A.ui.colors;
++    int w=A.ui.width;
+     draw_fill_rect(s, 0, 0, A.fb_w, TOPBAR_H, p.canvas);
+     draw_fill_rect(s, 0, TOPBAR_H - 1, A.fb_w, 1, FEEDS_DIV);
+ 
+-    text(24, 18, 17, "Feeds", p.ink);
+-
+     if (A.adding) {
+-        /* Inline URL input occupies the rest of the bar. */
+-        int lx = 110;
+-        const char *lbl = "Add feed URL: ";
+-        text(FS_HINT, lx, (TOPBAR_H - FS_HINT) / 2 - 1, lbl, FEEDS_DIMR);
+-        int ix = lx + text_w(FS_HINT, lbl);
+-        char shown[STR_URL + 8];
+-        snprintf(shown, sizeof(shown), "%s", A.add_buf);
+-        /* tail-truncate so the caret stays visible */
+-        int avail = A.fb_w - ix - PAD - 8;
+-        const char *p = shown;
+-        while (*p && text_w(FS_HINT, p) > avail) p++;
+-        text(FS_HINT, ix, (TOPBAR_H - FS_HINT) / 2 - 1, p, C_TITLE_T);
+-        int cx = ix + text_w(FS_HINT, p);
+-        draw_fill_rect(s, cx + 1, (TOPBAR_H - FS_HINT) / 2 - 1, 2, FS_HINT + 2,
+-                       C_ACCENT);
++        int y=*A.flash ? 4 : 13;
++        glyph_ui_text(&A.ui,(glyph_rect_t){18,y,84,38},17,GLYPH_LEFT,"Feed URL",p.ink);
++        glyph_ui_field(&A.ui,URL_FIELD,(glyph_rect_t){108,y,w-344,38},
++                       *A.flash ? GLYPH_INVALID : 0,A.add_buf,"https://example.org/feed",GLYPH_NONE);
++        glyph_ui_text(&A.ui,(glyph_rect_t){108,42,w-344,21},14,GLYPH_LEFT,A.flash,p.error);
++        glyph_ui_button(&A.ui,CANCEL_ADD,(glyph_rect_t){w-224,13,94,38},GLYPH_NEUTRAL,
++                        0,"Cancel",16,0);
++        glyph_ui_button(&A.ui,SUBSCRIBE,(glyph_rect_t){w-118,13,100,38},GLYPH_PRIMARY,
++                        A.add_len ? 0 : GLYPH_DISABLED,"Add feed",16,0);
+         return;
+     }
+ 
+-    int w=A.fb_w;
++    glyph_ui_heading(&A.ui,(glyph_rect_t){18,10,82,44},23,GLYPH_LEFT,"Feeds",p.ink);
+     char status[64];
+     snprintf(status,sizeof(status),"%d unread",total_unread());
+     glyph_ui_text(&A.ui,(glyph_rect_t){108,10,w-488,44},16,GLYPH_LEFT,
+@@ -403,7 +395,7 @@ static void pane_header(int x, int w, const char *label, int focused)
+     draw_fill_rect(s, x, PANE_Y, w, PANE_HDR_H, FEEDS_HDRBG);
+     draw_fill_rect(s, x, PANE_Y + PANE_HDR_H - 1, w, 1, FEEDS_DIV);
+     text(FS_HDR, x + PAD, PANE_Y + (PANE_HDR_H - FS_HDR) / 2 - 1, label,
+-         focused ? C_ACCENT : glyph_glass_muted());
++         focused ? A.ui.colors.accent : glyph_glass_muted());
+ }
+ 
+ static void render_feeds_pane(void)
+@@ -454,8 +446,9 @@ static void render_feeds_pane(void)
+         if (cnt_w) {
+             int cx = x + A.p1w - PAD - cnt_w;
+             /* small accent pill behind the count → on-accent label */
+-            draw_rounded_rect(s, cx - 6, y + (FEED_ROW_H - 16) / 2,
+-                              cnt_w + 12, 16, 8, FEEDS_DOT);
++            int h=glyph_px(&A.ui,18);
++            draw_rounded_rect(s, cx - PAD/2, y + (FEED_ROW_H - h) / 2,
++                              cnt_w + PAD, h, h/2, FEEDS_DOT);
+             text(FS_DATE, cx, y + (FEED_ROW_H - FS_DATE) / 2, cnt,
+                  THEME_TEXT_ON_ACCENT);
+         }
+@@ -479,11 +472,9 @@ static void render_articles_pane(void)
+         return;
+     }
+     if (f->error[0] && !f->n_items) {
+-        char shown[STR_ERR + 8];
+-        snprintf(shown, sizeof(shown), "! %s", f->error);
+         char e2[STR_ERR + 8];
+-        ellipsize(e2, sizeof(e2), FS_ART, shown, A.p2w - 2 * PAD);
+-        text(FS_ART, x + PAD, ly + PAD, e2, C_RED);
++        ellipsize(e2, sizeof(e2), FS_ART, f->error, A.p2w - 2 * PAD);
++        text(FS_ART, x + PAD, ly + PAD, e2, A.ui.colors.error);
+         draw_fill_rect(s, x + A.p2w, PANE_Y, DIV_W, pane_h(), FEEDS_DIV);
+         return;
+     }
+@@ -505,6 +496,7 @@ static void render_articles_pane(void)
+         feed_item_t *it = &f->items[idx];
+         int y = ly + r * ART_ROW_H;
+ 
++        int active = idx == A.art_sel && focused;
+         if (idx == A.art_sel)
+             draw_fill_rect(s, x, y, A.p2w, ART_ROW_H,
+                            focused ? FEEDS_SEL : FEEDS_SEL_D);
+@@ -512,7 +504,8 @@ static void render_articles_pane(void)
+         int tx = x + PAD;
+         /* unread accent dot */
+         if (!it->read) {
+-            draw_circle_filled(s, tx + 3, y + ART_ROW_H / 2 - 6, 3, FEEDS_DOT);
++            draw_circle_filled(s, tx + 3, y + ART_ROW_H / 2 - 6, 3,
++                               active ? THEME_TEXT_ON_ACCENT : FEEDS_DOT);
+         }
+         tx += 14;
+ 
+@@ -529,7 +522,8 @@ static void render_articles_pane(void)
+             char d2[STR_DATE];
+             ellipsize(d2, sizeof(d2), FS_DATE, it->date,
+                       (x + A.p2w - PAD) - tx);
+-            text(FS_DATE, tx, y + 6 + FS_ART + 2, d2, FEEDS_DIMR);
++            text(FS_DATE, tx, y + 6 + FS_ART + 2, d2,
++                 active ? THEME_TEXT_ON_ACCENT : FEEDS_DIMR);
+         }
+     }
+ 
+@@ -541,9 +535,9 @@ static void render_articles_pane(void)
+         int range = track_h - th;
+         int maxtop = f->n_items - vr;
+         int ty = ly + (maxtop > 0 ? range * A.art_top / maxtop : 0);
+-        draw_fill_rect(s, x + A.p2w - SBAR_W, ly, SBAR_W, track_h, 0x000C121C);
++        draw_fill_rect(s, x + A.p2w - SBAR_W, ly, SBAR_W, track_h, A.ui.colors.recessed);
+         draw_rounded_rect(s, x + A.p2w - SBAR_W + 1, ty, SBAR_W - 2, th, 3,
+-                          FEEDS_DIV);
++                          A.ui.colors.faint);
+     }
+ 
+     draw_fill_rect(s, x + A.p2w, PANE_Y, DIV_W, pane_h(), FEEDS_DIV);
+@@ -653,9 +647,9 @@ static void render_reader_pane(void)
+         if (th < 30) th = 30;
+         int range = track_h - th;
+         int ty = ly + (A.reader_max > 0 ? range * A.reader_scroll / A.reader_max : 0);
+-        draw_fill_rect(s, x + w - SBAR_W, ly, SBAR_W, track_h, 0x000C121C);
++        draw_fill_rect(s, x + w - SBAR_W, ly, SBAR_W, track_h, THEME_SURFACE);
+         draw_rounded_rect(s, x + w - SBAR_W + 1, ty, SBAR_W - 2, th, 3,
+-                          focused ? FEEDS_SEL : FEEDS_DIV);
++                          focused ? A.ui.colors.accent : A.ui.colors.faint);
+         if (A.reader_scroll < A.reader_max) {
+             const char *more = "more ↓";
+             int mw = text_w(FS_DATE, more);
+@@ -671,6 +665,8 @@ static void render(void)
+     A.dirty = 0;
+     surface_t *s = &A.surf;
+ 
++    glyph_ui_begin_glass(&A.ui,s,A.fb_w < WIN_W ? A.fb_w : WIN_W);
++    layout_panes();
+     draw_fill_rect(s, 0, 0, A.fb_w, A.fb_h, FEEDS_BG);
+     render_feeds_pane();
+     render_articles_pane();
+@@ -777,6 +773,8 @@ static void add_begin(void)
+ {
+     if (A.refreshing || A.read_error) return;
+     A.adding = 1;
++    A.ui.focus = URL_FIELD;
++    A.ui.pressed = A.ui.hover = 0;
+     A.add_len = 0;
+     A.add_buf[0] = '\0';
+     A.flash[0] = '\0';
+@@ -785,6 +783,8 @@ static void add_begin(void)
+ static void add_cancel(void)
+ {
+     A.adding = 0;
++    A.ui.focus = A.ui.pressed = A.ui.hover = 0;
++    A.flash[0] = 0;
+     A.add_buf[0] = '\0';
+     A.add_len = 0;
+     A.dirty = 1;
+@@ -792,18 +792,14 @@ static void add_cancel(void)
+ static void add_commit(void)
+ {
+     if (A.add_len == 0) { add_cancel(); return; }
+-    char url[STR_URL];
+-    snprintf(url, sizeof(url), "%s", A.add_buf);
+-    A.adding = 0;
+-    A.add_buf[0] = '\0';
+-    A.add_len = 0;
+-
+-    int rc = feed_db_add(A.db, url);    /* persists on success                */
++    int rc = feed_db_add(A.db, A.add_buf);
+     if (rc < 0) {
+-        snprintf(A.flash, sizeof(A.flash), "could not add feed (full or dupe)");
++        strcpy(A.flash, "Could not add feed. Check the URL.");
++        A.ui.focus = URL_FIELD;
+         A.dirty = 1;
+         return;
+     }
++    add_cancel();
+     /* Select and refresh the newly-added feed (added last). */
+     A.feed_sel = A.db->n_feeds - 1;
+     clamp_feed_scroll();
+@@ -812,12 +808,24 @@ static void add_commit(void)
+ static void add_key(char c)
+ {
+     if (c == KEY_ESC)            { add_cancel(); return; }
+-    if (c == '\r' || c == '\n')  { add_commit(); return; }
++    if (c == KEY_TAB) { glyph_ui_cycle(&A.ui,1); A.dirty=1; return; }
++    if (c == '\r' || c == '\n' || (c == ' ' && A.ui.focus != URL_FIELD)) {
++        if (A.ui.focus == CANCEL_ADD) add_cancel();
++        else add_commit();
++        return;
++    }
++    if (A.ui.focus != URL_FIELD) return;
++    if (c == 21) {
++        A.add_buf[0] = A.flash[0] = A.add_len = 0;
++        A.dirty = 1;
++        return;
++    }
+     if (c == '\b' || c == 0x7f) {
+-        if (A.add_len > 0) { A.add_buf[--A.add_len] = '\0'; A.dirty = 1; }
++        if (A.add_len > 0) { A.add_buf[--A.add_len] = A.flash[0] = '\0'; A.dirty = 1; }
+         return;
+     }
+     if (c >= 0x20 && c < 0x7f && A.add_len < (int)sizeof(A.add_buf) - 1) {
++        A.flash[0] = 0;
+         A.add_buf[A.add_len++] = c;
+         A.add_buf[A.add_len] = '\0';
+         A.dirty = 1;
+@@ -985,10 +993,15 @@ static void handle_key(char c)
+ static void handle_mouse(const lumen_event_t *ev)
+ {
+     int x = ev->mouse.x, y = ev->mouse.y;
+-    if (A.adding) return;
+     int old=A.ui.hover,pressed=A.ui.pressed;
+     int id=glyph_ui_pointer(&A.ui,x,y,ev->mouse.evtype,ev->mouse.buttons);
+     if (old!=A.ui.hover || pressed!=A.ui.pressed) A.dirty=1;
++    if (A.adding) {
++        if (id==CANCEL_ADD) add_cancel();
++        else if (id==SUBSCRIBE) add_commit();
++        else if (id==URL_FIELD) A.ui.focus=URL_FIELD;
++        return;
++    }
+     if (id) { handle_key(id==UPDATE?'r':id==ADD?'a':'d'); return; }
+ 
+     if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
+@@ -1095,8 +1108,6 @@ int main(int argc, char **argv)
+         .buf = (uint32_t *)A.lwin->backbuf,
+         .w = A.fb_w, .h = A.fb_h, .pitch = A.lwin->stride,
+     };
+-    layout_panes();                     /* size the three panes to fb_w        */
+-
+     publish_menu();                     /* top-bar app menu (once per window)   */
+ 
+     font_init();
+diff --git a/lumen-sysmon/src/view.c b/lumen-sysmon/src/view.c
+index 81deed3..3ecaba6 100644
+--- a/lumen-sysmon/src/view.c
++++ b/lumen-sysmon/src/view.c
+@@ -218,10 +218,11 @@ static void footer(int y)
+     button(PREVIOUS,rect(141,y,36,36),"",GLYPH_BACK,GLYPH_SUBTLE,app.first == 0);
+     button(NEXT,rect(185,y,36,36),"",GLYPH_NEXT,GLYPH_SUBTLE,last >= app.count);
+     const char *hint = services ? "Last failure is retained after recovery." :
+-                       data->partial ? "Partial process list" : "Virtual size is not physical RAM.";
+-    if (!services && app.selected >= 0 && !can_end(task(app.selected))) hint = "Process cannot be ended here.";
++                       data->partial ? "Partial process list" : "Virtual size is not RAM.";
++    if (!services && app.selected >= 0 && !can_end(task(app.selected))) hint = "Cannot end this process.";
+     if (services && app.selected >= 0 && *service(app.selected)->failure)
+         hint = service(app.selected)->failure;
++    if (!app.count && *app.query) hint = "Esc clears the filter.";
+     if (app.paused) hint = "Paused · R to refresh once";
+     int edge = services ? w-164 : w-320;
+     text(rect(239,y,edge-249,36),15,*app.message ? app.message : hint,p.muted);

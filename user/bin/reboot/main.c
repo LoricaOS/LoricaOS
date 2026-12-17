@@ -1,13 +1,11 @@
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <stdio.h>
 
 int main(void)
 {
-    long r = syscall(169, 1L);  /* sys_reboot(1) = keyboard reset reboot */
-    if (r < 0) {
-        perror("reboot");
-        return 1;
-    }
-    return 0;
+    /* Reuse the existing PID 1 signal helper, not another PROC_READ
+     * grant or a reset that bypasses session and service shutdown. */
+    execl("/bin/shutdown", "shutdown", "--reboot", (char *)NULL);
+    perror("reboot: /bin/shutdown");
+    return 1;
 }

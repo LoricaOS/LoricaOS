@@ -746,7 +746,7 @@ shell_builtin(char **argv, int argc)
         if (chdir(path)!=0){ perror(path); g_last_exit=1; } else g_last_exit=0;
         return 1;
     }
-    if (!strcmp(c,"exit")) { hist_save(); exit(argv[1]?atoi(argv[1]):g_last_exit); }
+    if (!strcmp(c,"exit")) exit(sh_exit_status(argv[1]?atoi(argv[1]):g_last_exit));
     if (!strcmp(c,".") || !strcmp(c,"source")) {
         if (argv[1]) run_script(argv[1], &argv[2], argc-2>0?argc-2:0);
         else { fprintf(stderr,"source: filename required\n"); g_last_exit=1; }
@@ -1404,7 +1404,8 @@ run_program(const char *text)
     tok_t *saveT=T; int saveNT=NT;
 
     int nt = tokenize(text, toks, MAX_TOKENS, arena, sizeof arena);
-    if (nt < 0) { fprintf(stderr,"stsh: program too large\n"); g_last_exit=2; }
+    if (nt == LEX_NEEDS_BODY) { fprintf(stderr,"stsh: incomplete heredoc\n"); g_last_exit=2; }
+    else if (nt < 0) { fprintf(stderr,"stsh: program too large\n"); g_last_exit=2; }
     else {
         T = toks; NT = nt;
         int i=0;
@@ -1443,36 +1444,35 @@ run_script(const char *path, char **argv_from, int argc_from)
 
 /*
  * sh_incomplete — interactive continuation check: return 1 if buf has an open
- * construct (unbalanced if/for/while/until/case, {, (, quote, or trailing \).
+ * construct (heredoc, if/for/while/until/case, quote, or trailing \).
  */
 int
 sh_incomplete(const char *buf)
 {
-    int depth=0; int sq=0,dq=0; const char *p=buf; char last=0;
-    while (*p) {
-        char c=*p;
-        if (sq){ if(c=='\'')sq=0; p++; continue; }
-        if (dq){ if(c=='"')dq=0; else if(c=='\\'&&p[1])p++; p++; continue; }
-        if (c=='\''){ sq=1; p++; continue; }
-        if (c=='"'){ dq=1; p++; continue; }
-        if (c=='\\' && p[1]=='\n'){ return 1; }
-        p++;
-    }
-    if (sq||dq) return 1;
-    /* trailing backslash */
-    { const char *e=buf+strlen(buf); if(e>buf && e[-1]=='\\') return 1; }
-    /* reserved-word depth (word-boundary scan) */
-    const char *q=buf;
-    while (*q) {
-        while (*q==' '||*q=='\t'||*q=='\n'||*q==';') q++;
-        if (!*q) break;
-        const char *s=q; while (*q && *q!=' '&&*q!='\t'&&*q!='\n'&&*q!=';') q++;
-        int len=(int)(q-s);
-        #define KW(w) (len==(int)strlen(w) && !strncmp(s,w,len))
-        if (KW("if")||KW("for")||KW("while")||KW("until")||KW("case")) depth++;
-        else if (KW("fi")||KW("done")||KW("esac")) { if(depth>0)depth--; }
-        #undef KW
-        (void)last;
+    /* Use exactly the execution lexer's delimiters, ordering and tab
+     * stripping. Quotes and keywords inside a literal body aren't syntax. */
+    tok_t tokens[MAX_TOKENS];
+    char arena[LEX_ARENA*4];
+    int n = tokenize(buf,tokens,MAX_TOKENS,arena,sizeof arena);
+    if (n < 0) return n == LEX_NEEDS_BODY;
+    int depth = 0;
+    for (int i=0; i<n; i++) {
+        if (tokens[i].type == T_DLESS) { i++; continue; }
+        if (tokens[i].type != T_WORD) continue;
+        const char *s = tokens[i].text;
+        char quote = 0;
+        for (const char *p=s; *p; p++) {
+            if (*p=='\\' && quote!='\'') {
+                if (!p[1] || (p[1]=='\n' && !p[2] && i==n-1)) return 1;
+                p++;
+            } else if (quote) {
+                if (*p==quote) quote=0;
+            } else if (*p=='\'' || *p=='"') quote=*p;
+        }
+        if (quote) return 1;
+        if (!strcmp(s,"if") || !strcmp(s,"for") || !strcmp(s,"while") ||
+            !strcmp(s,"until") || !strcmp(s,"case")) depth++;
+        else if (depth && (!strcmp(s,"fi") || !strcmp(s,"done") || !strcmp(s,"esac"))) depth--;
     }
     return depth>0;
 }

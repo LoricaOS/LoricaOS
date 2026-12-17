@@ -1,11 +1,5 @@
 #!/bin/bash
-# build-arm64-userland.sh — Build aarch64-musl user binaries for ARM64 kernel blobs.
-#
-# Phase A4 of the ARM64 port. Produces static ELF binaries at
-#   $REPO/build/blobs-arm64/<name>.bin
-# for each boot-critical user program. The kernel/arch/arm64/Makefile
-# consumes these files via `objcopy -O elf64-littleaarch64 -I binary` to
-# produce _binary_<name>_bin_{start,end} symbols identical to the x86 path.
+# Build the static ARM64 userland for the server and desktop filesystems.
 #
 # Toolchain approach
 # ------------------
@@ -25,7 +19,8 @@
 #   aarch64-elf-objcopy
 #
 # Usage:
-#   bash tools/build-arm64-userland.sh           # build all blobs
+#   bash tools/build-arm64-userland.sh           # build all OS blobs
+#   bash tools/build-arm64-userland.sh sysroot   # refresh just the toolchain
 #   bash tools/build-arm64-userland.sh vigil     # build a specific blob
 #
 # Outputs:
@@ -38,7 +33,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 MUSL_VER="1.2.5"
-MUSL_SRC="$REPO/references/musl-$MUSL_VER"
 MUSL_TAR="$REPO/references/musl-$MUSL_VER.tar.gz"
 SYSROOT="$REPO/build/musl-arm64"
 SYSROOT_USR="$SYSROOT/usr"
@@ -79,30 +73,34 @@ check_toolchain() {
 }
 
 build_musl_sysroot() {
-    # Skip if already built for aarch64.
+    # A cached compiler wrapper may contain another checkout's paths.
     if [ -f "$SYSROOT_USR/lib/libc.a" ] \
        && [ -f "$SYSROOT_USR/lib/crt1.o" ] \
-       && [ -f "$SYSROOT_USR/include/stdio.h" ] \
-       && [ -x "$CC_WRAPPER" ]; then
+       && [ -f "$SYSROOT_USR/include/stdio.h" ]; then
         log "musl sysroot already present at $SYSROOT_USR — skipping build"
         return 0
     fi
 
     log "building aarch64 musl sysroot at $SYSROOT_USR"
 
-    if [ ! -d "$MUSL_SRC" ]; then
-        if [ ! -f "$MUSL_TAR" ]; then
-            log "downloading musl $MUSL_VER"
-            mkdir -p "$REPO/references"
-            curl -L -o "$MUSL_TAR" "https://musl.libc.org/releases/musl-$MUSL_VER.tar.gz"
-        fi
-        log "extracting musl $MUSL_VER"
-        tar -xzf "$MUSL_TAR" -C "$REPO/references/"
+    if [ ! -f "$MUSL_TAR" ]; then
+        log "downloading musl $MUSL_VER"
+        mkdir -p "$REPO/references"
+        curl -fL -o "$MUSL_TAR.tmp" "https://musl.libc.org/releases/musl-$MUSL_VER.tar.gz"
+        mv "$MUSL_TAR.tmp" "$MUSL_TAR"
     fi
+    python3 - "$MUSL_TAR" "$REPO/tools/patch-musl-aegis.py" <<'PY'
+import hashlib, runpy, sys
+with open(sys.argv[1], "rb") as f:
+    if hashlib.sha256(f.read()).hexdigest() != runpy.run_path(sys.argv[2])["TARBALL_SHA256"]:
+        sys.exit("ARM64 musl tarball SHA256 mismatch")
+PY
 
     local build_dir="$REPO/build/musl-arm64-obj"
     rm -rf "$build_dir"
     mkdir -p "$build_dir"
+    tar -xzf "$MUSL_TAR" -C "$build_dir"
+    local MUSL_SRC="$build_dir/musl-$MUSL_VER"
     cd "$build_dir"
 
     log "configuring musl for aarch64 (CC=$CROSS_CC)"
@@ -115,7 +113,7 @@ build_musl_sysroot() {
         CFLAGS="-O2 -ffreestanding -nostdinc"
 
     log "building musl (this takes ~2 minutes)"
-    make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" \
+    "${MAKE:-make}" -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" \
         AR="$CROSS_AR" RANLIB="$CROSS_RANLIB" \
         > "$build_dir/build.log" 2>&1 || {
             echo "musl build failed — tail of $build_dir/build.log:" >&2
@@ -125,17 +123,24 @@ build_musl_sysroot() {
 
     log "installing musl sysroot to $SYSROOT_USR"
     rm -rf "$SYSROOT_USR"
-    make install DESTDIR="$SYSROOT" \
+    "${MAKE:-make}" install DESTDIR="$SYSROOT" \
         AR="$CROSS_AR" RANLIB="$CROSS_RANLIB" \
         >> "$build_dir/build.log" 2>&1
 
-    # Write the compiler wrapper. We use aarch64-elf-gcc (bare-metal) +
+}
+
+write_wrapper() {
+    # Refresh even for a cached sysroot. The selected cross compiler, its
+    # builtin headers, and the absolute location of the tree may change.
+    # We use aarch64-elf-gcc (bare-metal) +
     # musl sysroot to produce a Linux-ABI static binary. The incantation
     # mirrors x86 musl-gcc: strip all default search paths, explicitly
     # link crt1.o/crti.o/libc.a/libgcc/crtn.o in the right order.
     mkdir -p "$(dirname "$CC_WRAPPER")"
-    local libgcc
+    local libgcc builtin
     libgcc="$("$CROSS_CC" -print-libgcc-file-name)"
+    builtin="$("$CROSS_CC" -print-file-name=include)"
+    test -f "$builtin/stdatomic.h" || { echo "Missing GCC builtin headers in $builtin" >&2; exit 1; }
     cat > "$CC_WRAPPER" << WEOF
 #!/bin/bash
 # aarch64-musl-gcc — wrapper over $CROSS_CC + musl sysroot at $SYSROOT_USR.
@@ -162,6 +167,7 @@ done
 base_flags=(
     -nostdinc -nostdlib
     -isystem "\$SYSROOT/include"
+    -isystem "$builtin"
     -fno-stack-protector
     -fno-pie
     -static
@@ -189,18 +195,18 @@ exec "\${cmd[@]}"
 WEOF
     chmod +x "$CC_WRAPPER"
 
-    log "musl sysroot ready: $(file "$SYSROOT_USR/lib/libc.a" 2>/dev/null | head -1)"
+    log "musl sysroot ready: $SYSROOT_USR"
 }
 
 # ── Per-binary builders ──────────────────────────────────────────────────
 
-# Simple single-file musl programs: user/bin/<name>/main.c → blob
+# Explicit single-program builds for the external coreutils tree.
 build_simple() {
     local name="$1"
-    local src="$REPO/user/bin/$name/main.c"
+    local src="${COREUTILS:-$REPO/../coreutils}/src/$name/main.c"
     if [ ! -f "$src" ]; then
-        log "SKIP $name: $src does not exist"
-        return 0
+        log "Missing $src; set COREUTILS to the coreutils source directory"
+        return 1
     fi
     local out="$BLOB_OUT/$name.bin"
     log "building $name ($src → $out)"
@@ -216,9 +222,6 @@ build_libauth() {
     local lib_hdr="$REPO/user/lib/libauth/auth.h"
     local out_dir="$SYSROOT_USR/lib"
     local out_lib="$out_dir/libauth.a"
-    if [ -f "$out_lib" ] && [ "$out_lib" -nt "$lib_src" ]; then
-        return 0
-    fi
     log "building libauth.a"
     local tmp_obj="$REPO/build/musl-arm64-obj/auth.o"
     mkdir -p "$(dirname "$tmp_obj")"
@@ -274,16 +277,15 @@ build_vigil() {
 want="${1:-all}"
 check_toolchain
 build_musl_sysroot
+write_wrapper
 mkdir -p "$BLOB_OUT"
 
 case "$want" in
+    sysroot) exit 0 ;;
     all)
         build_vigil
         build_stsh
         build_login
-        build_simple echo
-        build_simple cat
-        build_simple ls
         ;;
     vigil)  build_vigil ;;
     init)   build_vigil ;;     # init blob = vigil

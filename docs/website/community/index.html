@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LoricaOS — an operating system without a superuser</title>
+  <meta name="description" content="Explore LoricaOS, an experimental open-source operating system built on the Aegis kernel. Boot the desktop in your browser or download a live x86-64 ISO.">
+  <link rel="canonical" href="https://loricaos.org/">
+  <meta property="og:title" content="LoricaOS — No root. Just capabilities.">
+  <meta property="og:description" content="Boot a real x86-64 desktop in your browser. No installation required.">
+  <meta property="og:url" content="https://loricaos.org/">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://loricaos.org/assets/social.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0b1026">
+  <link rel="icon" href="assets/mark.png">
+  <link rel="apple-touch-icon" href="assets/mark.png">
+  <link rel="preload" as="font" type="font/ttf" crossorigin href="assets/LoricaSans-Regular.ttf">
+  <link rel="preload" as="image" href="assets/ridge.webp">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="community.css">
+  <script src="nav.js" defer></script>
+  <script src="community.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="assets/logo.svg" width="160" height="30" alt="LoricaOS"></a>
+      <button class="menu" hidden aria-controls="navigation" aria-expanded="false">Menu</button>
+      <nav id="navigation" aria-label="Main">
+        <a href="#desktop">Desktop</a>
+        <a href="#security">Security</a>
+        <a href="#download">Downloads</a>
+        <a href="https://docs.loricaos.org/" class="external">Docs</a>
+        <a class="source" href="https://github.com/LoricaOS/LoricaOS">
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="19" height="19" fill="currentColor">
+            <path d="M8 .2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.39l-.01-1.49c-2.23.49-2.7-.95-2.7-.95-.36-.93-.89-1.18-.89-1.18-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.23 1.88.88 2.34.67.07-.52.28-.88.51-1.08-1.78-.2-3.65-.89-3.65-3.96 0-.88.31-1.59.83-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82A7.7 7.7 0 0 1 8 4.03c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.52.56.83 1.27.83 2.15 0 3.08-1.88 3.75-3.66 3.95.29.25.54.74.54 1.5l-.01 2.2c0 .22.15.46.55.39A8 8 0 0 0 8 .2Z"/>
+          </svg>GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="intro">
+      <div class="wrap">
+        <a class="release" href="https://github.com/LoricaOS/LoricaOS/releases/tag/v1.6.2">
+          <span class="sun"></span>LoricaOS 1.6.2 <span class="divider"></span> Release notes <span aria-hidden="true">→</span>
+        </a>
+        <h1 id="intro">No root.<br>Just capabilities<span>.</span></h1>
+        <p class="lede">An open-source operating system built from scratch.
+          With the Aegis kernel, each program gets only the permissions it’s explicitly granted.</p>
+        <div class="actions">
+          <a class="button primary" href="try/">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 4a1.5 1.5 0 0 1 2.3-1.25l13 8a1.48 1.48 0 0 1 0 2.5l-13 8A1.5 1.5 0 0 1 5 20Z"/></svg>Try in browser
+          </a>
+          <a class="button" href="#download">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Download ISO
+          </a>
+        </div>
+        <p class="caution">Experimental · x86-64 · Try it in a virtual machine</p>
+      </div>
+      <a class="explore" href="#desktop" aria-label="Explore the desktop">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></svg>
+      </a>
+    </section>
+
+    <section class="wrap section tour" id="desktop" aria-labelledby="tour-title">
+      <div>
+        <p class="eyebrow">Desktop tour · v2 preview</p>
+        <h2 id="tour-title">Meet Lumen.</h2>
+        <p>Explore the desktop in development. The <a href="try/">browser demo</a> and <a href="#download">downloads</a> still run 1.6.2.</p>
+        <div class="picker" role="group" aria-label="Choose a v2 desktop screenshot">
+          <a href="assets/preview-journal.webp" aria-current="true" data-caption="Open a journal from Files and keep the rest of your field notes in view." data-alt="Editor showing Lake journal.txt beside the Field notes folder in Files">
+            <img src="assets/filemanager-icon.png" alt="" width="38" height="38">Files &amp; Editor
+          </a>
+          <a href="assets/preview-apps.webp" data-caption="Browse the app grid or type a name to narrow the results." data-alt="Applications showing a search field and 13 apps above the dock">
+            <img src="assets/applications-icon.png" alt="" width="38" height="38">Applications
+          </a>
+          <a href="assets/preview-appearance.webp" data-caption="Choose a light or dark theme, accent color, window transparency and wallpaper." data-alt="Appearance settings with the light theme and frosted windows selected">
+            <img src="assets/settings-icon.png" alt="" width="38" height="38">Settings
+          </a>
+          <a href="assets/preview-terminal.webp" data-caption="Press Ctrl+Alt+T to drop a terminal over the desktop without switching windows." data-alt="Quick Terminal listing the live user’s home directory and installed apps">
+            <img src="assets/terminal-icon.png" alt="" width="38" height="38">Quick Terminal
+          </a>
+        </div>
+      </div>
+      <figure>
+        <a href="assets/preview-journal.webp" class="screen" data-enlarge>
+          <img src="assets/preview-journal.webp" alt="Editor showing Lake journal.txt beside the Field notes folder in Files" width="1280" height="800" loading="lazy">
+          <span class="zoom" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M15 4h5v5M9 20H4v-5m10-5 6-6M4 20l6-6"/></svg></span>
+        </a>
+        <figcaption aria-live="polite">Open a journal from Files and keep the rest of your field notes in view.</figcaption>
+      </figure>
+    </section>
+
+    <section class="band" id="security" aria-labelledby="security-title">
+      <div class="wrap section">
+        <p class="eyebrow">Security model</p>
+        <h2 id="security-title">A user ID isn’t a permission.</h2>
+        <p class="summary">Even user 0 can’t do everything. Aegis checks a program’s capabilities
+          when it asks to perform a protected operation. Compare these two policies from the live desktop.</p>
+        <div class="policies">
+          <article>
+            <h3><img src="assets/calculator-icon.png" width="50" height="50" alt="">Calculator</h3>
+            <p>It can display a window and do the math. It doesn’t get permission to open a network socket.</p>
+            <pre><span>/etc/aegis/caps.d/calculator</span>
+service</pre>
+          </article>
+          <article>
+            <h3><img src="assets/netman-icon.png" width="50" height="50" alt="">Network Manager</h3>
+            <p>It also needs to work with the network. Its policy explicitly grants the socket capability.</p>
+            <pre><span>/etc/aegis/caps.d/netman</span>
+service <strong>NET_SOCKET</strong></pre>
+          </article>
+        </div>
+        <a class="text-link" href="https://docs.loricaos.org/security-model/">Read about capabilities <span aria-hidden="true">→</span></a>
+      </div>
+    </section>
+
+    <section class="wrap section" id="download" aria-labelledby="download-title">
+      <p class="eyebrow">Community downloads</p>
+      <h2 id="download-title">Get LoricaOS 1.6.2.</h2>
+      <p class="summary">Choose a live x86-64 ISO. Both run in QEMU without a hard disk or network.
+        This is experimental software. Keep it away from important files, secrets and production systems.</p>
+      <div class="downloads">
+        <article>
+          <div class="choice">
+            <div><h3>Desktop</h3><p>Graphical session with native apps. Signs in as <code>live</code>.</p></div>
+            <a class="button primary" href="https://github.com/LoricaOS/LoricaOS/releases/download/v1.6.2/loricaos-desktop-1.6.2.iso" aria-label="Download Desktop ISO, 45.7 MB">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Desktop ISO <span>45.7 MB</span>
+            </a>
+          </div>
+          <details>
+            <summary>Verify and boot the desktop</summary>
+            <p>From the download folder, compare the full SHA-256 with the <a href="https://github.com/LoricaOS/LoricaOS/releases/download/v1.6.2/SHA256SUMS-1.6.2.txt">release checksums</a>. Only boot if they match.</p>
+            <pre><code>shasum -a 256 loricaos-desktop-1.6.2.iso</code></pre>
+            <pre><code>qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 2 -m 1536M \
+  -vga std -nic none -no-reboot -boot order=d -cdrom loricaos-desktop-1.6.2.iso \
+  -object rng-random,id=rng0,filename=/dev/urandom \
+  -device virtio-rng-pci,rng=rng0</code></pre>
+            <p>In the QEMU window, look for About LoricaOS. Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd>, type <code>pwd</code> and press Enter.</p>
+          </details>
+        </article>
+        <article>
+          <div class="choice">
+            <div><h3>Server</h3><p>Text console only. Enter <code>live</code> for both login and password.</p></div>
+            <a class="button primary" href="https://github.com/LoricaOS/LoricaOS/releases/download/v1.6.2/loricaos-server-1.6.2.iso" aria-label="Download Server ISO, 31.0 MB">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Server ISO <span>31.0 MB</span>
+            </a>
+          </div>
+          <details>
+            <summary>Verify and boot the server</summary>
+            <p>From the download folder, compare the full SHA-256 with the <a href="https://github.com/LoricaOS/LoricaOS/releases/download/v1.6.2/SHA256SUMS-1.6.2.txt">release checksums</a>. Only boot if they match.</p>
+            <pre><code>shasum -a 256 loricaos-server-1.6.2.iso</code></pre>
+            <pre><code>qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 2 -m 1536M \
+  -vga std -nic none -no-reboot -boot order=d -cdrom loricaos-server-1.6.2.iso \
+  -object rng-random,id=rng0,filename=/dev/urandom \
+  -device virtio-rng-pci,rng=rng0</code></pre>
+            <p>Sign in at the console in the QEMU window. Type <code>cat /etc/lorica-version</code> and press Enter. Expect <code>1.6.2</code>.</p>
+          </details>
+        </article>
+      </div>
+      <div class="resources">
+        <a href="https://github.com/LoricaOS/LoricaOS/releases/download/v1.6.2/SHA256SUMS-1.6.2.txt">SHA-256 checksums</a>
+        <a href="https://docs.loricaos.org/getting-started/">Getting started</a>
+        <a href="https://github.com/LoricaOS/LoricaOS/releases/tag/v1.6.2">Release notes</a>
+      </div>
+      <p class="note">No package downloads are required. The public package feed is unverified.
+        Some File menu actions may fail. Use a VM rather than installing on physical hardware.</p>
+    </section>
+
+    <section class="band" id="preview" aria-labelledby="preview-title">
+      <div class="wrap section">
+        <p class="eyebrow">In development</p>
+        <h2 id="preview-title">More from the v2 preview.</h2>
+        <p class="summary">These screens are from development builds. There is no supported upgrade from 1.6.2 to this preview.</p>
+        <div class="gallery">
+          <a href="assets/preview-signin.webp" data-enlarge>
+            <img loading="lazy" src="assets/preview-signin.webp" width="1280" height="800" alt="Bastion sign-in panel and clock over a mountain lake">
+            <span>Sign-in</span>
+          </a>
+          <a href="assets/preview-calendar.webp" data-enlarge>
+            <img loading="lazy" src="assets/preview-calendar.webp" width="1280" height="800" alt="Calendar in light mode with a saved note for a sunrise walk">
+            <span>Calendar</span>
+          </a>
+          <a href="assets/preview-monitor.webp" data-enlarge>
+            <img loading="lazy" src="assets/preview-monitor.webp" width="1280" height="800" alt="System Monitor showing memory use, running services and the process list">
+            <span>System Monitor</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap footer">
+    <div><a class="brand" href="#top"><img src="assets/logo.svg" width="144" height="27" alt="LoricaOS"></a>
+      <p>Created by Dylan Hart.</p></div>
+    <nav aria-label="Project">
+      <a href="https://docs.loricaos.org/">Documentation</a>
+      <a href="https://github.com/LoricaOS/Aegis">Aegis kernel</a>
+      <a href="https://github.com/LoricaOS">GitHub</a>
+      <a href="https://loricaos.com/">Enterprise plans</a>
+    </nav>
+  </footer>
+  <dialog aria-labelledby="image-title">
+    <div class="image-head"><span id="image-title"></span><button autofocus type="button">Close</button></div>
+    <img alt="">
+  </dialog>
+</body>
+</html>

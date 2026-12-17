@@ -21,4 +21,9 @@ int install_admin_ready(const char *fixed_target);
 int install_admin_enter(const char *fixed_target, int *argc, char ***argv,
                         const char *admin_pw);
 
+/* Authenticate one separate command, never the GUI caller. Requires a
+ * private-pipe password. Returns a child pid to reap or -1 on setup error. */
+int install_admin_spawn(const char *fixed_target, int argc, char **argv,
+                        const char *admin_pw);
+
 #endif

@@ -1,0 +1,96 @@
+diff --git a/src/settings.h b/src/settings.h
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -24,3 +24,6 @@ enum action {
+     QUIETER, LOUDER, VOLUME, IPCONFIG,
++#ifdef SETTINGS_UPDATE_PREVIEW
++    UPDATES,
++#endif
+     RESULT = 40, NAV = 64, STYLE = 80, GLASS = 90, ACCENT = 100, WALL = 110, SPEED = 120,
+     INTERVAL = 130, SCHEME = 140, FONT = 150, CURSOR = 160, HISTORY = 170
+@@ -59,3 +62,7 @@ typedef struct {
+     enum page page;
+     int dirty, done, confirm, first, keyboard;
++#ifdef SETTINGS_UPDATE_PREVIEW
++    /* Test-only examples, never a live system status or an install action. */
++    int example;
++#endif
+     int matches[PAGE_COUNT], found, choice;
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -75,3 +75,6 @@ static const struct { int page, id; const char *label, *aliases; } links[] = {
+     {ALERTS,BANNERS,"Wi-Fi banners","wifi"},
++#ifdef SETTINGS_UPDATE_PREVIEW
++    {SYSTEM,UPDATES,"Update preview","updates"},
++#endif
+     {SYSTEM,HOST,"Device name","hostname"}
+ };
+@@ -252,4 +255,20 @@ void activate(int id)
+     glyph_ui_t *u = &app.ui;
+     app.dirty = 1;
++#ifdef SETTINGS_UPDATE_PREVIEW
++    if (app.confirm == UPDATES) {
++        if (id == CANCEL) {
++            app.confirm = app.example = u->pressed = u->hover = 0;
++            u->focus = UPDATES;
++            dprintf(2,"[SETTINGS] preview dismissed\n");
++        } else if (id == ACCEPT) {
++            ++app.example;
++            u->pressed = u->hover = 0;
++        }
++        return;
++    }
++    if (!app.confirm && app.page == SYSTEM && id == UPDATES) {
++        confirm(UPDATES); return;
++    }
++#endif
+     if (app.confirm) {
+         int pending = app.confirm;
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -642,4 +642,31 @@ static void modal(void)
+ static void modal(void)
+ {
++#ifdef SETTINGS_UPDATE_PREVIEW
++    if (app.confirm == UPDATES) {
++        static const struct { const char *name, *note; } examples[] = {
++            {"Pending", "An update is available. Nothing has been installed."},
++            {"Staged", "Package files are staged. Verification is still required."},
++            {"Refused", "The boot kernel differs. Roll back the pending packages."},
++            {"Failed", "Verification failed. Keep the previous system."},
++            {"Restart required", "Save your work. The trial has not been confirmed."},
++            {"Completed", "The update was verified after a successful sign-in."}
++        };
++        if (app.example >= (int)(sizeof(examples)/sizeof(examples[0]))) app.example = 0;
++        int i = app.example;
++        draw_blend_rect(ui->surface,0,0,ui->surface->w,ui->surface->h,0x080c1a,146);
++        glyph_ui_begin(ui,&app.surface,ui->width);
++        p = ui->colors;
++        int left = (ui->width-552)/2, y = (ui->height-220)/2;
++        box(rect(left,y,552,220),18,p.canvas);
++        glyph_ui_outline(ui,rect(left,y,552,220),18,1,p.line);
++        text(rect(left+24,y+14,504,30),15,"Update preview   /   Simulation only",p.muted);
++        text(rect(left+24,y+48,504,39),24,examples[i].name,p.ink);
++        text(rect(left+24,y+90,504,36),16,examples[i].note,p.ink);
++        button(CANCEL,rect(left+218,y+153,136,41),"Cancel",GLYPH_NEUTRAL);
++        button(ACCEPT,rect(left+366,y+153,162,41),"Next example",GLYPH_PRIMARY);
++        dprintf(2,"[SETTINGS] simulation: %s\n",examples[i].name);
++        return;
++    }
++#endif
+     const char *title, *notice, *ok = "Apply";
+     switch (app.confirm) {
+@@ -692,5 +719,11 @@ void render(void)
+             button(REFRESH,rect(x+width-92,(top-32)/2,92,32),"Refresh",GLYPH_SUBTLE);
+             action_width = 104;
++#ifdef SETTINGS_UPDATE_PREVIEW
++            if (app.page == SYSTEM) {
++                button(UPDATES,rect(x+width-253,(top-32)/2,150,32),"Update preview",GLYPH_SUBTLE);
++                action_width = 265;
++            }
++#endif
+         }
+         int start = glyph_ui_width(ui,compact ? 28 : 33,pages[app.page].name)+16;
+         if (*app.status) right(rect(x+start,0,width-start-action_width,top),15,app.status,app.error ? p.error : p.muted);

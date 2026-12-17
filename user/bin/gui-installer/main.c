@@ -1,983 +1,671 @@
-/* user/bin/gui-installer/main.c — Glyph-based LoricaOS installer wizard
- *
- * A graphical front-end for libinstall.a.  Maps the framebuffer
- * directly (same pattern as Bastion) and drives a five-screen
- * keyboard-navigable wizard: Welcome → Disk → User → Confirm →
- * Progress.
- *
- * This file owns only the UI. All install logic lives in
- * ../../lib/libinstall/.
- */
+/* LoricaOS Setup. One Lumen client; disk policy and writes live in libinstall.
+ * Drawing only describes controls. Selecting the final action, never painting
+ * the progress page or receiving an arrow key, commits the installation. */
 #define _GNU_SOURCE
+#include "admin_targets.h"
+#include "libinstall.h"
+#include <brand.h>
+#include <controls.h>
+#include <font.h>
+#include <icons.h>
+#include <image_load.h>
+#include <lumen_client.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <signal.h>
 #include <time.h>
-#include <stdint.h>
-#include <sys/syscall.h>
+#include <unistd.h>
 
-#include <glyph.h>
-#include <lumen_client.h>
-#include "font.h"
+enum page { WELCOME, DISK, ACCOUNT, SECURITY, REVIEW, PROGRESS, SUCCESS, FAILURE };
+enum control {
+    NONE, LIVE_PASSWORD, USERNAME, PASSWORD, CONFIRM, ADMIN, ADMIN_CONFIRM, ERASE,
+    ENCRYPT, JOURNAL, SEPARATE, RESCAN, BACK, NEXT, DISK_ROW
+};
+enum { WIDTH = 760, HEIGHT = 436, RAIL = 216, X = RAIL + SP_6, BODY = WIDTH - X - SP_6,
+       FOOT = HEIGHT - 68, VISIBLE_DISKS = 3, UP = 0xf1, DOWN, RIGHT, LEFT };
 
-#include "libinstall.h"
-#include "admin_targets.h"
+static struct {
+    int fd;
+    lumen_window_t *window;
+    surface_t surface;
+    glyph_ui_t form;
+    enum page page;
+    int dirty, authorized;
+    char live_password[INSTALL_PASSWORD_MAX + 1], erase[16];
+    int overflow, invalid;
+    install_target_t disks[INSTALL_MAX_DEVICES];
+    int selected, first, ndisks;
+    install_account_t account;
+    int separate, encrypted;
+    install_progress_t progress;
+    int percent;
+    uint64_t next_progress_ms;
+    char message[160], phase[96], version[32];
+} ui;
+static volatile sig_atomic_t quit;
+static void stop(int sig) { (void)sig; quit = 1; }
 
-#define SYS_REBOOT  169
-
-/* ── Screen enumeration ─────────────────────────────────────────────── */
-
-typedef enum {
-    SCREEN_WELCOME = 1,
-    SCREEN_DISK    = 2,
-    SCREEN_USER    = 3,
-    SCREEN_CONFIRM = 4,
-    SCREEN_PROGRESS = 5,
-} screen_id_t;
-
-/* ── Wizard state ───────────────────────────────────────────────────── */
-
-#define MAX_DISKS 8
-
-typedef struct {
-    /* Lumen window */
-    int            lfd;   /* socket fd from lumen_connect() */
-    lumen_window_t *lwin;
-    uint32_t  *backbuf;  /* == (uint32_t *)lwin->backbuf */
-    int        fb_w, fb_h, pitch_px;
-    surface_t  surf;
-
-    /* Current screen */
-    screen_id_t screen;
-    int         dirty;
-
-    /* Disk selection */
-    install_blkdev_t disks[MAX_DISKS];
-    int              ndisks;
-    int              selected_disk;
-
-    /* Credentials — the single primary user (uid 0; LoricaOS has no root). */
-    char username[64];
-    char user_pw[64];
-    char user_pw_confirm[64];
-    /* Optional SEPARATE admin password for the installed system; blank =
-     * the account password doubles as the elevation credential. */
-    char admin_new_pw[64];
-    char admin_new_confirm[64];
-    int  encrypt_root;
-    char validation_error[128];
-
-    /* Hashes (computed at confirm time). admin_hash stays "" when no
-     * separate admin password was chosen. */
-    char user_hash[256];
-    char admin_hash[256];
-
-    /* Admin authorization (Confirm screen): the LIVE system's admin credential
-     * verified by `login -elevate` so the kernel grants DISK_ADMIN for the raw
-     * disk write. Distinct from the account password being set above. */
-    char admin_pw[64];
-
-    /* Progress (Screen 5) */
-    char progress_label[128];
-    int  progress_value;
-    int  install_done;
-    int  install_failed;
-    char progress_error[256];
-} wizard_state_t;
-
-static wizard_state_t g_st;
-
-/* Set to 1 once the install has been kicked off on Screen 5,
- * so we don't re-run it on redraws. */
-static int s_install_started = 0;
-
-/* Screen 3 focus: five fields, encrypted-root toggle, Next. */
-#define USER_NFIELDS 5
-#define USER_ENCRYPT_FOCUS USER_NFIELDS
-#define USER_NEXT_FOCUS (USER_NFIELDS + 1)
-static int s_user_focus = 0;
-
-/* ── Signal handling ────────────────────────────────────────────────── */
-
-static volatile sig_atomic_t s_term_requested;
-
-static void sigterm_handler(int sig) { (void)sig; s_term_requested = 1; }
-
-/* ── Drawing helpers ────────────────────────────────────────────────── */
-
-static void fill_bg(void)
+static char *field_value(int id, size_t *capacity)
 {
-    draw_fill_rect(&g_st.surf, 0, 0, g_st.fb_w, g_st.fb_h, 0x00202030);
+#define FIELD(key, member) case key: *capacity = sizeof(ui.member); return ui.member
+    switch (id) {
+    FIELD(LIVE_PASSWORD, live_password);
+    FIELD(USERNAME, account.username);
+    FIELD(PASSWORD, account.password);
+    FIELD(CONFIRM, account.confirm);
+    FIELD(ADMIN, account.admin);
+    FIELD(ADMIN_CONFIRM, account.admin_confirm);
+    FIELD(ERASE, erase);
+    default: return NULL;
+    }
+#undef FIELD
 }
 
-static void blit(void)
+static void message(const char *s)
 {
-    lumen_window_present(g_st.lwin);
+    snprintf(ui.message, sizeof(ui.message), "%s", s ? s : "");
+    if (!s) ui.invalid = NONE;
+    ui.dirty = 1;
 }
 
-static void draw_text14(int x, int y, const char *s, uint32_t color)
+static void invalid(int id, const char *text)
 {
-    if (g_font_ui)
-        font_draw_text(&g_st.surf, g_font_ui, 14, x, y, s, color);
-    else
-        draw_text_t(&g_st.surf, x, y, s, color);
+    ui.form.focus = ui.invalid = id;
+    message(text);
 }
 
-static void draw_text18(int x, int y, const char *s, uint32_t color)
+static void page(enum page next, int focus)
 {
-    if (g_font_ui)
-        font_draw_text(&g_st.surf, g_font_ui, 18, x, y, s, color);
-    else
-        draw_text_t(&g_st.surf, x, y, s, color);
+    ui.page = next;
+    ui.form.focus = focus;
+    ui.form.hover = ui.form.pressed = NONE;
+    ui.erase[0] = 0;
+    ui.overflow = NONE;
+    message(NULL);
+    dprintf(2, "[INSTALLER] screen=%d\n", next + 1);
 }
 
-/* ── Forward declarations for each screen's draw function ───────────── */
-
-static void draw_screen_welcome(void);
-static void draw_screen_disk(void);
-static void draw_screen_user(void);
-static void draw_screen_confirm(void);
-static void draw_screen_progress(void);
-
-static void render_current_screen(void)
+static void scan(void)
 {
-    if (!g_st.dirty) return;
-    g_st.dirty = 0;
-
-    switch (g_st.screen) {
-    case SCREEN_WELCOME:  draw_screen_welcome();  break;
-    case SCREEN_DISK:     draw_screen_disk();     break;
-    case SCREEN_USER:     draw_screen_user();     break;
-    case SCREEN_CONFIRM:  draw_screen_confirm();  break;
-    case SCREEN_PROGRESS: draw_screen_progress(); break;
-    }
-    blit();
-}
-
-/* ── Shared chrome (title + status bar) ─────────────────────────────── */
-
-static void draw_chrome(const char *title)
-{
-    fill_bg();
-
-    /* Title bar */
-    draw_fill_rect(&g_st.surf, 0, 0, g_st.fb_w, 48, 0x002A2A3E);
-    draw_text18((g_st.fb_w - (int)strlen(title) * 10) / 2,
-                14, title, 0x00FFFFFF);
-    draw_fill_rect(&g_st.surf, 0, 48, g_st.fb_w, 1, 0x00404060);
-
-    /* Status bar */
-    draw_fill_rect(&g_st.surf, 0, g_st.fb_h - 40,
-                   g_st.fb_w, 40, 0x00181828);
-    draw_fill_rect(&g_st.surf, 0, g_st.fb_h - 41,
-                   g_st.fb_w, 1, 0x00404060);
-    char step[32];
-    snprintf(step, sizeof(step), "Step %d of 5", (int)g_st.screen);
-    draw_text14(20, g_st.fb_h - 26, step, 0x00A0A0B0);
-}
-
-static void draw_button(int x, int y, int w, int h,
-                        const char *label, int highlighted)
-{
-    uint32_t bg = highlighted ? 0x005577DD : 0x003A4A6A;
-    draw_fill_rect(&g_st.surf, x, y, w, h, bg);
-    int tw = (int)strlen(label) * 10;
-    draw_text14(x + (w - tw) / 2, y + (h - 18) / 2,
-                label, 0x00FFFFFF);
-}
-
-/* ── Screen 1: Welcome ──────────────────────────────────────────────── */
-
-static void draw_screen_welcome(void)
-{
-    draw_chrome("LoricaOS Installer");
-
-    int cx = g_st.fb_w / 2;
-    draw_text18(cx - 160, 120, "Welcome to LoricaOS", 0x00FFFFFF);
-
-    draw_text14(cx - 280, 180,
-                "This installer will install LoricaOS to your disk.",
-                0x00C0C0D0);
-    draw_text14(cx - 280, 204,
-                "All data on the target disk will be erased.",
-                0x00C0C0D0);
-    /* Admin authorization. Listing and writing disks requires raw block
-     * access (CAP_KIND_DISK_ADMIN), which the kernel grants only to an
-     * admin-elevated session. Collect the separate admin credential here,
-     * before the disk screen — `login -elevate` verifies it on Enter and
-     * elevates this process, after which disk enumeration works. */
-    draw_text14(cx - 280, 250,
-                "Admin password (to authorize disk access):",
-                0x00C0C0D0);
-    int fx = cx - 280;
-    int fy = 274;
-    int field_w = 440;
-    int field_h = 32;
-    draw_fill_rect(&g_st.surf, fx, fy, field_w, field_h, 0x002A2A3E);
-    draw_rect(&g_st.surf, fx, fy, field_w, field_h, 0x004488CC);
-    {
-        int vlen = (int)strlen(g_st.admin_pw);
-        if (vlen > 0) {
-            char stars[64];
-            int si;
-            for (si = 0; si < vlen && si < 63; si++) stars[si] = '*';
-            stars[si] = '\0';
-            draw_text14(fx + 8, fy + 8, stars, 0x00FFFFFF);
-        }
-    }
-    draw_text14(cx - 280, fy + 50,
-                "Type the admin password, then press Enter.",
-                0x00808090);
-
-    if (g_st.validation_error[0])
-        draw_text14(cx - 280, fy + 78, g_st.validation_error, 0x00FF4444);
-
-    /* Next button (always highlighted — only button on this screen) */
-    draw_button(cx - 50, g_st.fb_h - 120, 100, 40, "Next", 1);
-}
-
-/* ── Screen 2: Disk selection ───────────────────────────────────────── */
-
-static void screen_disk_populate(void)
-{
-    /* Populate disk list from libinstall, skipping ramdisks and
-     * partitions (anything containing 'p' after the base name). */
-    install_blkdev_t raw[MAX_DISKS];
-    int n = install_list_blkdevs(raw, MAX_DISKS);
-    g_st.ndisks = 0;
-    for (int i = 0; i < n && g_st.ndisks < MAX_DISKS; i++) {
-        if (strncmp(raw[i].name, "ramdisk", 7) == 0) continue;
-        if (strchr(raw[i].name, 'p') != NULL) continue;
-        g_st.disks[g_st.ndisks++] = raw[i];
-    }
-    if (g_st.selected_disk < 0 && g_st.ndisks > 0)
-        g_st.selected_disk = 0;
-}
-
-static void draw_screen_disk(void)
-{
-    /* Refresh the disk list each time the screen is entered —
-     * cheap enough and handles live-inserted USB etc. */
-    if (g_st.ndisks == 0)
-        screen_disk_populate();
-
-    draw_chrome("Select target disk");
-
-    int cx = g_st.fb_w / 2;
-    draw_text18(cx - 200, 96, "Select target disk", 0x00FFFFFF);
-    draw_text14(cx - 280, 130,
-                "Use Up/Down to change selection, Enter to confirm.",
-                0x00A0A0B0);
-
-    /* List of disks */
-    int lx = cx - 220;
-    int ly = 170;
-    int lw = 440;
-    int row_h = 32;
-
-    draw_fill_rect(&g_st.surf, lx, ly, lw,
-                   row_h * (g_st.ndisks > 0 ? g_st.ndisks : 1) + 8,
-                   0x00181828);
-
-    if (g_st.ndisks == 0) {
-        draw_text14(lx + 12, ly + 10,
-                    "No suitable disk found.", 0x00FF4444);
-    } else {
-        for (int i = 0; i < g_st.ndisks; i++) {
-            int ry = ly + 4 + i * row_h;
-            if (i == g_st.selected_disk)
-                draw_fill_rect(&g_st.surf, lx + 4, ry - 2,
-                               lw - 8, row_h, 0x004488CC);
-            char line[80];
-            int has_install = install_disk_has_aegis(g_st.disks[i].name);
-            snprintf(line, sizeof(line), "%s  —  %llu MB%s",
-                     g_st.disks[i].name,
-                     (unsigned long long)g_st.disks[i].block_count *
-                         g_st.disks[i].block_size / (1024 * 1024),
-                     has_install ? "  [existing LoricaOS install]" : "");
-            uint32_t color = has_install ? 0x00FFAA40 : 0x00FFFFFF;
-            draw_text14(lx + 12, ry + 8, line, color);
-        }
-    }
-
-    /* Back + Next buttons */
-    draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Back", 0);
-    int next_hl = (g_st.ndisks > 0);
-    draw_button(cx + 60, g_st.fb_h - 120, 100, 40, "Next", next_hl);
-}
-
-/* ── Screen 3: User account ─────────────────────────────────────────── */
-
-typedef struct {
-    const char *label;
-    char       *buf;
-    int         buf_sz;
-    int         masked;
-} user_field_t;
-
-static user_field_t user_fields[5];
-static int user_fields_inited = 0;
-
-static void screen_user_init_fields(void)
-{
-    if (user_fields_inited) return;
-    user_fields[0] = (user_field_t){ "Username",         g_st.username,        sizeof(g_st.username),        0 };
-    user_fields[1] = (user_field_t){ "Password",         g_st.user_pw,         sizeof(g_st.user_pw),         1 };
-    user_fields[2] = (user_field_t){ "Confirm password", g_st.user_pw_confirm, sizeof(g_st.user_pw_confirm), 1 };
-    user_fields[3] = (user_field_t){ "Admin password (blank = account password)",
-                                     g_st.admin_new_pw,      sizeof(g_st.admin_new_pw),      1 };
-    user_fields[4] = (user_field_t){ "Confirm admin password",
-                                     g_st.admin_new_confirm, sizeof(g_st.admin_new_confirm), 1 };
-    user_fields_inited = 1;
-}
-
-static int screen_user_validate(void)
-{
-    g_st.validation_error[0] = '\0';
-    if (g_st.username[0] == '\0') {
-        snprintf(g_st.validation_error, sizeof(g_st.validation_error),
-                 "Username cannot be empty.");
-        return -1;
-    }
-    if (!install_username_valid(g_st.username)) {
-        snprintf(g_st.validation_error, sizeof(g_st.validation_error),
-                 "Username: a-z, 0-9, _ or - (max 31, start a-z/_).");
-        return -1;
-    }
-    if (g_st.user_pw[0] == '\0') {
-        snprintf(g_st.validation_error, sizeof(g_st.validation_error),
-                 "Password cannot be empty.");
-        return -1;
-    }
-    if (strcmp(g_st.user_pw, g_st.user_pw_confirm) != 0) {
-        snprintf(g_st.validation_error, sizeof(g_st.validation_error),
-                 "Passwords do not match.");
-        return -1;
-    }
-    if (g_st.admin_new_pw[0] || g_st.admin_new_confirm[0]) {
-        if (strcmp(g_st.admin_new_pw, g_st.admin_new_confirm) != 0) {
-            snprintf(g_st.validation_error, sizeof(g_st.validation_error),
-                     "Admin passwords do not match.");
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static void draw_screen_user(void)
-{
-    screen_user_init_fields();
-    draw_chrome("User account");
-
-    int cx = g_st.fb_w / 2;
-    draw_text18(cx - 100, 72, "User account", 0x00FFFFFF);
-
-    int fx = cx - 220;
-    int fy = 104;
-    int field_w = 440;
-    int field_h = 32;
-    int gap     = 10;
-
-    for (int i = 0; i < USER_NFIELDS; i++) {
-        int y = fy + i * (field_h + gap + 18);
-        draw_text14(fx, y, user_fields[i].label, 0x00A0A0B0);
-        draw_fill_rect(&g_st.surf, fx, y + 18, field_w, field_h, 0x002A2A3E);
-        if (s_user_focus == i)
-            draw_rect(&g_st.surf, fx, y + 18, field_w, field_h, 0x004488CC);
-
-        const char *val = user_fields[i].buf;
-        int vlen = (int)strlen(val);
-        if (user_fields[i].masked && vlen > 0) {
-            char stars[64];
-            int si;
-            for (si = 0; si < vlen && si < 63; si++) stars[si] = '*';
-            stars[si] = '\0';
-            draw_text14(fx + 8, y + 26, stars, 0x00FFFFFF);
-        } else if (vlen > 0) {
-            draw_text14(fx + 8, y + 26, val, 0x00FFFFFF);
-        }
-    }
-
-    int ey=fy+USER_NFIELDS*(field_h+gap+18);
-    draw_rect(&g_st.surf,fx,ey,18,18,s_user_focus==USER_ENCRYPT_FOCUS?0x004488CC:0x00808090);
-    if(g_st.encrypt_root)draw_text14(fx+3,ey-1,"x",0x00FFFFFF);
-    draw_text14(fx+28,ey,"Encrypt root filesystem (account password at boot)",0x00FFFFFF);
-
-    /* Back + Next buttons */
-    draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Back", 0);
-    draw_button(cx + 60, g_st.fb_h - 120, 100, 40, "Next",
-                (s_user_focus == USER_NEXT_FOCUS));
-
-    /* Validation error message */
-    if (g_st.validation_error[0]) {
-        int tw = (int)strlen(g_st.validation_error) * 8;
-        draw_text14(cx - tw / 2, g_st.fb_h - 160,
-                    g_st.validation_error, 0x00FF4444);
-    }
-}
-
-/* ── Screen 4: Confirm summary ──────────────────────────────────────── */
-
-static void draw_screen_confirm(void)
-{
-    draw_chrome("Ready to install");
-
-    int cx = g_st.fb_w / 2;
-    draw_text18(cx - 120, 96, "Ready to install", 0x00FFFFFF);
-
-    int lx = cx - 220;
-    int y = 150;
-
-    draw_text14(lx, y, "Target disk:", 0x00A0A0B0);
-    {
-        char line[64];
-        if (g_st.selected_disk >= 0 && g_st.selected_disk < g_st.ndisks) {
-            snprintf(line, sizeof(line), "%s  (%llu MB)",
-                     g_st.disks[g_st.selected_disk].name,
-                     (unsigned long long)g_st.disks[g_st.selected_disk]
-                         .block_count *
-                         g_st.disks[g_st.selected_disk].block_size /
-                         (1024 * 1024));
-        } else {
-            snprintf(line, sizeof(line), "(none)");
-        }
-        draw_text14(lx + 180, y, line, 0x00FFFFFF);
-    }
-    y += 30;
-
-    draw_text14(lx, y, "Account (uid 0):", 0x00A0A0B0);
-    draw_text14(lx + 180, y,
-                g_st.username[0] ? g_st.username : "(none)",
-                0x00FFFFFF);
-    y += 30;
-
-    draw_text14(lx, y, "Admin password:", 0x00A0A0B0);
-    draw_text14(lx + 180, y,
-                g_st.admin_new_pw[0] ? "separate" : "same as account",
-                0x00FFFFFF);
-    y += 30;
-    draw_text14(lx,y,"Root filesystem:",0x00A0A0B0);
-    draw_text14(lx+180,y,g_st.encrypt_root?"AES-256-XTS encrypted":"not encrypted",0x00FFFFFF);
-    y += 60;
-
-    /* If the selected disk already has an LoricaOS install, make the
-     * destruction explicit. The user has reported losing systems by
-     * accidentally re-installing without noticing. */
-    int sel = g_st.selected_disk;
-    int existing = (sel >= 0 && sel < g_st.ndisks) &&
-                   install_disk_has_aegis(g_st.disks[sel].name);
-    if (existing) {
-        draw_text14(lx, y,
-                    "WARNING: this disk already contains an LoricaOS install.",
-                    0x00FF6060);
-        y += 22;
-        draw_text14(lx, y,
-                    "Pressing Install will ERASE that system permanently.",
-                    0x00FF6060);
-    } else {
-        draw_text14(lx, y,
-                    "WARNING: all existing data on the target disk will be erased.",
-                    0x00FFAA40);
-    }
-
-    /* Back + Install buttons.  Install is the default focus. */
-    draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Back", 0);
-    draw_button(cx + 60, g_st.fb_h - 120, 100, 40, "Install", 1);
-}
-
-/* ── Progress callbacks (call back into the UI from libinstall) ─────── */
-
-static void prog_on_step(const char *label, void *ctx)
-{
-    (void)ctx;
-    snprintf(g_st.progress_label, sizeof(g_st.progress_label),
-             "%s", label);
-    g_st.progress_value = 0;
-    dprintf(2, "[INSTALLER] step=%s\n", label);
-    /* Repaint immediately so the user sees phase transitions. */
-    g_st.dirty = 1;
-    render_current_screen();
-}
-
-static void prog_on_progress(int pct, void *ctx)
-{
-    (void)ctx;
-    g_st.progress_value = pct;
-    if (pct % 10 == 0 || pct == 100)
-        dprintf(2, "[INSTALLER] progress=%d\n", pct);
-    g_st.dirty = 1;
-    render_current_screen();
-}
-
-static void prog_on_error(const char *msg, void *ctx)
-{
-    (void)ctx;
-    snprintf(g_st.progress_error, sizeof(g_st.progress_error),
-             "%s", msg);
-    dprintf(2, "[INSTALLER] error=%s\n", msg);
-    /* install_run_all returns -1 after calling us, which the caller
-     * below turns into install_failed = 1. */
-}
-
-/* Zero every plaintext password held in the wizard state. The hashes
- * (user_hash/admin_hash) are what the install and later elevation use; the
- * cleartext fields have no reason to outlive the step that consumed them. */
-static void wipe_secrets(void)
-{
-    memset(g_st.user_pw,           0, sizeof(g_st.user_pw));
-    memset(g_st.user_pw_confirm,   0, sizeof(g_st.user_pw_confirm));
-    memset(g_st.admin_new_pw,      0, sizeof(g_st.admin_new_pw));
-    memset(g_st.admin_new_confirm, 0, sizeof(g_st.admin_new_confirm));
-    memset(g_st.admin_pw,          0, sizeof(g_st.admin_pw));
-}
-
-static void run_install(void)
-{
-    if (s_install_started) return;
-    s_install_started = 1;
-
-    /* Hash the account password, and the separate admin password if one was
-     * chosen (otherwise the account hash doubles as the elevation credential). */
-    if (install_hash_password(g_st.user_pw,
-                              g_st.user_hash,
-                              sizeof(g_st.user_hash)) < 0) {
-        snprintf(g_st.progress_error, sizeof(g_st.progress_error),
-                 "failed to hash password");
-        dprintf(2, "[INSTALLER] error=%s\n", g_st.progress_error);
-        g_st.install_failed = 1;
-        wipe_secrets();
-        return;
-    }
-    g_st.admin_hash[0] = '\0';
-    if (g_st.admin_new_pw[0] &&
-        install_hash_password(g_st.admin_new_pw,
-                              g_st.admin_hash,
-                              sizeof(g_st.admin_hash)) < 0) {
-        snprintf(g_st.progress_error, sizeof(g_st.progress_error),
-                 "failed to hash admin password");
-        dprintf(2, "[INSTALLER] error=%s\n", g_st.progress_error);
-        g_st.install_failed = 1;
-        wipe_secrets();
-        return;
-    }
-    /* Keep only the account password until encrypted-root setup consumes it. */
-    memset(g_st.user_pw_confirm,0,sizeof(g_st.user_pw_confirm));
-    memset(g_st.admin_new_pw,0,sizeof(g_st.admin_new_pw));
-    memset(g_st.admin_new_confirm,0,sizeof(g_st.admin_new_confirm));
-    memset(g_st.admin_pw,0,sizeof(g_st.admin_pw));
-
-    install_progress_t p = {
-        .on_step     = prog_on_step,
-        .on_progress = prog_on_progress,
-        .on_error    = prog_on_error,
-        .ctx         = NULL,
-    };
-
-    int rc = install_run_all(
-        g_st.disks[g_st.selected_disk].name,
-        g_st.disks[g_st.selected_disk].block_count,
-        g_st.disks[g_st.selected_disk].block_size,
-        g_st.username,
-        g_st.user_hash,
-        g_st.admin_hash,
-        g_st.encrypt_root ? g_st.user_pw : NULL,
-        &p);
-
-    wipe_secrets();
-
-    if (rc == 0) {
-        g_st.install_done = 1;
-        dprintf(2, "[INSTALLER] done\n");
-    } else {
-        g_st.install_failed = 1;
-    }
-    g_st.dirty = 1;
-}
-
-/* ── Screen 5: Progress ─────────────────────────────────────────────── */
-
-static void draw_screen_progress(void)
-{
-    /* On first draw of Screen 5, run the install synchronously. */
-    if (!s_install_started)
-        run_install();
-
-    const char *title;
-    if (g_st.install_done)        title = "Installation complete";
-    else if (g_st.install_failed) title = "Installation failed";
-    else                          title = "Installing...";
-
-    draw_chrome(title);
-    int cx = g_st.fb_w / 2;
-
-    draw_text18(cx - 160, 96, title, 0x00FFFFFF);
-
-    /* Current phase label */
-    if (g_st.progress_label[0])
-        draw_text14(cx - 280, 150, g_st.progress_label, 0x00C0C0D0);
-
-    /* Progress bar */
-    int bar_x = cx - 240;
-    int bar_y = 184;
-    int bar_w = 480;
-    int bar_h = 24;
-    draw_fill_rect(&g_st.surf, bar_x, bar_y, bar_w, bar_h, 0x00181828);
-    int fill_w = bar_w * g_st.progress_value / 100;
-    if (fill_w > 0)
-        draw_fill_rect(&g_st.surf, bar_x, bar_y, fill_w, bar_h, 0x004488CC);
-    char pct_txt[8];
-    snprintf(pct_txt, sizeof(pct_txt), "%d%%", g_st.progress_value);
-    draw_text14(cx - 16, bar_y + bar_h + 10, pct_txt, 0x00A0A0B0);
-
-    /* Error message (on failure) */
-    if (g_st.install_failed && g_st.progress_error[0]) {
-        draw_text14(cx - 280, 260, "Error:", 0x00FF4444);
-        draw_text14(cx - 280, 284, g_st.progress_error, 0x00FF8888);
-    }
-
-    /* Buttons — only visible once the run has completed. */
-    if (g_st.install_done) {
-        draw_button(cx - 50, g_st.fb_h - 120, 100, 40, "Reboot", 1);
-    } else if (g_st.install_failed) {
-        draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Retry", 0);
-        draw_button(cx + 60,  g_st.fb_h - 120, 100, 40, "Abort", 1);
-    }
-}
-
-/* ── Per-screen key handlers ────────────────────────────────────────── */
-
-static void handle_key_welcome(char c)
-{
-    if (c == '\n' || c == '\r') {
-        /* Back from Disk does not drop authority. Check the kernel again
-         * before tearing down a live window or attempting another reexec. */
-        int ready = install_admin_ready(ADMIN_GUI_INSTALLER_TARGET);
-        if (ready < 0) {
-            dprintf(2, "gui-installer: cannot query administrator authority\n");
-            _exit(1);
-        }
-        if (ready) {
-            memset(g_st.admin_pw, 0, sizeof(g_st.admin_pw));
-            g_st.screen = SCREEN_DISK;
-            g_st.dirty = 1;
-            dprintf(2, "[INSTALLER] screen=2\n");
-            return;
-        }
-        /* Reexec through trusted login before disk selection, retaining no
-         * old compositor IPC state. The password travels only on a private FD.
-         * Failure terminates; no caller-controlled marker authorizes a retry. */
-        lumen_window_destroy(g_st.lwin);
-        close(g_st.lfd);
-        char *args[] = { "gui-installer", NULL };
-        char **av = args;
-        int ac = 1;
-        int rc = install_admin_enter(ADMIN_GUI_INSTALLER_TARGET, &ac, &av, g_st.admin_pw);
-        memset(g_st.admin_pw, 0, sizeof(g_st.admin_pw));
-        dprintf(2, "gui-installer: administrator reexec failed (%d)\n", rc);
-        _exit(1);
-    }
-    /* Edit the admin-password field. */
-    int len = (int)strlen(g_st.admin_pw);
-    if (c == '\b' || c == 127) {
-        if (len > 0) {
-            g_st.admin_pw[len - 1] = '\0';
-            g_st.dirty = 1;
-        }
-        return;
-    }
-    if (c >= ' ' && c < 127 && len < (int)sizeof(g_st.admin_pw) - 1) {
-        g_st.admin_pw[len]     = c;
-        g_st.admin_pw[len + 1] = '\0';
-        g_st.dirty = 1;
-    }
-}
-
-static void handle_key_disk(char c)
-{
-    /* Arrow keys arrive as 3-byte ANSI escape sequences from stsh's
-     * cooked mode passthrough (ESC [ A/B). Our TTY is in raw mode so
-     * we'll see all three bytes. Parse a simple state machine. */
-    static int arrow_state = 0;
-    if (arrow_state == 1) {
-        arrow_state = (c == '[') ? 2 : 0;
-        return;
-    }
-    if (arrow_state == 2) {
-        if (c == 'A' && g_st.selected_disk > 0) {
-            g_st.selected_disk--;
-            g_st.dirty = 1;
-        } else if (c == 'B' && g_st.selected_disk < g_st.ndisks - 1) {
-            g_st.selected_disk++;
-            g_st.dirty = 1;
-        }
-        arrow_state = 0;
-        return;
-    }
-    if (c == 27) {
-        /* Might be start of arrow or standalone Escape.
-         * Defer the decision one byte. */
-        arrow_state = 1;
-        return;
-    }
-    if (c == '\n' || c == '\r') {
-        if (g_st.ndisks > 0 && g_st.selected_disk >= 0) {
-            g_st.screen = SCREEN_USER;
-            dprintf(2, "[INSTALLER] screen=3\n");
-            g_st.dirty = 1;
+    const char *error;
+    page(DISK, RESCAN);
+    ui.selected = -1;
+    ui.first = 0;
+    ui.ndisks = install_targets(ui.disks, &error);
+    if (error) message(error);
+    for (int i = 0; i < ui.ndisks; ++i) {
+        if (!ui.disks[i].unavailable) {
+            ui.selected = i;
+            ui.form.focus = DISK_ROW + i;
+            ui.first = i / VISIBLE_DISKS * VISIBLE_DISKS;
+            break;
         }
     }
 }
 
-static void handle_key_user(char c)
+static void authorize(void)
 {
-    screen_user_init_fields();
-
-    if (c == '\t') {
-        /* Tab cycles focus over the fields then the Next button. */
-        s_user_focus = (s_user_focus + 1) % (USER_NFIELDS + 2);
-        g_st.dirty = 1;
-        return;
-    }
-    if (c == '\n' || c == '\r') {
-        if (s_user_focus < USER_NFIELDS) {
-            s_user_focus++;
-            g_st.dirty = 1;
-            return;
-        }
-        if(s_user_focus==USER_ENCRYPT_FOCUS){g_st.encrypt_root=!g_st.encrypt_root;s_user_focus=USER_NEXT_FOCUS;g_st.dirty=1;return;}
-        /* Focus was on Next — validate and advance. */
-        if (screen_user_validate() == 0) {
-            g_st.validation_error[0] = '\0';
-            g_st.screen = SCREEN_CONFIRM;
-            dprintf(2, "[INSTALLER] screen=4\n");
-        }
-        g_st.dirty = 1;
-        return;
-    }
-    if(s_user_focus==USER_ENCRYPT_FOCUS&&c==' '){g_st.encrypt_root=!g_st.encrypt_root;g_st.dirty=1;return;}
-    if (s_user_focus >= USER_NFIELDS) return;
-
-    user_field_t *f = &user_fields[s_user_focus];
-    int len = (int)strlen(f->buf);
-    if (c == '\b' || c == 127) {
-        if (len > 0) {
-            f->buf[len - 1] = '\0';
-            g_st.dirty = 1;
-        }
-        return;
-    }
-    if (c >= ' ' && c < 127 && len < f->buf_sz - 1) {
-        f->buf[len]     = c;
-        f->buf[len + 1] = '\0';
-        g_st.dirty = 1;
-    }
-}
-
-static void handle_key_confirm(char c)
-{
-    if (c == '\n' || c == '\r') {
-        g_st.screen = SCREEN_PROGRESS;
-        dprintf(2, "[INSTALLER] screen=5\n");
-        g_st.dirty = 1;
-    }
-}
-
-static void handle_key_progress(char c)
-{
-    if (!g_st.install_done && !g_st.install_failed)
-        return;  /* install still running, ignore keys */
-
-    if (c == '\n' || c == '\r') {
-        if (g_st.install_done) {
-            /* Reboot — sys_reboot(1) matches Lumen's menu behavior. */
-            syscall(SYS_REBOOT, 1L);
-            /* If reboot fails, fall through. */
-            _exit(0);
-        } else if (g_st.install_failed) {
-            /* Retry: reset state and go back to the confirm screen. */
-            s_install_started = 0;
-            g_st.install_failed = 0;
-            g_st.progress_value = 0;
-            g_st.progress_label[0] = '\0';
-            g_st.progress_error[0] = '\0';
-            g_st.screen = SCREEN_CONFIRM;
-            dprintf(2, "[INSTALLER] screen=4\n");
-            g_st.dirty = 1;
-        }
-    } else if (c == 27) {
-        /* Escape on failure = Abort */
-        if (g_st.install_failed)
-            _exit(1);
-    }
-}
-
-static void handle_back(void);
-
-/* Synthetic arrow-key codes from Lumen's CSI translator (lumen/main.c).
- * The proxy on_key callback delivers one byte per key event, so multi-
- * byte CSI sequences (ESC [ A/B/C/D) get folded into these high-range
- * codes that don't collide with ASCII / UTF-8. */
-#define KEY_ARROW_UP    ((char)0xF1)
-#define KEY_ARROW_DOWN  ((char)0xF2)
-#define KEY_ARROW_RIGHT ((char)0xF3)
-#define KEY_ARROW_LEFT  ((char)0xF4)
-
-static void handle_key(char c)
-{
-    if (c == '\x1b' || c == KEY_ARROW_LEFT) { handle_back(); return; }
-    if (c == KEY_ARROW_RIGHT) { handle_key('\r'); return; }
-    switch (g_st.screen) {
-    case SCREEN_WELCOME:  handle_key_welcome(c);  break;
-    case SCREEN_DISK:     handle_key_disk(c);     break;
-    case SCREEN_USER:     handle_key_user(c);     break;
-    case SCREEN_CONFIRM:  handle_key_confirm(c);  break;
-    case SCREEN_PROGRESS: handle_key_progress(c); break;
-    }
-}
-
-/* Per-screen Back action. Welcome has no previous screen (no-op);
- * Disk/User/Confirm step backwards through the wizard; Progress
- * piggybacks on the Retry path that handle_key_progress already
- * implements (only meaningful after install_failed). */
-static void handle_back(void)
-{
-    switch (g_st.screen) {
-    case SCREEN_WELCOME:
-        break;
-    case SCREEN_DISK:
-        g_st.screen = SCREEN_WELCOME;
-        dprintf(2, "[INSTALLER] screen=1\n");
-        g_st.dirty = 1;
-        break;
-    case SCREEN_USER:
-        g_st.validation_error[0] = '\0';
-        g_st.screen = SCREEN_DISK;
-        dprintf(2, "[INSTALLER] screen=2\n");
-        g_st.dirty = 1;
-        break;
-    case SCREEN_CONFIRM:
-        g_st.screen = SCREEN_USER;
-        dprintf(2, "[INSTALLER] screen=3\n");
-        g_st.dirty = 1;
-        break;
-    case SCREEN_PROGRESS:
-        /* The left button is "Retry" while the install is failed —
-         * reuse handle_key_progress's existing Enter-to-retry path. */
-        if (g_st.install_failed)
-            handle_key_progress('\r');
-        break;
-    }
-}
-
-/* Mouse click handling. Buttons are drawn at fixed positions
- * (see draw_screen_*): width 100, height 40, y = fb_h - 120.
- * The "advance" button is either centered (Welcome, Reboot) at
- * (cx - 50, y) or on the right (Disk, User, Confirm, Abort) at
- * (cx + 60, y). The "Back" / "Retry" button is on the left at
- * (cx - 160, y) for Disk/User/Confirm/Progress-failed. */
-static void handle_mouse_click(int x, int y)
-{
-    int cx     = g_st.fb_w / 2;
-    if(g_st.screen==SCREEN_USER){
-        int ey=104+USER_NFIELDS*(32+10+18),fx=cx-220;
-        if(x>=fx&&x<fx+440&&y>=ey-4&&y<ey+24){g_st.encrypt_root=!g_st.encrypt_root;g_st.dirty=1;return;}
-    }
-    int btn_y  = g_st.fb_h - 120;
-    int btn_h  = 40;
-    int btn_w  = 100;
-    if (y < btn_y || y >= btn_y + btn_h) return;
-    int left_x0   = cx - 160;
-    int center_x0 = cx - 50;
-    int right_x0  = cx + 60;
-    if ((x >= center_x0 && x < center_x0 + btn_w) ||
-        (x >= right_x0  && x < right_x0  + btn_w))
-        handle_key('\r');
-    else if (x >= left_x0 && x < left_x0 + btn_w)
-        handle_back();
-}
-
-/* ── Main ───────────────────────────────────────────────────────────── */
-
-int
-main(int argc, char **argv)
-{
+    /* A trip back from disk selection does not revoke authority. Never
+     * trust the navigation state or argv as proof of authorization. */
     int ready = install_admin_ready(ADMIN_GUI_INSTALLER_TARGET);
     if (ready < 0) {
-        dprintf(2, "gui-installer: cannot query administrator authority\n");
-        return 1;
+        install_wipe(ui.live_password, sizeof(ui.live_password));
+        message("Cannot verify disk access. Close Setup and try again.");
+        return;
     }
-    if (argc > 1 && !strcmp(argv[1], "--admin-ready")) {
-        if (install_admin_enter(ADMIN_GUI_INSTALLER_TARGET, &argc, &argv, NULL) != 0) {
-            dprintf(2, "gui-installer: administrator authorization failed\n");
-            return 1;
+    if (ready) {
+        install_wipe(ui.live_password, sizeof(ui.live_password));
+        ui.authorized = 1;
+        scan();
+        return;
+    }
+    ui.authorized = 0;
+    if (!ui.live_password[0]) {
+        invalid(LIVE_PASSWORD, "Enter the live administrator password.");
+        return;
+    }
+    /* Trusted login consumes the secret over a private FD. On success it
+     * reexecs this program with a clean environment, in the same process. */
+    lumen_window_destroy(ui.window);
+    close(ui.fd);
+    char *args[] = { "gui-installer", NULL }, **argv = args;
+    int argc = 1;
+    install_admin_enter(ADMIN_GUI_INSTALLER_TARGET, &argc, &argv, ui.live_password);
+    install_wipe(ui.live_password, sizeof(ui.live_password));
+    _exit(1);
+}
+
+static void back(void)
+{
+    switch (ui.page) {
+    case WELCOME: case SUCCESS: case FAILURE: quit = 1; break;
+    case DISK: page(WELCOME, NEXT); break;
+    case ACCOUNT:
+        install_wipe(&ui.account, sizeof(ui.account));
+        ui.account.encrypted = 1;
+        ui.separate = 0;
+        scan();
+        break;
+    case SECURITY:
+        install_wipe(ui.account.admin, sizeof(ui.account.admin));
+        install_wipe(ui.account.admin_confirm, sizeof(ui.account.admin_confirm));
+        page(ACCOUNT, USERNAME);
+        break;
+    case REVIEW: page(SECURITY, NEXT); break;
+    case PROGRESS: break;
+    }
+}
+
+static void text(int x, int y, int w, int size, const char *s, uint32_t ink)
+{
+    glyph_ui_text(&ui.form, (glyph_rect_t){x,y,w,size+4}, size, GLYPH_LEFT, s, ink);
+}
+
+/* Cache only the visible wallpaper strip, at the actual display scale. */
+static void rail(void)
+{
+    static const char *const names[] = { "Welcome", "Storage", "Account",
+                                         "Security", "Review", "Installation" };
+    glyph_ui_t *u = &ui.form;
+    surface_t *s = &ui.surface;
+    int width = glyph_px(u, RAIL);
+    static surface_t tile;
+    static int branded, light;
+    if (tile.w != width || tile.h != s->h || light != glyph_theme_light()) {
+        free(tile.buf);
+        light = glyph_theme_light();
+        branded = 0;
+        tile = (surface_t){malloc((size_t)width * s->h * 4), width, s->h, width};
+        if (tile.buf) {
+            draw_gradient_v(&tile, 0, 0, width, tile.h, 0x303567, 0x0c1426);
+            glyph_pixbuf_t picture;
+            if (!glyph_pixbuf_load_file(glyph_theme_wallpaper_path(0, light), &picture)) {
+                int64_t w = (int64_t)picture.w * tile.h / picture.h;
+                if (w >= width && w <= 8192)
+                    draw_blit_scaled(&tile, -(w-width)*3/4, 0, w, tile.h,
+                                     picture.px, picture.w, picture.h);
+                glyph_pixbuf_free(&picture);
+            }
+            draw_blend_rect(&tile, 0, 0, width, tile.h, 0x0a1230, light ? 177 : 133);
+            branded = glyph_draw_wordmark(&tile, "/usr/share/logo.raw", glyph_px(u, 23),
+                                          glyph_px(u, 30), glyph_px(u, 160));
         }
     }
-
-    /* Connect to Lumen compositor (retries on ECONNREFUSED). */
-    g_st.lfd = lumen_connect_retry();
-    if (g_st.lfd < 0) {
-        dprintf(2, "gui-installer: lumen_connect failed (%d)\n", g_st.lfd);
-        return 1;
+    if (tile.buf) draw_blit(s, 0, 0, tile.buf, tile.w, tile.h);
+    else draw_fill_rect(s, 0, 0, width, s->h, 0x171932);
+    if (!branded) {
+        glyph_icon_draw(s, "LoricaOS", "LoricaOS", glyph_px(u, 23), glyph_px(u, 25), glyph_px(u, 40));
+        text(72, 30, 136, 25, "LoricaOS", 0xffffff);
     }
-    g_st.lwin = lumen_window_create(g_st.lfd, "Install LoricaOS", 800, 600);
-    if (!g_st.lwin) {
-        dprintf(2, "gui-installer: lumen_window_create failed\n");
-        return 1;
+    int current = ui.page < PROGRESS ? ui.page : PROGRESS;
+    for (int i = 0; i <= PROGRESS; ++i) {
+        int cy = 110 + i * 45;
+        int past = i < current || ui.page == SUCCESS;
+        int active = i == current;
+        if (active) {
+            glyph_rect_t a = glyph_pixels(u, (glyph_rect_t){14,cy-19,RAIL-28,38});
+            draw_blend_rounded_rect(s, a.x,a.y,a.w,a.h,glyph_px(u,R_MD),0xffffff,44);
+        }
+        if (i != PROGRESS)
+            glyph_ui_box(u, (glyph_rect_t){41,cy+14,1,17}, 0, past ? 0x86e5d6 : 0x8a8eaa);
+        glyph_rect_t dot = {30,cy-11,22,22};
+        if (past || active) glyph_ui_box(u, dot, 11, past ? 0x97f1de : 0xffffff);
+        else glyph_ui_outline(u, dot, 11, 1, 0xc0c5df);
+        if (past) glyph_ui_symbol(u, (glyph_rect_t){33,cy-8,16,16}, GLYPH_CHECK, 0x123846);
+        else {
+            char number[] = { '1' + i, 0 };
+            glyph_ui_text(u, dot, GLYPH_SMALL, GLYPH_CENTER, number, active ? 0x151934 : 0xffffff);
+        }
+        text(65, cy-11, 132, 18, names[i], active ? 0xffffff : 0xe1e4ff);
     }
-    g_st.backbuf  = (uint32_t *)g_st.lwin->backbuf;
-    g_st.fb_w     = g_st.lwin->w;
-    g_st.fb_h     = g_st.lwin->h;
-    g_st.pitch_px = g_st.lwin->stride;
-    g_st.surf = (surface_t){
-        .buf   = g_st.backbuf,
-        .w     = g_st.fb_w,
-        .h     = g_st.fb_h,
-        .pitch = g_st.pitch_px,
-    };
+    text(29, HEIGHT-43, RAIL-45, GLYPH_SMALL, ui.version, 0xc5cbe6);
+}
 
-    /* Fonts */
+static void heading(const char *title, const char *subtitle)
+{
+    text(X, 21, BODY, GLYPH_HEADING, title, ui.form.colors.ink);
+    text(X, 65, BODY, GLYPH_BODY, subtitle, ui.form.colors.muted);
+}
+
+static void field(int id, int x, int y, int width, const char *label, const char *hint)
+{
+    size_t cap;
+    int flags = (id == USERNAME || id == ERASE) ? 0 : GLYPH_SECRET;
+    if (ui.invalid == id) flags |= GLYPH_INVALID;
+    text(x, y, width, GLYPH_BODY, label, ui.form.colors.ink);
+    glyph_ui_field(&ui.form, id, (glyph_rect_t){x,y+26,width,40}, flags, field_value(id,&cap), hint,
+                   id == USERNAME ? GLYPH_USER : id == ERASE ? GLYPH_DISK : GLYPH_LOCK);
+}
+
+static void storage(void)
+{
+    glyph_ui_t *u = &ui.form;
+    glyph_colors_t p = u->colors;
+    heading("Choose a disk", "Setup uses the entire disk. Nothing is written until you confirm.");
+    for (int i = ui.first; i < ui.ndisks && i < ui.first + VISIBLE_DISKS; ++i) {
+        int y = 104 + 60 * (i - ui.first);
+        const install_target_t *t = &ui.disks[i];
+        int selected = i == ui.selected;
+        glyph_rect_t row = {X,y,BODY,52};
+        glyph_widget_state_t state = glyph_ui_add(u, DISK_ROW+i, row, t->unavailable ? GLYPH_DISABLED : 0);
+        glyph_ui_box(u, row, R_MD, selected ? p.tint : state == GLYPH_WS_HOVER ? THEME_HOVER : p.raised);
+        if (selected) glyph_ui_outline(u, row, R_MD, u->focus == DISK_ROW+i ? 2 : 1, p.accent);
+        glyph_ui_symbol(u, (glyph_rect_t){X+14,y,26,52}, GLYPH_DISK, selected ? p.accent : p.muted);
+        text(X+54, y+4, BODY-170, GLYPH_BODY, t->disk.name, p.ink);
+        text(X+54, y+26, BODY-148, GLYPH_SMALL, t->unavailable ? t->unavailable :
+             t->existing ? "Existing LoricaOS installation" :
+             t->disk.block_size == 4096 ? "4 KiB sectors" : "512-byte sectors",
+             t->unavailable || t->existing ? THEME_WARN : p.muted);
+        char size[32];
+        install_size(size, sizeof(size), t->disk.block_count * t->disk.block_size);
+        glyph_ui_text(u, (glyph_rect_t){X+BODY-116,y,100,52}, GLYPH_BODY, GLYPH_RIGHT, size, p.ink);
+    }
+    if (ui.ndisks <= 0) {
+        glyph_ui_symbol(u, (glyph_rect_t){X,140,48,48}, GLYPH_DISK, p.muted);
+        text(X+64, 139, BODY-64, 21, "No disk available", p.ink);
+        text(X+64, 169, BODY-64, GLYPH_BODY, "Check the connection and rescan.", p.muted);
+    }
+    glyph_ui_button(u, RESCAN, (glyph_rect_t){X,291,100,36}, GLYPH_NEUTRAL, 0,
+                    "Rescan", GLYPH_BODY, GLYPH_NONE);
+    if (ui.ndisks > VISIBLE_DISKS) {
+        char range[64];
+        int last = ui.first + VISIBLE_DISKS;
+        snprintf(range, sizeof(range), "%d–%d of %d   /   Scroll for more", ui.first+1,
+                 last > ui.ndisks ? ui.ndisks : last, ui.ndisks);
+        text(X+120, 299, BODY-120, GLYPH_SMALL, range, p.muted);
+    }
+}
+
+static void row(int y, const char *label, const char *value)
+{
+    text(X, y, 146, 16, label, ui.form.colors.muted);
+    text(X+148, y, BODY-148, 16, value, ui.form.colors.ink);
+}
+
+static void review(void)
+{
+    const install_target_t *t = &ui.disks[ui.selected];
+    char size[32], disk[96], label[96];
+    install_size(size, sizeof(size), t->disk.block_count * t->disk.block_size);
+    snprintf(disk, sizeof(disk), "%s  /  %s%s", t->disk.name, size,
+             t->existing ? "  /  Existing LoricaOS" : "");
+    heading("Review installation", "Check the destination carefully. Installed systems require UEFI.");
+    row(94, "Erase entire disk", disk);
+    row(118, "Partition layout", ui.account.journaled ?
+        "GPT   /   8 MiB EFI   /   ext3 up to 2 TiB" :
+        "GPT   /   8 MiB EFI   /   ext2 up to 2 TiB");
+    row(142, "Extra space", "Space beyond the filesystem limit is unused.");
+    row(166, "Account", ui.account.username);
+    row(190, "Admin password", ui.separate ? "Separate password" : "Same as initial login");
+    row(214, "Disk unlock", ui.account.encrypted ? "Keep the original account password." : "Off   /   Not encrypted");
+    text(X, 245, BODY, GLYPH_BODY, "All data on this disk will be lost. This cannot be undone.", ui.form.colors.error);
+    snprintf(label, sizeof(label), "Type %s to confirm erasure", t->disk.name);
+    field(ERASE, X, 274, BODY, label, "");
+}
+
+static void render(void)
+{
+    if (!ui.dirty) return;
+    ui.dirty = 0;
+    glyph_ui_t *u = &ui.form;
+    glyph_ui_begin_glass(u, &ui.surface, WIDTH);
+    glyph_colors_t p = u->colors;
+    glyph_ui_box(u, (glyph_rect_t){0,0,WIDTH,HEIGHT}, 0, p.canvas);
+    rail();
+    const char *previous = "Back", *next = "Continue";
+    int enabled = 1;
+    switch (ui.page) {
+    case WELCOME:
+        heading("Install LoricaOS", "Set up a new system on a UEFI computer.");
+        glyph_ui_box(u, (glyph_rect_t){X,112,BODY,80}, R_LG, p.tint);
+        glyph_ui_symbol(u, (glyph_rect_t){X+18,112,34,80}, GLYPH_LOCK, p.accent);
+        text(X+70, 127, BODY-80, 20, "Administrator access", p.ink);
+        text(X+70, 156, BODY-80, 16, "Required to list disks and install the system.", p.muted);
+        if (ui.authorized) text(X, 220, BODY, GLYPH_BODY, "Disk access authorized.", p.ink);
+        else {
+            field(LIVE_PASSWORD, X, 218, BODY, "Live administrator password", "Enter password");
+            text(X, 295, BODY, 16, "The default live ISO password is administrator.", p.muted);
+            next = "Authorize";
+        }
+        previous = "Cancel";
+        break;
+    case DISK:
+        storage();
+        enabled = ui.selected >= 0;
+        break;
+    case ACCOUNT:
+        heading("Create your account", "Use this account to sign in after installation.");
+        field(USERNAME, X, 102, BODY, "Username", "Lowercase letters, numbers, _ or -");
+        field(PASSWORD, X, 185, BODY, "Account password", "Choose a password");
+        field(CONFIRM, X, 268, BODY, "Confirm password", "Enter it again");
+        break;
+    case SECURITY:
+        heading("Protect your system", "Choose how to unlock the disk and approve admin actions.");
+        glyph_ui_switch(u, ENCRYPT, (glyph_rect_t){X,90,BODY,36},
+                        "Encrypt the system partition", ui.account.encrypted);
+        text(X, 129, BODY, 16, ui.account.encrypted ? "Keep your original login password to unlock at boot." :
+             "Files on this disk will not be encrypted.", ui.account.encrypted ? p.muted : THEME_WARN);
+        glyph_ui_switch(u, JOURNAL, (glyph_rect_t){X,157,BODY,36},
+                        "Use an ext3 journal (experimental)",ui.account.journaled);
+        text(X,196,BODY,16,ui.account.journaled ?
+             "Recover interrupted writes at boot. Uses 4 MiB." :
+             "Default: ext2, without a journal.",p.muted);
+        glyph_ui_switch(u, SEPARATE, (glyph_rect_t){X,226,BODY,36},
+                        "Use a separate admin password", ui.separate);
+        if (ui.separate) {
+            field(ADMIN, X, 267, BODY/2-8, "Admin password", "");
+            field(ADMIN_CONFIRM, X+BODY/2+8, 267, BODY/2-8, "Confirm admin password", "");
+        } else text(X, 266, BODY, GLYPH_BODY, "Your account password will also authorize admin actions.", p.muted);
+        next = "Review";
+        break;
+    case REVIEW:
+        review();
+        enabled = !ui.overflow && install_confirmed(&ui.disks[ui.selected], ui.erase);
+        next = "Erase and install";
+        break;
+    case PROGRESS: {
+        heading("Installing LoricaOS", "Keep this computer powered on until Setup finishes.");
+        char pct[12];
+        snprintf(pct, sizeof(pct), "%d%%", ui.percent);
+        text(X, 190, BODY-60, GLYPH_LABEL, ui.phase, p.ink);
+        glyph_ui_text(u, (glyph_rect_t){X+BODY-60,190,60,23}, GLYPH_BODY, GLYPH_RIGHT, pct, p.ink);
+        glyph_ui_progress(u, (glyph_rect_t){X,231,BODY,8}, ui.percent);
+        text(X, 253, BODY, 16, "Progress for this step", p.muted);
+        next = previous = NULL;
+        break;
+    }
+    case SUCCESS: {
+        char size[32];
+        install_size(size, sizeof(size), ui.progress.filesystem_bytes);
+        heading("Installation complete", "Your system files and UEFI boot files have been verified.");
+        glyph_ui_symbol(u, (glyph_rect_t){X,115,52,52}, GLYPH_CHECK, THEME_OK);
+        row(195, "Installed on", ui.disks[ui.selected].disk.name);
+        row(225, "Filesystem size", size);
+        text(X, 274, BODY, GLYPH_BODY, "Remove the live media and start from the installed disk.", p.ink);
+        if (ui.encrypted)
+            text(X, 304, BODY, 16, "Use your original account password to unlock the disk at boot.", p.muted);
+        previous = "Close";
+        next = "Restart";
+        break;
+    }
+    case FAILURE:
+        heading("Installation stopped", ui.progress.writes_started ?
+                "The disk may be incomplete. Do not boot from it." : "No disk was changed.");
+        text(X, 142, BODY, GLYPH_LABEL, ui.phase, p.ink);
+        text(X, 195, BODY, GLYPH_BODY, "Check the disk and media, then start over to retry.", p.muted);
+        previous = "Close";
+        next = "Start over";
+        break;
+    }
+    if (ui.message[0]) {
+        glyph_ui_symbol(u, (glyph_rect_t){X,343,17,20}, GLYPH_WARNING, p.error);
+        text(X+24, 343, BODY-24, GLYPH_SMALL, ui.message, p.error);
+    }
+    glyph_ui_box(u, (glyph_rect_t){RAIL,FOOT,WIDTH-RAIL,1}, 0, p.line);
+    if (previous) glyph_ui_button(u, BACK, (glyph_rect_t){X,FOOT+14,102,40}, GLYPH_NEUTRAL,
+                                  0, previous, GLYPH_BODY, ui.page > WELCOME && ui.page < PROGRESS ?
+                                  GLYPH_BACK : GLYPH_NONE);
+    if (next) glyph_ui_button(u, NEXT, (glyph_rect_t){X+BODY-164,FOOT+14,164,40},
+                              ui.page == REVIEW ? GLYPH_DANGER : GLYPH_PRIMARY,
+                              enabled ? 0 : GLYPH_DISABLED, next, GLYPH_BODY,
+                              ui.page == REVIEW ? GLYPH_WARNING : GLYPH_NONE);
+    lumen_window_present(ui.window);
+}
+
+static void on_step(const char *label, void *ctx)
+{
+    (void)ctx;
+    snprintf(ui.phase, sizeof(ui.phase), "%s", label);
+    dprintf(2, "[INSTALLER] step=%s\n", label);
+    ui.percent = 0;
+    ui.next_progress_ms = 0;
+    ui.dirty = 1;
+    render();
+}
+
+static void on_progress(int percent, void *ctx)
+{
+    (void)ctx;
+    if (percent == ui.percent) return;
+    /* Rendering the whole wizard for every percentage point can cost
+     * more than the copy. Never defer a phase change or its completion. */
+    struct timespec now;
+    if (percent < 100 && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        uint64_t ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (ms < ui.next_progress_ms) return;
+        ui.next_progress_ms = ms + 50;
+    }
+    ui.percent = percent;
+    ui.dirty = 1;
+    render();
+}
+
+static void on_error(const char *reason, void *ctx)
+{
+    (void)ctx;
+    message(reason);
+    dprintf(2, "[INSTALLER] error=%s\n", reason);
+}
+
+static void commit(void)
+{
+    if (ui.page != REVIEW || ui.selected < 0 || ui.selected >= ui.ndisks) return;
+    const install_target_t *target = &ui.disks[ui.selected];
+    if (!install_confirmed(target, ui.erase)) {
+        invalid(ERASE, "Enter the exact disk name shown above.");
+        return;
+    }
+    ui.encrypted = ui.account.encrypted;
+    ui.progress = (install_progress_t){ .on_step = on_step, .on_progress = on_progress,
+                                        .on_error = on_error };
+    ui.page = PROGRESS;
+    ui.form.focus = ui.form.hover = ui.form.pressed = NONE;
+    message(NULL);
+    int rc = install_run_all(target, ui.erase, &ui.account, &ui.progress);
+    ui.erase[0] = 0;
+    ui.page = rc ? FAILURE : SUCCESS;
+    ui.form.focus = BACK; /* buffered Enter must never restart the machine */
+    ui.dirty = 1;
+    dprintf(2, "[INSTALLER] %s\n", rc ? "failed" : "done");
+    /* The copy is synchronous. Discard input queued while controls were
+     * absent, including the release of the confirmation click. */
+    lumen_event_t ev;
+    while (lumen_poll_event(ui.fd, &ev) > 0) {}
+}
+
+static void advance(void)
+{
+    const char *error;
+    if (ui.overflow) {
+        invalid(ui.overflow, "Input too long. Press Backspace to shorten the highlighted field.");
+        return;
+    }
+    switch (ui.page) {
+    case WELCOME: authorize(); break;
+    case DISK:
+        if (ui.selected >= 0 && ui.selected < ui.ndisks)
+            page(ACCOUNT, USERNAME);
+        break;
+    case ACCOUNT: case SECURITY:
+        if (ui.page == SECURITY && ui.separate && !ui.account.admin[0]) {
+            invalid(ADMIN, "Enter an admin password or turn off the separate password.");
+            break;
+        }
+        error = install_validate_account(&ui.account);
+        if (error) {
+            int id = ui.page == SECURITY ? ADMIN_CONFIRM :
+                     !install_username_valid(ui.account.username) || !strcmp(ui.account.username, "wheel") ?
+                     USERNAME : !ui.account.password[0] ? PASSWORD : CONFIRM;
+            invalid(id, error);
+        } else if (ui.page == ACCOUNT) page(SECURITY, ENCRYPT);
+        else {
+            page(REVIEW, ERASE);
+            dprintf(2, "[INSTALLER] review disk=%s encrypted=%d journal=%d\n",
+                    ui.disks[ui.selected].disk.name, ui.account.encrypted,ui.account.journaled);
+        }
+        break;
+    case REVIEW: commit(); break;
+    case FAILURE:
+        ui.account.encrypted = 1;
+        ui.separate = 0;
+        scan();
+        break;
+    case SUCCESS:
+        if (lumen_invoke(ui.fd, "reboot") == 0) quit = 1;
+        else message("Restart failed. Use the desktop menu to restart.");
+        break;
+    case PROGRESS: break;
+    }
+}
+
+static void activate(int id)
+{
+    if (!id) return;
+    if (ui.overflow && id != BACK && id != ui.overflow) {
+        invalid(ui.overflow, "Input too long. Press Backspace to shorten the highlighted field.");
+        return;
+    }
+    ui.form.focus = id;
+    ui.dirty = 1;
+    if (id == NEXT) advance();
+    else if (id == BACK) back();
+    else if (id == RESCAN) scan();
+    else if (id == ENCRYPT) ui.account.encrypted ^= 1;
+    else if (id == JOURNAL) ui.account.journaled ^= 1;
+    else if (id == SEPARATE) {
+        ui.separate ^= 1;
+        install_wipe(ui.account.admin, sizeof(ui.account.admin));
+        install_wipe(ui.account.admin_confirm, sizeof(ui.account.admin_confirm));
+        message(NULL);
+        if (ui.separate) ui.form.focus = ADMIN;
+    } else if (id >= DISK_ROW) {
+        ui.selected = id - DISK_ROW;
+        if (ui.selected < ui.first) ui.first = ui.selected;
+        if (ui.selected >= ui.first + VISIBLE_DISKS) ui.first = ui.selected - VISIBLE_DISKS + 1;
+    }
+}
+
+static void cycle(int direction)
+{
+    int id = glyph_ui_cycle(&ui.form, direction);
+    if (id >= DISK_ROW) ui.selected = id - DISK_ROW;
+    ui.dirty = 1;
+}
+
+static void select_disk(int direction)
+{
+    for (int i = ui.selected + direction; i >= 0 && i < ui.ndisks; i += direction)
+        if (!ui.disks[i].unavailable) { activate(DISK_ROW + i); return; }
+}
+
+static void key(unsigned char c)
+{
+    if (c == 27 || c == LEFT) { back(); return; }
+    if (ui.overflow && c != 8 && c != 127) return;
+    if (c == RIGHT) {
+        if (ui.page == DISK || ui.page == ACCOUNT || ui.page == SECURITY) advance();
+        return;
+    }
+    if (c == UP || c == DOWN) {
+        int direction = c == UP ? -1 : 1;
+        if (ui.page == DISK) select_disk(direction);
+        else cycle(direction);
+        return;
+    }
+    if (c == '\t') { cycle(1); return; }
+    size_t cap = 0;
+    int id = ui.form.focus;
+    char *value = field_value(id, &cap);
+    if (c == '\n' || c == '\r') {
+        if (id == USERNAME || id == PASSWORD || id == ADMIN) cycle(1);
+        else if (id == ENCRYPT || id == JOURNAL || id == SEPARATE || id >= DISK_ROW ||
+                 id == CONFIRM || id == ADMIN_CONFIRM || id == LIVE_PASSWORD)
+            advance();
+        else if (id == ERASE) {
+            if (install_confirmed(&ui.disks[ui.selected], ui.erase)) ui.form.focus = NEXT;
+            else invalid(ERASE, "Enter the exact disk name shown above.");
+        } else activate(id);
+        ui.dirty = 1;
+        return;
+    }
+    if (!value) {
+        if (c == ' ' && id != NEXT) activate(id);
+        return;
+    }
+    size_t len = strlen(value);
+    if (c == 8 || c == 127) {
+        if (len) value[len - 1] = 0;
+        ui.overflow = NONE;
+    } else if (c >= 32 && c < 127) {
+        if (len + 1 >= cap) {
+            ui.overflow = id;
+            invalid(id, "Input too long. Press Backspace to shorten it.");
+            return;
+        }
+        value[len] = (char)c;
+        value[len + 1] = 0;
+    } else return;
+    message(NULL);
+}
+
+static void mouse(const lumen_event_t *ev)
+{
+    int hover = ui.form.hover, pressed = ui.form.pressed;
+    int clicked = glyph_ui_pointer(&ui.form, ev->mouse.x, ev->mouse.y,
+                                   ev->mouse.evtype, ev->mouse.buttons);
+    if (hover != ui.form.hover || pressed != ui.form.pressed) ui.dirty = 1;
+    if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL && ui.page == DISK)
+        select_disk(ev->mouse.scroll > 0 ? -1 : 1);
+    else if (clicked) activate(clicked);
+}
+
+int main(int argc, char **argv)
+{
+    int ready = install_admin_ready(ADMIN_GUI_INSTALLER_TARGET);
+    if (ready < 0) return 1;
+    if (argc > 1 && !strcmp(argv[1], ADMIN_READY_MARKER) &&
+        install_admin_enter(ADMIN_GUI_INSTALLER_TARGET, &argc, &argv, NULL)) return 1;
+    ui.fd = lumen_connect_retry();
+    if (ui.fd < 0) return 1;
+    ui.window = lumen_window_create_ex(ui.fd, "Install LoricaOS", WIDTH, HEIGHT,
+                                       LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+    if (!ui.window) { close(ui.fd); return 1; }
+    ui.surface = (surface_t){ ui.window->backbuf, ui.window->w, ui.window->h, ui.window->stride };
     font_init();
-
-    /* SIGTERM → graceful exit */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = sigterm_handler;
-    sigaction(SIGTERM, &sa, NULL);
-
-    /* Initial state */
-    g_st.screen = ready ? SCREEN_DISK : SCREEN_WELCOME;
-    g_st.dirty = 1;
-    g_st.selected_disk = -1;
-    g_st.encrypt_root = 1;
-
-    /* Paint first frame and emit readiness marker. */
-    render_current_screen();
-    dprintf(2, "[LUMEN] installer ready\n");
-    dprintf(2, "[INSTALLER] screen=%d\n", ready ? 2 : 1);
-
-    /* Event loop */
-    while (!s_term_requested) {
-        lumen_event_t ev;
-        int r = lumen_wait_event(g_st.lfd, &ev, 16);
-        if (r < 0) break;
-
-        if (r == 1) {
-            if (ev.type == LUMEN_EV_CLOSE_REQUEST)
-                break;
-            if (ev.type == LUMEN_EV_KEY && ev.key.pressed)
-                handle_key((char)ev.key.keycode);
-            if (ev.type == LUMEN_EV_MOUSE &&
-                ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
-                (ev.mouse.buttons & 1))
-                handle_mouse_click(ev.mouse.x, ev.mouse.y);
-        }
-
-        render_current_screen();
+    FILE *version = fopen("/etc/lorica-version", "r");
+    char ver[20] = "";
+    if (version) {
+        if (fgets(ver, sizeof(ver), version)) ver[strcspn(ver, "\r\n")] = 0;
+        fclose(version);
     }
-
-    lumen_window_destroy(g_st.lwin);
-    close(g_st.lfd);
+    snprintf(ui.version, sizeof(ui.version), "LoricaOS  %s", ver);
+    signal(SIGTERM, stop);
+    ui.authorized = ready;
+    ui.account.encrypted = 1;
+    if (ready) scan();
+    else page(WELCOME, LIVE_PASSWORD);
+    render();
+    dprintf(2, "[LUMEN] installer ready\n");
+    while (!quit) {
+        lumen_event_t ev;
+        int rc = lumen_wait_event(ui.fd, &ev, 250);
+        if (rc < 0) break;
+        if (!rc) continue;
+        if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+        if (ev.type == LUMEN_EV_THEME) {
+            glyph_theme_load();
+            ui.dirty = 1;
+        }
+        if (ev.type == LUMEN_EV_KEY && ev.key.pressed) key((unsigned char)ev.key.keycode);
+        if (ev.type == LUMEN_EV_MOUSE) mouse(&ev);
+        render();
+    }
+    install_wipe(&ui.account, sizeof(ui.account));
+    install_wipe(ui.live_password, sizeof(ui.live_password));
+    lumen_window_destroy(ui.window);
+    close(ui.fd);
+    if (ui.page < PROGRESS && !ui.progress.writes_started)
+        dprintf(2, "[INSTALLER] cancelled\n");
     return 0;
 }

@@ -20,7 +20,10 @@ with tempfile.TemporaryDirectory(prefix="lorica-auth-test-") as tmp:
     # Darwin provides crypt in libc but no crypt.h; Linux provides libcrypt.
     (tmp / "crypt.h").write_text("char *crypt(const char *, const char *);\n")
     crypt_lib = [] if os.uname().sysname == "Darwin" else ["-lcrypt"]
-    for name in ("auth", "home", "elevate", "login"):
+    # The disk test replaces getrandom with a deterministic local stub.
+    (tmp / "sys").mkdir()
+    (tmp / "sys/random.h").write_text("")
+    for name in ("auth", "home", "elevate", "login", "disk", "adminpw"):
         out = tmp / name
         run([CC, "-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE",
              "-Wall", "-Wextra", "-I" + str(tmp),
@@ -109,83 +112,15 @@ int main(void)
     assert '"/bin/gui-installer"' not in gui
     print("GUI deployment: compiled target equals the exact assembled executable path")
 
-    # Exercise actual production navigation functions, not a duplicate state
-    # machine. The renderer/IPC and nonreturning reexec/exit are the only mocks.
-    welcome = "static void handle_key_welcome(char c)\n" + gui.split(
-        "static void handle_key_welcome(char c)\n", 1)[1].split(
-        "\nstatic void handle_key_disk", 1)[0]
-    back = "static void handle_back(void)\n" + gui.split(
-        "static void handle_back(void)\n", 1)[1].split(
-        "\n/* Mouse click handling.", 1)[0]
-    gui_test = r'''
-#include <assert.h>
-#include <setjmp.h>
-#include <stdio.h>
-#include <string.h>
-#include "admin_targets.h"
-enum { SCREEN_WELCOME=1, SCREEN_DISK, SCREEN_USER, SCREEN_CONFIRM, SCREEN_PROGRESS };
-static struct {
-    int screen, dirty, lfd, install_failed;
-    void *lwin;
-    char admin_pw[128], validation_error[128];
-} g_st;
-static int ready, queried, entered, destroyed, closed, exited, reexec;
-static jmp_buf escape;
-static int install_admin_ready(const char *path)
-{ assert(!strcmp(path, ADMIN_GUI_INSTALLER_TARGET)); ++queried; return ready; }
-static int install_admin_enter(const char *path, int *argc, char ***argv, const char *pw)
-{
-    assert(queried && destroyed==1 && closed==1);
-    assert(!strcmp(path, ADMIN_GUI_INSTALLER_TARGET));
-    assert(*argc==1 && !strcmp((*argv)[0],"gui-installer"));
-    assert(!strcmp(pw,"secret")); ++entered;
-    if (reexec) longjmp(escape,2);
-    return -1;
-}
-static void lumen_window_destroy(void *win) { (void)win; ++destroyed; }
-static int test_close(int fd) { (void)fd; ++closed; return 0; }
-static void test_exit(int code) { assert(code==1); ++exited; longjmp(escape,1); }
-static int test_dprintf(int fd,const char *fmt,...) { (void)fd;(void)fmt;return 0; }
-static void handle_key_progress(char c) { (void)c; }
-#define close test_close
-#define _exit test_exit
-#define dprintf test_dprintf
-''' + welcome + back + r'''
-static void reset(int authority)
-{
-    memset(&g_st,0,sizeof(g_st));g_st.screen=SCREEN_DISK;
-    strcpy(g_st.admin_pw,"secret");ready=authority;
-    queried=entered=destroyed=closed=exited=reexec=0;
-}
-int main(void)
-{
-    reset(1);
-    handle_back();
-    assert(g_st.screen==SCREEN_WELCOME);
-    g_st.dirty=0;
-    handle_key_welcome('\r');
-    assert(g_st.screen==SCREEN_DISK && g_st.dirty && !g_st.admin_pw[0]);
-    assert(queried==1 && !entered && !destroyed && !closed && !exited);
-
-    reset(0);handle_back();reexec=1;
-    if(setjmp(escape)==0) { handle_key_welcome('\r'); assert(0); }
-    assert(queried==1 && entered==1 && destroyed==1 && closed==1 && !exited);
-
-    reset(0);handle_back();
-    if(!setjmp(escape)) handle_key_welcome('\r');
-    assert(entered==1 && exited==1 && !g_st.admin_pw[0]);
-
-    reset(-1);handle_back();
-    if(!setjmp(escape)) handle_key_welcome('\r');
-    assert(queried==1 && exited==1 && !entered && !destroyed && !closed);
-    puts("GUI navigation: authorized Disk->Back->Next retains window; absent/revoked authority reexecs; query failure stops");
-}
-'''
-    source = tmp / "gui_navigation.c"
-    source.write_text(gui_test)
+    # Compile the actual wizard, not source slices that depend on comments.
+    glyph = ROOT / "user/lib/glyph"
     out = tmp / "gui_navigation"
-    run([CC, "-std=c11", "-Wall", "-Wextra",
-         "-I" + str(ROOT / "user/lib/libinstall"), str(source), "-o", str(out)])
+    run([CC, "-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE",
+         "-Wall", "-Wextra", "-I" + str(ROOT / "user/lib/libinstall"),
+         "-I" + str(glyph), str(HERE / "gui_test.c"),
+         *(str(glyph / src) for src in ("draw.c", "font.c", "theme.c", "controls.c", "layout.c",
+                                        "brand.c", "image_load.c")),
+         "-lm", "-o", str(out)])
     run([str(out)])
 
     # Build the real lightweight archive rule in isolation. No disk/crypto

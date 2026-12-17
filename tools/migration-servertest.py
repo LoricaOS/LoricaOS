@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise a disposable live-ISO guest; never attach a host disk or network.
+"""Exercise `make diagnostics-iso`; never attach a host disk or network.
 
 Uses only the public live/live/administrator ISO credentials. Accounts created
 below exist in the guest's RAM rootfs, not on the host or the input ISO.
 """
 
 import argparse
+import contextlib
 from pathlib import Path
 import re
 import socket
@@ -15,14 +16,15 @@ import time
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("iso", type=Path)
+parser.add_argument("iso", type=Path, help="build/loricaos-diagnostics.iso (includes vforkstress)")
 parser.add_argument("--qemu", default="qemu-system-x86_64")
 parser.add_argument("--log", type=Path, default=Path("build/migration-server-serial.log"))
 args = parser.parse_args()
 args.log.parent.mkdir(parents=True, exist_ok=True)
 
 with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
-    serial = Path(tmp) / "serial.sock"
+    # The absolute TMPDIR can exceed the Unix socket path limit on macOS.
+    serial = "serial.sock"
     command = [
         args.qemu, "-machine", "pc", "-smp", "4", "-m", "2048M",
         "-cdrom", str(args.iso.resolve()), "-boot", "order=d",
@@ -35,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
     ]
     diagnostics = args.log.with_suffix(".qemu.log")
     with diagnostics.open("wb") as errors, args.log.open("wb") as log:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(command, cwd=tmp, stdin=subprocess.DEVNULL,
                                    stdout=errors, stderr=subprocess.STDOUT)
         connection = socket.socket(socket.AF_UNIX)
         pending = b""
@@ -44,7 +46,8 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
             deadline = time.monotonic() + 10
             while True:
                 try:
-                    connection.connect(str(serial))
+                    with contextlib.chdir(tmp):
+                        connection.connect(serial)
                     break
                 except (FileNotFoundError, ConnectionRefusedError):
                     if process.poll() is not None or time.monotonic() > deadline:
@@ -91,17 +94,22 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
                 send(script + "\n")
                 return counter
 
+            # Each editor redraw repeats the prompt with a carriage return.
+            # Only a fresh line after the command is a new shell prompt.
+            prompt = rb"\n[a-z0-9_-]+@loricaos:~[#$] "
+
             def finish(number, expected=0, timeout=45):
                 token = f"__LORICA_CHECK_{number}_STATUS_"
                 # Wait for the shell to be ready again before typing the status
                 # probe. Input sent while the shell is still starting a fresh
                 # interpreter is intermittently dropped by the guest console, so
                 # a fixed delay is not reliable.
-                expect(rb"~# ?", timeout)
+                _, output = expect(prompt, timeout)
                 time.sleep(0.1)
                 send(f"echo {token}$?__\n")
-                match, output = expect(
-                    rb"(?:^|\n)" + token.encode() + rb"(\d+)__(?:\n|$)", timeout)
+                match, _ = expect(
+                    rb"\n" + token.encode() + rb"(\d+)__(?=\n)", timeout)
+                expect(prompt, timeout)
                 status = int(match.group(1))
                 if status != expected:
                     raise AssertionError(f"guest command {number}: status {status}, "
@@ -116,6 +124,8 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
                 send(username + "\n")
                 expect(rb"password: ?")
                 send(password + "\n")
+                expect(rb"\[STSH\] ready")
+                expect(prompt)
                 run("echo MIGRATION_LOGIN_READY")
 
             login("live", "live")
@@ -129,9 +139,9 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
             print("PASS baseline user cannot plant an administrative target",
                   flush=True)
             run("echo payload >/tmp/r")
-            if b"payload" not in run("cat </tmp/r"):
+            if b"\npayload\n" not in run("cat </tmp/r"):
                 raise AssertionError("redirect-out then read-in failed")
-            if b"payload" not in run("cat </tmp/r | grep payload"):
+            if b"\npayload\n" not in run("cat </tmp/r | grep payload"):
                 raise AssertionError("pipeline did not pass data")
             # Command substitution and a shell function defined earlier in the
             # session must both survive into the fresh interpreter. The
@@ -144,16 +154,17 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
             if b"\nSUBSHELL_OK\n" not in run("( echo SUBSHELL_OK )"):
                 raise AssertionError("subshell did not execute")
             output = run("/bin/stsh -c 'echo(){ /bin/echo X;}; command echo Y'")
-            if b"Y" not in output:
+            if b"\nY\n" not in output:
                 raise AssertionError("command did not bypass the function")
-            # Heredoc through -c: one line, no interactive continuation.
-            if b"heredoc-ok" not in run(
-                    "/bin/stsh -c 'cat <<EOF\\nheredoc-ok\\nEOF'"):
+            # Single quotes preserve literal backslashes. Send actual newlines
+            # and match the command output, not the editor's input echo.
+            if b"\nheredoc-ok\n" not in run(
+                    "/bin/stsh -c 'cat <<EOF\nheredoc-ok\nEOF\n'"):
                 raise AssertionError("heredoc body not delivered")
             print("PASS redirections, pipelines, stateful capture, subshell and heredoc",
                   flush=True)
 
-            output = run("/bin/vforkstress", timeout=90)
+            output = run("/bin/vforkstress --run", timeout=90)
             if b"[VFORKSTRESS] OK 400/400" not in output:
                 raise AssertionError("spawn regression marker absent")
             print("PASS real musl spawn failure/success reporting", flush=True)
@@ -177,13 +188,16 @@ with tempfile.TemporaryDirectory(prefix="lorica-migration-") as tmp:
                 send("mtestpw\n")
                 expect(rb"Retype password: ?")
                 send("mtestpw\n")
-                finish(number)
+                output = finish(number)
+                if not re.search(rb"created '" + name.encode() + rb"' \(uid [1-9]\d*\) with home", output):
+                    raise AssertionError(f"no nonzero user and home reported for {name}")
 
             add_user("muser")
             print("PASS account creation and home ownership", flush=True)
             send("exit\n")
             login("muser", "mtestpw")
-            run('test "$(id -u)" != 0 && echo owned >"$HOME/owned" && '
+            # The shipped coreutils set has whoami, not id.
+            run('test "$(whoami)" = muser && echo owned >"$HOME/owned" && '
                 'test "$(cat "$HOME/owned")" = owned')
             add_user("muser2")
             print("PASS secondary-user login and explicit administrative provisioning",

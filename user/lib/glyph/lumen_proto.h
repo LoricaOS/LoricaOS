@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 #define LUMEN_MAGIC     0x4C4D454Eu  /* "LMEN" */
-#define LUMEN_VERSION   1u
+/* v1 shipped incompatible menu layouts under one number. v2 is a
+ * lockstep ABI: reject other versions before exchanging any frames. */
+#define LUMEN_VERSION   2u
 
 /* ── Handshake (no lumen_msg_hdr_t wrapper — sent raw) ──────────────── */
 
@@ -17,9 +19,14 @@ typedef struct {
 
 typedef struct {
     uint32_t magic;    /* LUMEN_MAGIC */
-    uint32_t version;  /* echoed */
+    uint32_t version;  /* server's supported version, even on rejection */
     uint32_t status;   /* 0=OK, 1=version unsupported, 2=server full */
 } lumen_hello_reply_t;
+
+static inline int lumen_hello_supported(uint32_t magic, uint32_t version)
+{
+    return magic == LUMEN_MAGIC && version == LUMEN_VERSION;
+}
 
 /* ── Common framed message header ───────────────────────────────────── */
 
@@ -47,6 +54,45 @@ typedef struct {
 #define LUMEN_OP_RESIZE_SELF     11u /* client (panel) → server: resize me to w×h.
                                       * Reply = lumen_window_created_t + memfd. Lets
                                       * the dock grow/shrink to fit its task area. */
+#define LUMEN_OP_SET_MENU        12u /* client → server: register this window's app
+                                      * menu bar (File/Edit/…). Payload =
+                                      * lumen_set_menu_t. The compositor shows it in
+                                      * the top bar while the window is focused and
+                                      * sends LUMEN_EV_MENU_INVOKE when an item is
+                                      * chosen. */
+#define LUMEN_OP_INVOKE_FOCUSED_MENU 13u /* shell panel → server: invoke a menu
+                                      * command on whichever window is currently
+                                      * focused (the shell doesn't own that
+                                      * window, so it can't use SET_MENU's
+                                      * per-window invoke path). Payload =
+                                      * lumen_invoke_focused_menu_t. */
+
+/* Optional v2 requests, leaving existing v1 payload sizes unchanged.
+ * Only the focused window may copy or request a paste. The compositor
+ * stores data, not commands, for the lifetime of the graphical session. */
+#define LUMEN_OP_COPY 14u
+#define LUMEN_OP_PASTE 15u
+#define LUMEN_OP_MODIFIED 16u
+#define LUMEN_OP_MEDIA_VOLUME 17u /* top panel → session, uint32_t percent */
+#define LUMEN_EV_PASTE 0x1Bu
+#define LUMEN_CLIP_TEXT 0u
+#define LUMEN_CLIP_FILE 1u
+#define LUMEN_CLIP_CUT  2u
+typedef struct {
+    uint32_t window_id, kind;
+    char data[1024];
+} lumen_clip_t;
+typedef struct {
+    uint32_t window_id, modified;
+} lumen_modified_t;
+
+/* Terminal paste is literal input, never a request to submit a command. */
+static inline int lumen_terminal_line(const char *text)
+{
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+        if (*p < 32 || *p == 127) return 0;
+    return 1;
+}
 
 /* Drag-and-drop operation requested by the SOURCE. The TARGET executes
  * it (the payload is a path, so the receiving app decides how to copy
@@ -71,6 +117,13 @@ typedef struct {
                                             * normal windows (never covered by a
                                             * raised window). Panels get this by
                                             * default; regular windows opt in. */
+#define LUMEN_WIN_FLAG_ADAPTIVE   0x0008u  /* Prefer logical dimensions. Lumen
+                                            * may scale both or reduce height to
+                                            * fit. Use the returned pixel size.
+                                            * Older servers give the original 1x. */
+#define LUMEN_WIN_FLAG_GLASS      0x0010u  /* material.h: inverse coverage + RGB.
+                                            * Replaces keying in client pixels.
+                                            * Window geometry and DAMAGE unchanged. */
 
 typedef struct {
     uint16_t width;
@@ -80,11 +133,19 @@ typedef struct {
     char     title[64];  /* null-terminated */
 } lumen_create_window_t;
 
-/* Panel: no chrome, no focus, server positions at bottom-center.
+/* Panel: no chrome, no focus. Server positions it per `anchor`; width/height
+ * are a request (a top-anchored panel is stretched to full screen width by
+ * the server regardless of the requested width — see LUMEN_PANEL_TOP).
  * Reply uses lumen_window_created_t (same as CREATE_WINDOW) + memfd. */
+#define LUMEN_PANEL_BOTTOM 0u  /* chromeless, bottom-center (the dock) */
+#define LUMEN_PANEL_TOP    1u  /* chromeless, full-width strip at y=0 (the
+                                * desktop shell's top bar) */
+
 typedef struct {
     uint16_t width;
     uint16_t height;
+    uint16_t anchor;     /* LUMEN_PANEL_* */
+    uint16_t flags;      /* formerly zero padding; LUMEN_WIN_FLAG_GLASS */
 } lumen_create_panel_t;
 
 typedef struct {
@@ -156,6 +217,54 @@ typedef struct {
     char     path[256];  /* payload: absolute path */
 } lumen_drag_start_t;
 
+/* ── App menu bar (top-bar File/Edit/… for the focused window) ──────── */
+/* These bound a FIXED-SIZE wire frame (lumen_set_menu_t below), which is sent
+ * whole on every menu change no matter how small the actual menu is. Keep the
+ * product small enough that the frame fits comfortably inside one AF_UNIX ring
+ * (UNIX_BUF_SIZE, 4096): a frame LARGER than the ring can never be written in
+ * one go, so the writer spins waiting for space that a busy single-threaded
+ * compositor may not free promptly, and both ends end up stuck mid-frame —
+ * that was the top-bar freeze. At 6x12 the worst case is 2504 bytes; the
+ * richest menu actually shipped is 4 columns of 5 items. */
+#define LUMEN_MENU_MAX_COLS   6   /* titles: File, Edit, View, … */
+#define LUMEN_MENU_MAX_ITEMS  12  /* items per title */
+#define LUMEN_MENU_LABEL_LEN  28
+
+typedef struct {
+    char     label[LUMEN_MENU_LABEL_LEN]; /* "" (empty) = separator line */
+    uint32_t command;                     /* app-defined; echoed back on invoke */
+} lumen_menu_item_t;
+
+typedef struct {
+    char     title[LUMEN_MENU_LABEL_LEN]; /* column title */
+    uint16_t item_count;
+    uint16_t _pad;
+    lumen_menu_item_t items[LUMEN_MENU_MAX_ITEMS];
+} lumen_menu_col_t;
+
+/* SET_MENU payload: the full menu for one window. Fixed-size so the server's
+ * exact-length opcode check applies. col_count == 0 clears the window's menu.
+ * MUST stay under UNIX_BUF_SIZE — see the note on the maxima above. */
+typedef struct {
+    uint32_t window_id;
+    uint16_t col_count;
+    uint16_t _pad;
+    lumen_menu_col_t cols[LUMEN_MENU_MAX_COLS];
+} lumen_set_menu_t;
+
+/* Freeze both directions, not just the maximum socket write. */
+_Static_assert(sizeof(lumen_set_menu_t) == 2504, "v2 menu layout changed");
+_Static_assert(sizeof(lumen_msg_hdr_t) + sizeof(lumen_set_menu_t) < 4096,
+               "menu frame must fit in one AF_UNIX socket ring");
+
+/* INVOKE_FOCUSED_MENU payload: the shell picked a menu item; the server
+ * targets whichever window is focused at delivery time (not necessarily
+ * addressed by id — the shell only ever saw that window's menu via
+ * LUMEN_EV_MENU_STATE, it doesn't track window lifecycles). */
+typedef struct {
+    uint32_t command;
+} lumen_invoke_focused_menu_t;
+
 /* ── Server → client (CREATE_WINDOW reply) ──────────────────────────── */
 /* Sent as framed message (hdr.op=0) via sendmsg with SCM_RIGHTS memfd  */
 
@@ -173,12 +282,29 @@ typedef struct {
 #define LUMEN_EV_MOUSE         0x11u
 #define LUMEN_EV_CLOSE_REQUEST 0x12u
 #define LUMEN_EV_FOCUS         0x13u
+#define LUMEN_EV_THEME         0x1Cu /* empty: reload this user's preferences and repaint */
+#define LUMEN_EV_PANEL_THEME   0x1Du /* display values for independently started panels */
+typedef struct {
+    int32_t accent, light, glass, animations, dock_lift;
+    int32_t clock24, clock_date, clock_seconds, tz_offset;
+    int32_t wifi_banners, notification_badge, media_volume;
+} lumen_panel_theme_t;
 #define LUMEN_EV_RESIZED       0x14u  /* v1: defined but never sent */
 #define LUMEN_EV_DRAG_OVER     0x15u  /* pointer over this window during DnD */
 #define LUMEN_EV_DRAG_LEAVE    0x16u  /* pointer left this window during DnD */
 #define LUMEN_EV_DROP          0x17u  /* release: payload delivered here */
 #define LUMEN_EV_WINDOW_LIST   0x18u  /* server → dock: the open-window list
                                        * (body = N × lumen_window_info_t) */
+#define LUMEN_EV_MENU_INVOKE   0x19u  /* server → client: a top-bar app-menu item
+                                       * was chosen (body = lumen_menu_invoke_t) */
+#define LUMEN_EV_MENU_STATE    0x1Au  /* server → shell panel: the currently
+                                       * focused window's menu (or col_count=0
+                                       * if it has none/nothing is focused).
+                                       * Sent whenever focus changes. Body =
+                                       * lumen_set_menu_t (window_id = the
+                                       * focused window's id, needed so the
+                                       * shell can echo it back via
+                                       * LUMEN_OP_INVOKE_FOCUSED_MENU). */
 
 /* LUMEN_EV_MOUSE evtype values */
 #define LUMEN_MOUSE_MOVE  0u
@@ -229,6 +355,11 @@ typedef struct {
 typedef struct {
     uint32_t window_id;
 } lumen_drag_leave_t;
+
+typedef struct {
+    uint32_t window_id;
+    uint32_t command;   /* app-defined command id of the chosen menu item */
+} lumen_menu_invoke_t;
 
 typedef struct {
     uint32_t window_id;

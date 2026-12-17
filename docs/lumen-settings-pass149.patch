@@ -1,0 +1,99 @@
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -14,5 +14,5 @@
+ static glyph_colors_t p;
+ static int rail, x, width, compact, top, row;
+-static uint32_t *picture;
+-static int picture_w, picture_h;
++/* Downsample each shipped print once, not on pointer movement. */
++static glyph_pixbuf_t night, dawn, ridge;
+ static glyph_pixbuf_t custom;
+@@ -32,16 +32,29 @@
++static void thumbnail(glyph_pixbuf_t *out, const char *path)
++{
++    glyph_pixbuf_t source;
++    if (glyph_pixbuf_load_file(path,&source)) return;
++    surface_t tile = {malloc(448*280*sizeof(uint32_t)),448,280,448};
++    if (tile.buf) {
++        draw_cover(&tile,source.px,source.w,source.h);
++        out->px = tile.buf;
++        out->w = tile.w;
++        out->h = tile.h;
++    }
++    glyph_pixbuf_free(&source);
++}
++
+ void load_picture(void)
+ {
+     reload_custom();
+-    glyph_pixbuf_t wallpaper;
+-    if (glyph_pixbuf_load_file("/usr/share/wallpaper.png",&wallpaper)) return;
+-    picture = wallpaper.px;
+-    picture_w = wallpaper.w;
+-    picture_h = wallpaper.h;
++    thumbnail(&night,glyph_theme_wallpaper_path(0,0));
++    thumbnail(&dawn,glyph_theme_wallpaper_path(0,1));
++    thumbnail(&ridge,glyph_theme_wallpaper_path(4,0));
+ }
+ 
+ void release_picture(void)
+ {
+-    free(picture);
+-    picture = NULL;
++    glyph_pixbuf_free(&night);
++    glyph_pixbuf_free(&dawn);
++    glyph_pixbuf_free(&ridge);
+     glyph_pixbuf_free(&custom);
+ }
+@@ -112,5 +125,5 @@
+         if (!(i%4)) {
+             if (compact) box(rect(18,y+7,rail-36,1),0,p.line);
+-            else text(rect(21,y,rail-32,space),14,groups[i/4],p.muted);
++            else glyph_ui_heading(ui,rect(21,y,rail-32,space),15,GLYPH_LEFT,groups[i/4],p.muted);
+             y += space;
+         }
+@@ -124,3 +137,6 @@
+         badge(21,y+(r.h-size)/2,size,i);
+-        text(rect(54,y,rail-67,r.h),compact ? 16 : 17,pages[i].name,active ? p.accent : p.ink);
++        if (active)
++            glyph_ui_heading(ui,rect(54,y,rail-67,r.h),compact ? 16 : 17,GLYPH_LEFT,
++                             pages[i].name,p.accent);
++        else text(rect(54,y,rail-67,r.h),compact ? 16 : 17,pages[i].name,p.ink);
+         focus(id,r,10);
+@@ -141,17 +157,11 @@
+     uint32_t outside = tile.buf[0];
++    glyph_pixbuf_t *print = wall == 4 ? &ridge : light ? &dawn : &night;
+     if (wall == -1 && custom.px) {
+         draw_cover(&tile,custom.px,custom.w,custom.h);
+-    } else if (wall == 0 && picture) {
+-        draw_cover(&tile,picture,picture_w,picture_h);
++    } else if (glyph_theme_wallpaper_path(wall,light) && print->px) {
++        draw_cover(&tile,print->px,print->w,print->h);
+     } else {
+-        uint32_t bg = light ? 0xe6e9f0 : 0x0d0e14;
+-        uint32_t hi = light ? 0xd6e2f2 : 0x1d1c30;
+-        uint32_t lo = light ? 0xbccee6 : 0x0b0b12;
+-        if (wall == 1) hi = lo = bg;
+-        if (wall == 2) { hi = light ? 0xeef1f6 : 0x1f2230; lo = bg; }
+-        if (wall == 3) {
+-            surface_t pixel = {&hi,1,1,1};
+-            draw_blend_rect(&pixel,0,0,1,1,THEME_ACCENT,96);
+-        }
++        uint32_t hi, lo;
++        glyph_theme_gradient(wall,light,&hi,&lo);
+         draw_gradient_v(&tile,0,0,a.w,a.h,hi,lo);
+     }
+@@ -287,4 +297,5 @@
+-        hint(y+48,"Window shortcuts");
+-        hint(y+75,"Drag to a side to tile. Double-click a title bar to maximize.");
++        glyph_ui_heading(ui,rect(x+2,y+40,width-4,24),17,GLYPH_LEFT,"Window shortcuts",p.ink);
++        hint(y+68,"Alt + 1 / 2   Tile left / right       Alt + 3   Maximize       Alt + 0   Restore");
++        hint(y+94,"Alt + M   Minimize       Alt + `   Switch windows       Alt + Space   Search");
+     }
+ }
+@@ -674,3 +685,3 @@
+-        notice = "Use Dark, Indigo, Frosted and the LoricaOS wallpaper."; break;
++        notice = "Use Dark, Indigo, Frosted and the Afterglow wallpaper."; break;
+     case LOGIN:
+         title = app.info.login ? "Turn off automatic login?" : "Enable automatic login for root?";

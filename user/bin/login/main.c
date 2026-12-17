@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 
 #include "auth.h"
+#include "../../lib/console_session.h"
 #include "../../lib/libinstall/admin_targets.h"
 
 extern char **environ;
@@ -66,21 +67,17 @@ verify_admin(int password_fd)
     char password[128];
     int fd, n, ok;
 
-    /* Throttle brute force. do_elevate is the SOLE gate for admin authority, and
-     * any unprivileged process can fork/exec `login -elevate` in a loop feeding
-     * guesses over a pipe. This once tried to serialize with flock(LOCK_EX) on a
-     * /run lock plus a per-failure sleep — but that was INERT: flock() and
-     * fcntl() record locks are unimplemented in the kernel (ENOSYS / fake
-     * success), and /run is world-writable so the lock file is attacker-
-     * manipulable regardless. With uid cosmetically 0, no userland lock can fix
-     * this, so the throttle now lives where an attacker can't reach it: the
-     * KERNEL paces reads of /etc/aegis/admin by non-admin processes to one per
-     * window, globally (kernel/fs/vfs.c, vfs_open_ex). A throttled attempt gets
-     * -EAGAIN on the open below and fails closed. The per-failure sleep here
-     * stays as a small extra cost on the interactive path. */
+    /* The kernel paces reads globally. Consecutive authorized operations
+     * (e.g. the updater and its Herald children) can hit EAGAIN even after
+     * successful authentication. Wait once before reading any input. Never
+     * retry verification or share a parent's credential with a child. */
     fd = open(ADMIN_CRED_FILE, O_RDONLY);
+    if (fd < 0 && errno == EAGAIN) {
+        sleep(FAIL_DELAY);
+        fd = open(ADMIN_CRED_FILE, O_RDONLY);
+    }
     if (fd < 0) {
-        dprintf(2, "login: no admin credential configured (%s)\n", ADMIN_CRED_FILE);
+        perror("login: cannot read administrator credential");
         return 1;
     }
     n = (int)read(fd, stored, sizeof(stored) - 1);
@@ -130,7 +127,7 @@ verify_admin(int password_fd)
     wipe_secret(stored, sizeof(stored));
     if (!ok) {
         dprintf(2, "login: admin authentication failed\n");
-        sleep(FAIL_DELAY);   /* mandatory throttle, held under the elevate lock */
+        sleep(FAIL_DELAY);
         return 1;
     }
 
@@ -155,6 +152,9 @@ do_admin_exec(int argc, char **argv)
 {
     if (argc < 4 || !admin_target_caps(argv[2])) return 1;
     const char *target = argv[2];
+    /* The disk tool publishes only to the invoking account. Derive it
+     * before switching principal; never forward a caller-supplied uid. */
+    uid_t invoker = getuid();
     int arg = 3, password_fd = 0;
     if (!strcmp(argv[arg], "--password-fd")) {
         if (argc < 6) return 1;
@@ -191,8 +191,10 @@ do_admin_exec(int argc, char **argv)
     for (; arg < argc && n < 131; arg++) av[n++] = argv[arg];
     if (arg != argc) return 1;
     av[n] = NULL;
+    char owner[48];
+    snprintf(owner, sizeof(owner), "VOLUME_OWNER=%u", (unsigned)invoker);
     char *safe_env[] = { "PATH=/bin", "HOME=/", "USER=admin", "LOGNAME=admin",
-                         "TERM=xterm", NULL };
+                         "TERM=xterm", !strcmp(target, ADMIN_DISKS_TARGET) ? owner : NULL, NULL };
     execve(target, av, safe_env);
     dprintf(2, "login: administrative exec failed: %s (errno=%d)\n", target, errno);
     return 1; /* Never fall back to a shell or another executable. */
@@ -205,6 +207,22 @@ main(int argc, char **argv)
         return do_admin_exec(argc, argv);
     if (argc > 1 && strcmp(argv[1], "-elevate") == 0)
         return do_elevate();
+
+    int supervised = argc == 2 && !strcmp(argv[1], CONSOLE_SESSION_ARG);
+    if (supervised) {
+        struct stat st;
+        if (getppid() != 1 || fstat(CONSOLE_SESSION_FD, &st) || !S_ISFIFO(st.st_mode))
+            return 1;
+        /* An interrupted shell might never have restored the console
+         * from its last foreground job. Only reclaim our own tty. */
+        pid_t group = getpgid(0);
+        if (group < 0 && errno != ENOSYS) return 1;
+        if (group > 0) {
+            pid_t foreground = tcgetpgrp(STDIN_FILENO);
+            if (foreground >= 0 && foreground != group &&
+                tcsetpgrp(STDIN_FILENO, group) < 0) return 1;
+        }
+    }
 
     char username[64];
     char password[128];
@@ -304,12 +322,20 @@ main(int argc, char **argv)
 
         auth_grant_shell_caps();
 
-        char *argv[] = { login_shell, NULL };
-        execve(shell, argv, environ);
+        /* Only the two in-tree interactive shells implement the ready
+         * handshake. Never give an arbitrary configured program the pipe. */
+        char *notify = supervised ? CONSOLE_SESSION_ARG : NULL;
+        if (supervised && strcmp(shell, "/bin/stsh") && strcmp(shell, "/bin/sh")) {
+            if (fcntl(CONSOLE_SESSION_FD, F_SETFD, FD_CLOEXEC) < 0) return 1;
+            notify = NULL;
+        }
+        char *shell_argv[] = { login_shell, notify, NULL };
+        execve(shell, shell_argv, environ);
         /* Primary shell failed — log errno and try /bin/sh as last resort */
         dprintf(2, "[LOGIN] execve(%s) failed: errno=%d, falling back to /bin/sh\n",
                 shell, errno);
-        char *fb_argv[] = { "-sh", NULL };
+        if (supervised && fcntl(CONSOLE_SESSION_FD, F_SETFD, 0) < 0) return 1;
+        char *fb_argv[] = { "-sh", supervised ? CONSOLE_SESSION_ARG : NULL, NULL };
         execve("/bin/sh", fb_argv, NULL);
         dprintf(2, "[LOGIN] execve(/bin/sh) failed: errno=%d\n", errno);
         return 1;

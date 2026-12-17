@@ -1,0 +1,469 @@
+diff --git a/lumen-calculator/src/main.c b/lumen-calculator/src/main.c
+index 4c09d95..5d87bf7 100644
+--- a/lumen-calculator/src/main.c
++++ b/lumen-calculator/src/main.c
+@@ -596,6 +596,17 @@ static void draw_history(glyph_rect_t r)
+     }
+ }
+ 
++/* A negative value needs all 64 bits even for a tiny magnitude. Keep the
++ * low word on its own line rather than eliding the high bits. */
++static void binary_words(glyph_rect_t r, const char *bits, int size)
++{
++    char high[sizeof(g_st.ent)];
++    int split = (int)strlen(bits) - 32;
++    snprintf(high, sizeof(high), "%.*s", split, bits);
++    glyph_ui_text(&form, glyph_cut_top(&r, r.h/2, 0), size, GLYPH_RIGHT, high, form.colors.ink);
++    glyph_ui_text(&form, r, size, GLYPH_RIGHT, bits + split, form.colors.ink);
++}
++
+ static void display(glyph_rect_t r)
+ {
+     char value[80], caption[168];
+@@ -613,8 +624,12 @@ static void display(glyph_rect_t r)
+         glyph_ui_text(&form, r, r.h < 32 ? 20 : 29, GLYPH_RIGHT, problem, p.error);
+         return;
+     }
++    if (g_st.mode == MODE_PROG && g_st.base == 2 && strlen(value) > 32) {
++        binary_words(r, value, 16);
++        return;
++    }
+     int size = r.h > 64 ? 64 : r.h;
+-    while (size > 23 && glyph_ui_width(&form, size, value) > r.w) size -= 3;
++    while (size > 20 && glyph_ui_width(&form, size, value) > r.w) size -= 3;
+     glyph_ui_text(&form, r, size, GLYPH_RIGHT, value, p.ink);
+ }
+ 
+@@ -624,19 +639,24 @@ static void programmer(glyph_rect_t *area)
+     static const char *const labels[] = {"HEX","DEC","OCT","BIN"};
+     static const char *const names[] = {"base:16","base:10","base:8","base:2"};
+     glyph_rect_t options = glyph_cut_top(area, 30, 5);
++    /* Keep the keypad fixed as the binary value grows to two lines. */
++    glyph_rect_t values = glyph_cut_top(area, 62, 0);
++    long long value = entry_int();
++    int wrap = g_st.base != 2 && (unsigned long long)value > 0xffffffffULL;
+     for (int i = 0; i < 4; i++) {
+         int selected = bases[i] == g_st.base;
+         button(glyph_grid_cell(options,4,1,8,i,0), labels[i], names[i],
+                selected ? GLYPH_PRIMARY : GLYPH_SUBTLE, 0, 15, GLYPH_NONE);
+         if (selected) continue; /* already shown at display size */
+         char number[72];
+-        format_base(number, sizeof(number), entry_int(), bases[i]);
+-        glyph_rect_t line = glyph_cut_top(area, 18, 0);
++        format_base(number, sizeof(number), value, bases[i]);
++        int words = wrap && bases[i] == 2;
++        glyph_rect_t line = glyph_cut_top(&values, words ? 30 : wrap ? 15 : 18, 0);
+         glyph_ui_text(&form, glyph_cut_left(&line, 38, 4), 14, GLYPH_LEFT,
+                       labels[i], form.colors.muted);
+-        glyph_ui_text(&form, line, 15, GLYPH_RIGHT, number, form.colors.ink);
++        if (words) binary_words(line, number, 14);
++        else glyph_ui_text(&form, line, 15, GLYPH_RIGHT, number, form.colors.ink);
+     }
+-    glyph_cut_top(area, 8, 0);
+ }
+ 
+ static void keypad(glyph_rect_t area)
+diff --git a/lumen-editor/src/main.c b/lumen-editor/src/main.c
+index 237d639..22b7c64 100644
+--- a/lumen-editor/src/main.c
++++ b/lumen-editor/src/main.c
+@@ -1198,8 +1198,13 @@ static void footer(glyph_ui_t *u, int line)
+             strcpy(meta,"No matches");
+             ink = p.error;
+         } else strcpy(meta,"Case sensitive");
+-        if (!*message) message = search.field == WITH ?
+-            "Enter replaces · Ctrl+B replaces all" : "Up / Down · Enter selects · Tab to replace";
++        if (!*message) {
++            if (!search.count) message = search.field == WITH ? "Tab to edit search" :
++                search.length ? "Ctrl+U clears search" : "Type to search · Esc to close";
++            else if (search.field == WITH) message = "Enter replaces · Ctrl+B replaces all";
++            else message = w < 480 ? "Enter selects · Tab to replace" :
++                                     "Up / Down · Enter selects · Tab to replace";
++        }
+     } else {
+         snprintf(meta,sizeof(meta),"Ln %d   Col %d%s",line,column(ed.pos)+1,
+                  w < 480 ? "" : ed.crlf ? "     UTF-8   CRLF" : "     UTF-8   LF");
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+index 6e2cc4e..e1acbb6 100644
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -130,6 +130,13 @@ static void message(const char *s, int error)
+     fm.error = error;
+     fm.dirty = 1;
+ }
++static void edit_filter(void)
++{
++    fm.ui.focus = FIND;
++    /* Don't let a past action hide the current match count and keys.
++     * Keep warnings about partial listings and volume access visible. */
++    if (!fm.limited && !path_within(fm.cwd,"/mnt")) message("",0);
++}
+ static void failed(int rc)
+ {
+     glyph_dialog_error(&fm.dialog,rc);
+@@ -716,14 +723,21 @@ static void draw_trash(void)
+                     shelf.index+1>=shelf.count ? GLYPH_DISABLED : 0,"",16,GLYPH_NEXT);
+     if (shelf.count) {
+         trash_entry_t *e = &shelf.entries[shelf.index];
+-        snprintf(text,sizeof(text),"%d of %d  ·  %s  ·  %jd bytes",
+-                 shelf.index+1,shelf.count,e->id,(intmax_t)e->size);
+-        glyph_ui_text(u,(glyph_rect_t){x,y+46,w,28},18,GLYPH_LEFT,e->origin,p.ink);
+-        glyph_ui_text(u,(glyph_rect_t){x,y+77,w,24},16,GLYPH_LEFT,text,p.muted);
++        char dir[GLYPH_PATH];
++        strcpy(dir,e->origin);
++        glyph_parent(dir);
++        snprintf(text,sizeof(text),"%d of %d  ·  %jd bytes  ·  ID %s",
++                 shelf.index+1,shelf.count,(intmax_t)e->size,e->id);
++        glyph_ui_heading(u,(glyph_rect_t){x,y+39,w,25},18,GLYPH_LEFT,glyph_leaf(e->origin),p.ink);
++        glyph_ui_text(u,(glyph_rect_t){x,y+64,w,22},16,
++                      glyph_ui_width(u,16,dir)>w ? GLYPH_RIGHT : GLYPH_LEFT,dir,p.muted);
++        glyph_ui_text(u,(glyph_rect_t){x,y+88,w,22},15,GLYPH_LEFT,text,p.muted);
+     } else glyph_ui_text(u,(glyph_rect_t){x,y+46,w,28},18,GLYPH_LEFT,
+                          shelf.partial ? "No readable items" : "Trash is empty",p.ink);
+-    glyph_ui_text(u,(glyph_rect_t){x,y+110,w,25},15,GLYPH_LEFT,
++    glyph_ui_text(u,(glyph_rect_t){x,y+119,w,25},15,GLYPH_LEFT,
+                   shelf.partial ? "Partial list · Some entries could not be shown" :
++                  !shelf.count ? "Ctrl+D moves a file here from Home." :
++                  shelf.count == 1 ? "Enter to restore · Esc to close" :
+                   "Arrows to browse · Enter to restore · Esc to close",shelf.partial?p.error:p.muted);
+     int disabled = shelf.count ? 0 : GLYPH_DISABLED;
+     glyph_ui_button(u,ERASE_TRASH,(glyph_rect_t){x,y+160,146,36},GLYPH_DANGER,
+@@ -950,7 +964,7 @@ static void action(int cmd)
+     case TERMINAL: rc = launch(fm.cwd,TERMINAL); break;
+     case REFRESH: refresh(NULL); break;
+     case HIDDEN: t->hidden ^= 1; refresh(NULL); break;
+-    case FIND: fm.ui.focus = FIND; break;
++    case FIND: edit_filter(); break;
+     case CLEAR:
+         fm.ui.focus = 0;
+         t->query[0] = 0;
+@@ -1028,7 +1042,7 @@ static void action(int cmd)
+             if (cmd == REMOVE) {
+                 if (!S_ISREG(fm.pending.st_mode) || fm.pending.st_nlink != 1 ||
+                     !strcmp(fm.home,"/") || !path_within(full,fm.home)) {
+-                    message("Trash supports regular files in Home only",1);
++                    message(e->folder ? "Folders cannot go in Trash" : "Trash: regular files in Home only",1);
+                     return;
+                 }
+                 begin(cmd,GLYPH_CONFIRM,"Move to Trash?","Trash",e->name);
+@@ -1067,6 +1081,7 @@ static void key(int k)
+                 t->query[n] = k;
+                 t->query[n+1] = 0;
+             }
++            edit_filter();
+             filter(1);
+             return;
+         }
+@@ -1222,6 +1237,7 @@ static void drop(const lumen_event_t *ev)
+     fm.drop = -1;
+     fm.dirty = 1;
+     if (y < strip()) return; /* never move into a background tab */
++    if (id == TRASH) return; /* browse only; never fall through to a move into cwd */
+     if (x >= list_right() && y >= top()) return; /* the preview isn't a drop target */
+     if (row >= 0 && fm.results[row]->folder) {
+         if (glyph_path_join(dir,fm.cwd,fm.results[row]->name)) return;
+@@ -1356,6 +1372,13 @@ static void places(void)
+     sidebar(TERMINAL,212,"Terminal",GLYPH_TERMINAL,0);
+     sidebar(DISKS,252,"Disk Utility",GLYPH_GRID,0);
+     if (h >= 338) sidebar(REFRESH,292,"Refresh",GLYPH_REFRESH,0);
++    if (h >= 424) {
++        sidebar(TRASH,332,"Trash",GLYPH_NONE,0);
++        glyph_ui_outline(u,(glyph_rect_t){25,346,14,13},3,2,p.muted);
++        glyph_ui_box(u,(glyph_rect_t){23,343,18,2},1,p.muted);
++        glyph_ui_box(u,(glyph_rect_t){29,340,6,2},1,p.muted);
++        glyph_ui_text(u,(glyph_rect_t){112,332,20,36},14,GLYPH_RIGHT,"Y",p.muted);
++    }
+     if (h >= 390) sidebar(HIDDEN,h-52,"Hidden files",GLYPH_EYE,tab()->hidden);
+ }
+ 
+@@ -1662,9 +1685,32 @@ static void draw_item(int n)
+     }
+ }
+ 
++/* Let feedback use both lines of the footer before eliding it. Keep
++ * the view controls stationary when an operation finishes. */
++static void feedback(glyph_rect_t bar)
++{
++    glyph_ui_t *u = &fm.ui;
++    uint32_t ink = fm.error ? u->colors.error : u->colors.muted;
++    char line[sizeof(fm.message)];
++    strcpy(line,fm.message);
++    if (glyph_ui_width(u,15,line) > bar.w) {
++        for (char *gap = strrchr(line,' '); gap; gap = strrchr(line,' ')) {
++            *gap = 0;
++            if (glyph_ui_width(u,14,line) > bar.w) continue;
++            bar.y -= 3;
++            bar.h = 17;
++            glyph_ui_text(u,bar,14,GLYPH_LEFT,line,ink);
++            bar.y += bar.h;
++            glyph_ui_text(u,bar,14,GLYPH_LEFT,fm.message+(gap-line)+1,ink);
++            return;
++        }
++    }
++    glyph_ui_text(u,bar,15,GLYPH_LEFT,fm.message,ink);
++}
++
+ /* Sort key and direction are separate hit targets. Keep both available
+  * even when the sidebar and the hint have folded away. */
+-static void status_bar(const char *count, const char *hint)
++static void status_bar(const char *count)
+ {
+     glyph_ui_t *u = &fm.ui;
+     glyph_colors_t p = u->colors;
+@@ -1686,11 +1732,27 @@ static void status_bar(const char *count, const char *hint)
+         draw_fill_rect(u->surface,x-i,y+dir*(6-i),2,2,p.accent);
+         draw_fill_rect(u->surface,x+i,y+dir*(6-i),2,2,p.accent);
+     }
+-    if (*fm.message) glyph_ui_text(u,bar,15,GLYPH_LEFT,fm.message,fm.error?p.error:p.muted);
++    if (*fm.message) feedback(bar);
+     else {
+         glyph_rect_t total = glyph_cut_left(&bar,glyph_ui_width(u,15,count)+4,10);
+         glyph_ui_text(u,total,15,GLYPH_LEFT,count,*t->query ? p.accent : p.muted);
+-        if (bar.w >= 130) glyph_ui_text(u,bar,15,GLYPH_LEFT,hint,p.muted);
++        const char *hint, *shorter;
++        if (u->focus == FIND) {
++            hint = fm.count ? "Enter to open · Tab to browse · Esc to clear" : "Backspace to edit · Ctrl+U to clear";
++            shorter = fm.count ? "Tab to browse" : "Ctrl+U clears";
++        } else if (*t->query) {
++            hint = "Ctrl+F to edit · Esc to clear";
++            shorter = "Esc clears";
++        } else if (t->grid && current()) {
++            hint = current()->name;
++            shorter = NULL; /* names can elide; instructions should not */
++        } else {
++            hint = "Ctrl+T opens Terminal here";
++            shorter = "Ctrl+T Terminal";
++        }
++        if (shorter && glyph_ui_width(u,15,hint) > bar.w) hint = shorter;
++        if (!shorter || glyph_ui_width(u,15,hint) <= bar.w)
++            glyph_ui_text(u,bar,15,GLYPH_LEFT,hint,p.muted);
+     }
+ }
+ 
+@@ -1719,8 +1781,8 @@ static void paint(void)
+         glyph_ui_text(u,(glyph_rect_t){left,y,right-left,28},21,GLYPH_CENTER,
+                       filtered?"No matches":volumes?"No mounted volumes":"No visible items",p.ink);
+         glyph_ui_text(u,(glyph_rect_t){left,y+28,right-left,24},16,GLYPH_CENTER,
+-                      filtered?"Try a shorter name or press Esc to clear":
+-                      volumes?"Choose Manage disks to mount a drive":"Ctrl+E creates a document here",p.muted);
++                      filtered?"Esc to clear the filter":
++                      volumes?"Use Manage disks to mount":"Ctrl+E to create a document",p.muted);
+     }
+     int end = end_item();
+     for (int i=first_item(); i<end; ++i) draw_item(i);
+@@ -1733,11 +1795,7 @@ static void paint(void)
+     char count[36];
+     if (filtered) snprintf(count,sizeof(count),"%d of %d%s",fm.count,fm.total,fm.limited?"+":"");
+     else snprintf(count,sizeof(count),"%d%s item%s",fm.total,fm.limited?"+":"",fm.total==1?"":"s");
+-    const char *hint = u->focus == FIND && !fm.count ? "Backspace to edit · Ctrl+U to clear" :
+-                       u->focus == FIND ? "Enter to open · Tab to browse · Esc to clear" :
+-                       filtered ? "Ctrl+F to edit · Esc to clear" :
+-                       tab()->grid && current() ? current()->name : "Ctrl+T opens Terminal here";
+-    status_bar(count,hint);
++    status_bar(count);
+     if (fm.nmenu) {
+         glyph_rect_t r = {fm.mx,fm.my,194,fm.nmenu*32+12};
+         glyph_ui_box(u,r,13,p.raised);
+diff --git a/lumen-run/src/main.c b/lumen-run/src/main.c
+index ba51d25..6bf84b4 100644
+--- a/lumen-run/src/main.c
++++ b/lumen-run/src/main.c
+@@ -41,15 +41,18 @@ typedef struct {
+ 
+     char            text[64];
+     int             len;
+-    int             match;        /* index into apps[], -1 = none */
++    int             matches[GLYPH_APPS_MAX];
++    int             found, choice;
+     int             dirty;
+ } run_state_t;
+ 
+ static run_state_t g_st;
++static glyph_ui_t ui;
+ static volatile sig_atomic_t s_term;
+ static void sigterm_handler(int s) { (void)s; s_term = 1; }
+ 
+ enum { CMD_CLOSE = 1 };
++enum { QUERY = 1, OPEN, PREVIOUS, NEXT };
+ 
+ static void publish_menu(void)
+ {
+@@ -67,38 +70,60 @@ static void menu_invoke(uint32_t cmd)
+     }
+ }
+ 
+-/* Preserve the registry order used by Overview and Applications. */
+-static int find_match(void)
++/* The first match stays the default. Never arm an app on an empty query. */
++static void search(void)
+ {
+-    if (!g_st.len) return -1;
+-    for (int i = 0; i < g_st.count; ++i)
+-        if (glyph_app_matches(&g_st.apps[i], g_st.text)) return i;
+-    return -1;
++    g_st.choice = g_st.found = 0;
++    for (int i = 0; g_st.len && i < g_st.count; ++i)
++        if (glyph_app_matches(&g_st.apps[i], g_st.text))
++            g_st.matches[g_st.found++] = i;
++    ui.pressed = 0;
++    g_st.dirty = 1;
++}
++
++static void cycle(int dir)
++{
++    if (g_st.found < 2) return;
++    g_st.choice = (g_st.choice + g_st.found + dir) % g_st.found;
++    ui.pressed = 0;
++    g_st.dirty = 1;
+ }
+ 
+ static void render(void)
+ {
+     if (!g_st.dirty) return;
+     g_st.dirty = 0;
+-    glyph_ui_t ui = {0};
+     glyph_ui_begin_glass(&ui, &g_st.surf, WIN_W);
+     glyph_ui_box(&ui, (glyph_rect_t){0,0,WIN_W,WIN_H}, 0, ui.colors.canvas);
+-    ui.focus = 1;
+-    glyph_ui_field(&ui, 1, (glyph_rect_t){20,18,420,46}, 0, g_st.text,
++    glyph_ui_field(&ui, QUERY, (glyph_rect_t){20,18,420,46}, 0, g_st.text,
+                    "Find an application", GLYPH_SEARCH);
+     glyph_rect_t row = {20,80,420,64};
+-    if (g_st.match < 0) {
++    if (!g_st.found) {
+         glyph_ui_text(&ui, row, GLYPH_BODY, GLYPH_CENTER, g_st.len ?
+-                      "No matching application" : "Type a name, then press Enter to open.", ui.colors.muted);
++                      "No match · Ctrl+U to clear" : "Type a name, then press Enter to open.", ui.colors.muted);
+         lumen_window_present(g_st.lwin);
+         return;
+     }
+-    const glyph_app_t *app = &g_st.apps[g_st.match];
++    const glyph_app_t *app = &g_st.apps[g_st.matches[g_st.choice]];
++    if (g_st.found > 1) {
++        row.w -= 96;
++        glyph_ui_button(&ui, PREVIOUS, (glyph_rect_t){352,92,40,40}, GLYPH_NEUTRAL,
++                        0, "", 16, GLYPH_BACK);
++        glyph_ui_button(&ui, NEXT, (glyph_rect_t){400,92,40,40}, GLYPH_NEUTRAL,
++                        0, "", 16, GLYPH_NEXT);
++    }
++    glyph_ui_add(&ui, OPEN, row, 0);
+     glyph_ui_box(&ui, row, R_LG, ui.colors.tint);
++    if (ui.hover == OPEN)
++        glyph_ui_outline(&ui, row, R_LG, ui.pressed == OPEN ? 2 : 1, ui.colors.accent);
+     glyph_icon_draw(&g_st.surf, app->id, app->name,
+                     glyph_px(&ui,34), glyph_px(&ui,92), glyph_px(&ui,40));
+-    glyph_ui_text(&ui, (glyph_rect_t){90,80,230,64}, GLYPH_LABEL, GLYPH_LEFT, app->name, ui.colors.ink);
+-    glyph_ui_text(&ui, (glyph_rect_t){326,80,92,64}, GLYPH_SMALL, GLYPH_RIGHT, "Open", ui.colors.accent);
++    glyph_ui_text(&ui, (glyph_rect_t){90,85,row.w-84,28}, GLYPH_LABEL, GLYPH_LEFT, app->name, ui.colors.ink);
++    char hint[64];
++    if (g_st.found > 1)
++        snprintf(hint, sizeof(hint), "%d of %d · Arrows · Enter to open", g_st.choice+1, g_st.found);
++    else strcpy(hint,"Enter to open");
++    glyph_ui_text(&ui, (glyph_rect_t){90,112,row.w-80,24}, GLYPH_SMALL, GLYPH_LEFT, hint, ui.colors.accent);
+     lumen_window_present(g_st.lwin);
+ }
+ 
+@@ -106,10 +131,15 @@ static void render(void)
+ static int handle_key(uint8_t k)
+ {
+     if (k == KEY_ESC) return 0;
++    if (k >= 0xf1 && k <= 0xf4) {
++        cycle(k == 0xf1 || k == 0xf4 ? -1 : 1);
++        return 1;
++    }
+     if (k == '\r' || k == '\n') {
+-        if (g_st.match >= 0) {
+-            lumen_invoke(g_st.lfd, g_st.apps[g_st.match].id);
+-            dprintf(2, "[RUN] launch %s\n", g_st.apps[g_st.match].id);
++        if (g_st.found) {
++            const char *id = g_st.apps[g_st.matches[g_st.choice]].id;
++            lumen_invoke(g_st.lfd, id);
++            dprintf(2, "[RUN] launch %s\n", id);
+             return 0;
+         }
+         return 1;                       /* no match: ignore Enter */
+@@ -123,10 +153,9 @@ static int handle_key(uint8_t k)
+         g_st.text[g_st.len++] = (char)k;
+         g_st.text[g_st.len] = '\0';
+     } else {
+-        return 1;                       /* arrows / other: no-op, no redraw */
++        return 1;
+     }
+-    g_st.match = find_match();
+-    g_st.dirty = 1;
++    search();
+     return 1;
+ }
+ 
+@@ -153,7 +182,7 @@ int main(int argc, char **argv)
+ 
+     g_st.count = glyph_apps_scan(g_st.apps, GLYPH_APPS_MAX);
+     if (g_st.count < 0) g_st.count = 0;
+-    g_st.match = -1;
++    ui.focus = QUERY;
+ 
+     font_init();
+     dprintf(2, "[RUN] connected %dx%d apps=%d\n", g_st.lwin->w, g_st.lwin->h, g_st.count);
+@@ -181,11 +210,17 @@ int main(int argc, char **argv)
+                 break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE)
+                 menu_invoke(ev.menu.command);
+-            if (ev.type == LUMEN_EV_MOUSE && ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
+-                (ev.mouse.buttons & 1)) {
+-                int x = ev.mouse.x * WIN_W / g_st.surf.w;
+-                int y = ev.mouse.y * WIN_W / g_st.surf.w;
+-                if (x >= 20 && x < 440 && y >= 80 && y < 144 && !handle_key('\r')) break;
++            if (ev.type == LUMEN_EV_FOCUS) {
++                ui.focus = ev.focus.focused ? QUERY : 0;
++                ui.hover = ui.pressed = 0;
++                g_st.dirty = 1;
++            }
++            if (ev.type == LUMEN_EV_MOUSE) {
++                int hover = ui.hover, pressed = ui.pressed;
++                int id = glyph_ui_pointer(&ui,ev.mouse.x,ev.mouse.y,ev.mouse.evtype,ev.mouse.buttons);
++                if (id == OPEN && !handle_key('\r')) break;
++                if (id == PREVIOUS || id == NEXT) cycle(id == PREVIOUS ? -1 : 1);
++                if (hover != ui.hover || pressed != ui.pressed) g_st.dirty = 1;
+             }
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed &&
+                 !handle_key((uint8_t)ev.key.keycode))
+diff --git a/lumen-settings/src/view.c b/lumen-settings/src/view.c
+index b63fd50..5745dc6 100644
+--- a/lumen-settings/src/view.c
++++ b/lumen-settings/src/view.c
+@@ -304,18 +304,21 @@ static void shortcuts(void)
+     static const struct { const char *keys, *label; } items[] = {
+         {"Alt + /", "Navigate the menu bar"},
+         {"Alt + Space", "Find an app or window"},
++        {"Ctrl + Alt + R", "Run an app by name"},
+         {"Alt + `", "Show window previews"},
+         {"Alt + N / P", "Next / previous window"},
++        {"Alt + M", "Minimize"},
++        {"Alt + W / Q", "Close window / quit app"},
+         {"Alt + G / R", "Move / resize with arrows"},
+         {"Alt + 1 / 2", "Tile left / right"},
+         {"Alt + 3 / 0", "Maximize / restore or center"},
+-        {"Alt + M", "Minimize"},
+-        {"Alt + W / Q", "Close window / quit app"},
+         {"Ctrl + Alt + T", "Toggle quick terminal"},
++        {"Print Screen", "Take a screenshot"},
+         {"Ctrl + Alt + L", "Lock screen"},
+         {"Ctrl + Alt + Q", "Review sign-out"}
+     };
+-    int step = compact ? 38 : 48, h = 151+6*step;
++    int count = sizeof(items)/sizeof(items[0]), rows = (count+1)/2;
++    int step = compact ? 34 : 48, h = 151+rows*step;
+     int x0 = (ui->width-726)/2, y = (ui->height-h)/2;
+     draw_blend_rect(ui->surface,0,0,ui->surface->w,ui->surface->h,0x080c1a,146);
+     glyph_ui_begin(ui,&app.surface,ui->width);
+@@ -323,8 +326,8 @@ static void shortcuts(void)
+     box(rect(x0,y,726,h),18,p.canvas);
+     glyph_ui_outline(ui,rect(x0,y,726,h),18,1,p.line);
+     glyph_ui_heading(ui,rect(x0+22,y+9,450,44),25,GLYPH_LEFT,"Keyboard shortcuts",p.ink);
+-    for (int i=0; i<12; ++i) {
+-        int col = x0+20+348*(i/6), line = y+60+step*(i%6);
++    for (int i=0; i<count; ++i) {
++        int col = x0+20+348*(i/rows), line = y+60+step*(i%rows);
+         glyph_rect_t cap = rect(col,line,112,29);
+         box(cap,8,p.tint);
+         center(cap,15,items[i].keys,p.accent);

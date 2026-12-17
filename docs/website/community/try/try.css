@@ -1,0 +1,38 @@
+body { background: radial-gradient(ellipse at 75% 5%, #262643, transparent 60%); }
+main.wrap, footer.wrap { max-width: 64rem; }
+.back { color: var(--ink); text-decoration: none; font-size: .94rem; }
+.back:hover { color: var(--sun); }
+.intro { margin: 2rem 0; display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 1rem; }
+.intro > p { max-width: 25rem; }
+.eyebrow { margin-bottom: .6rem; }
+h1 { font-size: clamp(2rem, 4vw, 3.25rem); }
+#console { background: black; border: 1px solid #ffffff30; border-radius: 1.25rem; overflow: hidden; box-shadow: 0 20px 75px #0005; }
+.toolbar, .controls, #state, .launch, footer { display: flex; align-items: center; gap: .7rem; }
+.toolbar { padding: .65rem 1.1rem; background: var(--panel); justify-content: space-between; min-height: 3.9rem; font-size: .9rem; flex-wrap: wrap; }
+#state::before { content: ""; width: .55rem; height: .55rem; flex: none; border-radius: 50%; background: var(--sun); }
+#console.running #state::before { background: #71e3be; }
+.controls button { background: #ffffff0c; border: 1px solid #ffffff40; border-radius: .65rem; padding: .42rem 1rem; }
+.controls button:hover { background: #ffffff22; }
+.viewport { position: relative; height: clamp(24rem, 66svh, 46rem); }
+.demo-frame { width: 100%; height: 100%; display: block; border: 0; }
+.viewport:focus-within { outline: 2px solid var(--lilac); outline-offset: -2px; }
+#console:fullscreen { border: 0; border-radius: 0; display: flex; flex-direction: column; }
+#console:fullscreen .viewport { flex: 1; height: auto; min-height: 0; }
+#idle, .launch { position: absolute; inset: 0; }
+#idle img { width: 100%; height: 100%; object-fit: cover; }
+.launch { background: #080d20a8; backdrop-filter: blur(4px); justify-content: center; flex-direction: column; text-align: center; padding: 1rem; }
+.launch span { color: #e9e9ff; font-size: .88rem; }
+.instructions { margin-block: 2.4rem; display: grid; grid-template-columns: 1fr 1fr; gap: 2rem 4rem; }
+.instructions h2 { font-size: 1.2rem; letter-spacing: -.025em; margin-bottom: .7rem; }
+.instructions p { font-size: .96rem; line-height: 1.85; }
+footer { padding-block: 2rem; border-top: 1px solid var(--line); flex-wrap: wrap; gap: .5rem 1.6rem; color: var(--soft); font-size: .85rem; }
+@media (max-width: 46rem) {
+  .instructions { grid-template-columns: 1fr; }
+  .intro { margin-top: 1.4rem; }
+  .intro > p { max-width: 100%; }
+  .toolbar { padding: .7rem .95rem; }
+  .controls { gap: .5rem; }
+  .controls button { padding: .4rem .7rem; }
+  .viewport { height: auto; aspect-ratio: 4 / 3; min-height: 13rem; }
+  #console:fullscreen .viewport { aspect-ratio: auto; }
+}

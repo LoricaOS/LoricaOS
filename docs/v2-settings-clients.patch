@@ -1,0 +1,292 @@
+diff --git a/lumen-2048/src/main.c b/lumen-2048/src/main.c
+--- a/lumen-2048/src/main.c
++++ b/lumen-2048/src/main.c
+@@ -338,6 +338,10 @@
+         int r = lumen_wait_event(g.lfd, &ev, 100);
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+diff --git a/lumen-calculator/src/main.c b/lumen-calculator/src/main.c
+--- a/lumen-calculator/src/main.c
++++ b/lumen-calculator/src/main.c
+@@ -788,6 +788,10 @@
+         if (r < 0) break;
+ 
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g_st.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+diff --git a/lumen-calendar/src/main.c b/lumen-calendar/src/main.c
+--- a/lumen-calendar/src/main.c
++++ b/lumen-calendar/src/main.c
+@@ -389,6 +389,11 @@
+         update_clock();
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g.dirty = 1;
++                update_clock();
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             else if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+             else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+diff --git a/lumen-editor/src/main.c b/lumen-editor/src/main.c
+--- a/lumen-editor/src/main.c
++++ b/lumen-editor/src/main.c
+@@ -495,6 +495,10 @@
+         int n = lumen_wait_event(fd,&ev,-1);
+         if (n < 0) break;
+         if (!n) continue;
++        if (ev.type == LUMEN_EV_THEME) {
++            glyph_theme_load();
++            ed.dirty = 1;
++        }
+         if (ev.type == LUMEN_EV_CLOSE_REQUEST) {
+             ed.mode = NORMAL;
+             ed.pending = 0;
+diff --git a/lumen-feeds/src/main.c b/lumen-feeds/src/main.c
+--- a/lumen-feeds/src/main.c
++++ b/lumen-feeds/src/main.c
+@@ -1110,6 +1110,10 @@
+         int r = lumen_wait_event(A.lfd, &ev, 50);
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                A.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed)
+                 handle_key((char)ev.key.keycode);
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -495,7 +495,7 @@
+             clock_gettime(CLOCK_MONOTONIC,&time);
+             long now = time.tv_sec*1000+time.tv_nsec/1000000;
+             select_row(row);
+-            if (fm.last == row && now-fm.last_click < 400) {
++            if (fm.last == row && now-fm.last_click < g_glyph_theme.double_click_ms) {
+                 fm.last = -1;
+                 action(OPEN);
+                 return;
+@@ -711,6 +711,10 @@
+         int n = lumen_wait_event(fd,&ev,-1);
+         if (n < 0) break;
+         if (!n) continue;
++        if (ev.type == LUMEN_EV_THEME) {
++            glyph_theme_load();
++            fm.dirty = 1;
++        }
+         if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+         if (ev.type == LUMEN_EV_RESIZED) {
+             if (!lumen_window_apply_resize(fm.win,ev.resized.new_w,ev.resized.new_h)) {
+diff --git a/lumen-imageviewer/src/main.c b/lumen-imageviewer/src/main.c
+--- a/lumen-imageviewer/src/main.c
++++ b/lumen-imageviewer/src/main.c
+@@ -619,6 +619,10 @@
+         if (r < 0) break;
+ 
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g_v.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+                 char k = (char)ev.key.keycode;
+diff --git a/lumen-minesweeper/src/main.c b/lumen-minesweeper/src/main.c
+--- a/lumen-minesweeper/src/main.c
++++ b/lumen-minesweeper/src/main.c
+@@ -507,6 +507,10 @@
+         int r = lumen_wait_event(g.lfd, &ev, 100);
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+ 
+             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+diff --git a/lumen-netman/src/main.c b/lumen-netman/src/main.c
+--- a/lumen-netman/src/main.c
++++ b/lumen-netman/src/main.c
+@@ -439,6 +439,10 @@
+         if (r < 0) break;
+ 
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g_st.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+diff --git a/lumen-run/src/main.c b/lumen-run/src/main.c
+--- a/lumen-run/src/main.c
++++ b/lumen-run/src/main.c
+@@ -173,6 +173,10 @@
+         int r = lumen_wait_event(g_st.lfd, &ev, 500);
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g_st.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST)
+                 break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE)
+diff --git a/lumen-snake/src/main.c b/lumen-snake/src/main.c
+--- a/lumen-snake/src/main.c
++++ b/lumen-snake/src/main.c
+@@ -358,6 +358,10 @@
+         int r = lumen_wait_event(g.lfd, &ev, timeout);
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+diff --git a/lumen-sysmon/src/main.c b/lumen-sysmon/src/main.c
+--- a/lumen-sysmon/src/main.c
++++ b/lumen-sysmon/src/main.c
+@@ -561,6 +561,10 @@
+             scan_procs();
+             g_st.dirty = 1;
+         } else if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g_st.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST)
+                 break;
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed)
+diff --git a/lumen-terminal/src/main.c b/lumen-terminal/src/main.c
+--- a/lumen-terminal/src/main.c
++++ b/lumen-terminal/src/main.c
+@@ -324,6 +324,10 @@
+                 lumen_event_t ev;
+                 int r;
+                 while ((r = lumen_poll_event(lfd, &ev)) == 1) {
++                    if (ev.type == LUMEN_EV_THEME) {
++                        glyph_theme_load();
++                        dirty = 1;
++                    }
+                     if (ev.type == LUMEN_EV_CLOSE_REQUEST) {
+                         done = 1;
+                         break;
+diff --git a/lumen-tunes/src/main.c b/lumen-tunes/src/main.c
+--- a/lumen-tunes/src/main.c
++++ b/lumen-tunes/src/main.c
+@@ -24,6 +24,7 @@
+ #include <lumen_client.h>
+ #include "font.h"
+ #include "audio.h"
++#include "media_gain.h"
+ 
+ #define SYS_AUDIO_STOP 504
+ 
+@@ -248,7 +249,7 @@
+ {
+     if (!g_t.has_file || g_t.status == ST_PLAYING) return;
+     g_t.dur_ms = audio_duration_ms(g_t.path);
+-    pid_t pid = audio_play_file_async(g_t.path);
++    pid_t pid = audio_play_filtered_async(g_t.path,media_gain_apply);
+     if (pid < 0) return;
+     g_t.pid = pid;
+     g_t.start_ms = now_ms();
+@@ -389,6 +390,10 @@
+ 
+         if (r < 0) break;
+         if (r == 1) {
++            if (ev.type == LUMEN_EV_THEME) {
++                glyph_theme_load();
++                g_t.dirty = 1;
++            }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             else if (ev.type == LUMEN_EV_MENU_INVOKE) {
+                 menu_invoke(ev.menu.command);
+diff --git a/lumen-video/src/main.c b/lumen-video/src/main.c
+--- a/lumen-video/src/main.c
++++ b/lumen-video/src/main.c
+@@ -38,6 +38,7 @@
+ #include "draw.h"
+ #include "font.h"
+ #include "lumen_client.h"
++#include "media_gain.h"
+ 
+ #define SYS_AUDIO_POSITION 505
+ #define SYS_AUDIO_STOP     504
+@@ -102,6 +103,7 @@
+                                       (const uint8_t **)frm->extended_data,
+                                       frm->nb_samples);
+                 if (got > 0) {
++                    media_gain_apply(obuf,got);
+                     size_t want = (size_t)got * 4, done = 0;
+                     while (done < want && !g_quit) {
+                         ssize_t n = write(fd, (char *)obuf + done, want - done);
+@@ -305,6 +307,15 @@
+     lumen_window_set_menu(win, &m);
+ }
+ 
++static void draw_idle(player_t *p)
++{
++    draw_fill_rect(&p->surf, 0, 0, p->w, p->h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
++    draw_text_ui(&p->surf, 40, 48, "Open a video from Files", THEME_TEXT);
++    draw_text_ui(&p->surf, 40, 76,
++                 "Select a video file to start playback.", glyph_glass_muted());
++    lumen_window_present(p->win);
++}
++
+ int main(int argc, char **argv)
+ {
+     /* -shot <file> [frame]: offscreen render smoke test (no compositor). */
+@@ -333,15 +344,12 @@
+     publish_menu(p.win, g_path != NULL);
+ 
+     if (!g_path) {
+-        draw_fill_rect(&p.surf, 0, 0, p.w, p.h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+-        draw_text_ui(&p.surf, 40, 48, "Open a video from Files", THEME_TEXT);
+-        draw_text_ui(&p.surf, 40, 76,
+-                     "Select a video file to start playback.", glyph_glass_muted());
+-        lumen_window_present(p.win);
++        draw_idle(&p);
+         dprintf(2, "[VIDEO] idle — waiting for a file\n");
+         while (!g_quit) {
+             lumen_event_t ev;
+             int r = lumen_wait_event(lfd, &ev, -1);
++            if (r == 1 && ev.type == LUMEN_EV_THEME) { glyph_theme_load(); draw_idle(&p); }
+             if (r < 0 || (r == 1 &&
+                 (ev.type == LUMEN_EV_CLOSE_REQUEST ||
+                  (ev.type == LUMEN_EV_MENU_INVOKE &&
+@@ -397,6 +405,7 @@
+         /* Drain Lumen events (non-blocking-ish; short timeout keeps us live). */
+         lumen_event_t ev;
+         while (lumen_poll_event(lfd, &ev) == 1) {
++            if (ev.type == LUMEN_EV_THEME) glyph_theme_load();
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) { g_quit = 1; break; }
+             if (ev.type == LUMEN_EV_MENU_INVOKE) {
+                 if (ev.menu.command == CMD_STOP) {
+@@ -459,6 +468,7 @@
+             nanosleep(&twait, NULL);
+             lumen_event_t e2;
+             while (lumen_poll_event(lfd, &e2) == 1) {
++                if (e2.type == LUMEN_EV_THEME) glyph_theme_load();
+                 if (e2.type == LUMEN_EV_CLOSE_REQUEST ||
+                     (e2.type == LUMEN_EV_KEY && e2.key.pressed &&
+                      ((uint8_t)e2.key.keycode == 'q' || (uint8_t)e2.key.keycode == 0x1B)))

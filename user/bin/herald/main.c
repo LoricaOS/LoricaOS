@@ -149,6 +149,17 @@ static int caps_are_safe(const char *caps, char *bad, size_t badsz)
     return 1;
 }
 
+static int package_manifest(const unsigned char *buf, size_t len, herald_manifest_t *m)
+{
+    const unsigned char *md;
+    size_t ms;
+    if (tar_find_mem(buf, len, "manifest", &md, &ms) != 1 || manifest_parse(md, ms, m)) {
+        fprintf(stderr, "herald: missing or invalid manifest\n");
+        return -1;
+    }
+    return 0;
+}
+
 /*
  * Load a package file, verify its detached signature against the trusted key,
  * and parse its manifest. On success buf and len hold the (caller-freed) package
@@ -161,9 +172,7 @@ static int load_verified_pkg(const char *path, unsigned char **buf,
     char sigpath[1024];
     unsigned char *sig = NULL;
     size_t siglen = 0;
-    const unsigned char *md = NULL;
-    size_t ms = 0;
-    int ok, found;
+    int ok;
 
     if (read_file(path, buf, len) != 0) {
         fprintf(stderr, "herald: cannot read %s: %s\n", path, strerror(errno));
@@ -190,14 +199,7 @@ static int load_verified_pkg(const char *path, unsigned char **buf,
         return -1;
     }
 
-    found = tar_find_mem(*buf, *len, "manifest", &md, &ms);
-    if (found != 1) {
-        fprintf(stderr, "herald: package has no manifest\n");
-        free(*buf);
-        return -1;
-    }
-    if (manifest_parse(md, ms, m) != 0) {
-        fprintf(stderr, "herald: invalid manifest\n");
+    if (package_manifest(*buf, *len, m)) {
         free(*buf);
         return -1;
     }
@@ -292,7 +294,7 @@ static int transaction_finish(int ok)
     else txn_abort();
     db_set_path(NULL);
     if (rc != 0) {
-        fprintf(stderr, "herald: update transaction rolled back\n");
+        fprintf(stderr, "herald: transaction failed; check installed state before retrying\n");
         return -1;
     }
     if (syscall(SYS_INSTALL_COMMIT) != 0)
@@ -413,49 +415,71 @@ static int cmd_list(void)
     return 0;
 }
 
-/* Install an already-AUTHENTICATED package (verified by signature for local
- * files, or by the signed-metadata hash for repo downloads). Parses the
- * manifest, enforces the capability allow-list, extracts the bundle into
- * /apps/<id>/, writes the cap policy, and records it in the db. Returns 0. */
-static int install_bytes(const unsigned char *buf, size_t len)
+/* Run after authentication, before creating any transaction. A release
+ * downgrade is not a rollback: only the retained journal can restore the
+ * previous package set. The ordinary app override does not apply here. */
+static int preflight(const unsigned char *buf, size_t len, const herald_manifest_t *m)
 {
-    herald_manifest_t m;
     const unsigned char *md;
     size_t ms;
-    const char *err = NULL;
-    char prefix[80], badcap[64], cp[768], hex[65];
-    unsigned char dg[32];
-    herald_db_entry_t e;
-    int owner_fd;
-
-    if (tar_find_mem(buf, len, "manifest", &md, &ms) != 1) {
-        fprintf(stderr, "herald: package has no manifest\n");
+    herald_db_entry_t cur;
+    int found = db_find(m->id, &cur);
+    if (found < 0) {
+        fprintf(stderr, "herald: database error\n");
         return -1;
     }
-    if (manifest_parse(md, ms, &m) != 0) {
-        fprintf(stderr, "herald: invalid manifest\n");
+    int release = !strcmp(m->id, "loricaos-release");
+    if (tar_find_mem(buf, len, "var/lib/lorica-update/pending", &md, &ms) != 0 ||
+        tar_find_mem(buf, len, &HERALD_UPDATE_PENDING[1], &md, &ms) != release) {
+        fprintf(stderr, "herald: invalid system update marker\n");
         return -1;
     }
-
-    /* Anti-rollback guard. herald's signature chain (signed Release → Packages
-     * SHA → package SHA) authenticates package CONTENT but not FRESHNESS, so a
-     * network MITM can replay an older, still-validly-signed Release+Packages
-     * +package to force a downgrade to a known-vulnerable version (a classic
-     * freeze/rollback attack, made easier by the unauthenticated `curl -k`
-     * transport). Refuse to replace an installed package with a strictly-older
-     * version; reinstalling the same version (repair) is allowed. A genuine
-     * intentional downgrade can set HERALD_ALLOW_DOWNGRADE=1. */
-    {
-        herald_db_entry_t cur;
-        if (db_find(m.id, &cur) == 1 &&
-            herald_version_gt(cur.version, m.version) &&
-            getenv("HERALD_ALLOW_DOWNGRADE") == NULL) {
-            fprintf(stderr, "herald: refusing to downgrade %s (%s installed, "
-                    "%s offered); set HERALD_ALLOW_DOWNGRADE=1 to override\n",
-                    m.id, cur.version, m.version);
+    if (release) {
+        herald_db_entry_t meta;
+        int desktop = db_find("desktop", &meta);
+        int greeter = access("/bin/bastion", X_OK) == 0;
+        if (!found || (!greeter && errno != ENOENT) || desktop != greeter ||
+            !release_compatible(m, HERALD_ARCH, desktop, cur.version)) {
+            fprintf(stderr, "herald: incompatible release schema, profile, architecture or version\n");
             return -1;
         }
+    } else if (found && herald_version_gt(cur.version, m->version) &&
+               getenv("HERALD_ALLOW_DOWNGRADE") == NULL) {
+        fprintf(stderr, "herald: refusing to downgrade %s (%s installed, "
+                "%s offered); set HERALD_ALLOW_DOWNGRADE=1 to override\n",
+                m->id, cur.version, m->version);
+        return -1;
     }
+    return 0;
+}
+
+static int record_package(int owner_fd, const herald_manifest_t *m,
+                          const unsigned char *buf, size_t len)
+{
+    unsigned char dg[32];
+    herald_db_entry_t e;
+    herald_sha256(buf, len, dg);
+    hex32(dg, e.sha256);
+    /* The parser zero-fills these fixed-width DB fields and rejects
+     * overlong identities. Record the exact identity we preflighted. */
+    memcpy(e.id, m->id, sizeof(e.id));
+    memcpy(e.version, m->version, sizeof(e.version));
+    memcpy(e.exec, m->exec, sizeof(e.exec));
+    if (owner_finish(owner_fd, m->id) || db_put(&e)) {
+        fprintf(stderr, "herald: failed to stage package database\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* The caller has authenticated and preflighted this exact payload. */
+static int install_bytes(const unsigned char *buf, size_t len)
+{
+    const char *err = NULL;
+    char prefix[80], badcap[64], cp[768];
+    herald_manifest_t m;
+    int owner_fd;
+    if (package_manifest(buf, len, &m)) return -1;
 
     /* System package (class=system): a first-party, signature-trusted package
      * (the desktop stack). Its signature is already verified — load_verified_pkg
@@ -472,12 +496,6 @@ static int install_bytes(const unsigned char *buf, size_t len)
      * caps.d files take effect on the commit below; no anchor_register is needed
      * because the stack grants caps only under the builtin anchors /bin + /apps. */
     if (m.is_system) {
-        /* Legacy update markers cannot drive the protected recovery protocol. */
-        if (tar_find_mem(buf, len, "var/lib/lorica-update/pending", &md, &ms) == 1) {
-            fprintf(stderr, "herald: legacy system-update package requires a "
-                            "rebuilt release with protected update state\n");
-            return -1;
-        }
         owner_fd = txn_owner_open(m.id);
         if (owner_fd < 0) {
             fprintf(stderr, "herald: cannot create package file list\n");
@@ -497,17 +515,7 @@ static int install_bytes(const unsigned char *buf, size_t len)
             return -1;
         }
 
-        herald_sha256(buf, len, dg);
-        hex32(dg, hex);
-        memset(&e, 0, sizeof(e));
-        strncpy(e.id, m.id, sizeof(e.id) - 1);
-        strncpy(e.version, m.version, sizeof(e.version) - 1);
-        strncpy(e.exec, m.exec, sizeof(e.exec) - 1);   /* "" for system pkgs */
-        strncpy(e.sha256, hex, sizeof(e.sha256) - 1);
-        if (owner_finish(owner_fd, m.id) != 0 || db_put(&e) != 0) {
-            fprintf(stderr, "herald: failed to stage package database\n");
-            return -1;
-        }
+        if (record_package(owner_fd, &m, buf, len)) return -1;
 
         printf("installed system package %s %s\n", m.id, m.version);
         return 0;
@@ -718,17 +726,7 @@ static int install_bytes(const unsigned char *buf, size_t len)
         }
     }
 
-    herald_sha256(buf, len, dg);
-    hex32(dg, hex);
-    memset(&e, 0, sizeof(e));
-    strncpy(e.id, m.id, sizeof(e.id) - 1);
-    strncpy(e.version, m.version, sizeof(e.version) - 1);
-    strncpy(e.exec, m.exec, sizeof(e.exec) - 1);
-    strncpy(e.sha256, hex, sizeof(e.sha256) - 1);
-    if (owner_finish(owner_fd, m.id) != 0 || db_put(&e) != 0) {
-        fprintf(stderr, "herald: failed to stage package database\n");
-        return -1;
-    }
+    if (record_package(owner_fd, &m, buf, len)) return -1;
 
     printf("installed %s %s -> /apps/%s\n", m.id, m.version, m.id);
     return 0;
@@ -776,7 +774,7 @@ static int cmd_install(const char *path)
     if (load_verified_pkg(path, &buf, &len, &m) != 0) {
         return 1;
     }
-    if (transaction_begin() != 0) {
+    if (preflight(buf, len, &m) != 0 || transaction_begin() != 0) {
         free(buf);
         return 1;
     }
@@ -840,6 +838,10 @@ static int resolve(const char *name, herald_stanza_t *set, int *count, int max,
         if (installed)
             return 0;   /* locally installed package, not managed by this repo */
         fprintf(stderr, "herald: package '%s' not found in any repository\n", name);
+        return -1;
+    }
+    if (installed && !strcmp(name, "loricaos-release") && herald_version_gt(de.version, st.version)) {
+        fprintf(stderr, "herald: refusing to downgrade the system release\n");
         return -1;
     }
     if (installed && !herald_version_gt(st.version, de.version)) {
@@ -911,6 +913,13 @@ static int apply_set(herald_stanza_t *set, int count)
         if (strcmp(hex, st->sha256) != 0) {
             fprintf(stderr, "herald: %s failed its hash check (signed metadata "
                             "mismatch) — refusing\n", st->name);
+            free(pb);
+            return 1;
+        }
+        herald_manifest_t m;
+        if (package_manifest(pb, pl, &m) || strcmp(m.id, st->name) ||
+            strcmp(m.version, st->version) || preflight(pb, pl, &m)) {
+            fprintf(stderr, "herald: incompatible package or catalog mismatch: %s\n", st->name);
             free(pb);
             return 1;
         }
@@ -1023,24 +1032,27 @@ static int cmd_remove(const char *id)
         return 1;
     }
 
-    /* Validate persisted exec names before using the legacy removal paths. */
-    if (!manifest_is_bare_name(e.exec)) {
-        fprintf(stderr, "herald: refusing %s: database entry has a malformed "
-                        "exec field '%s' (not a bare filename)\n", id, e.exec);
+    /* System packages have no single exec. Their protected owner list
+     * is authoritative; never guess a bundle path from the package id. */
+    if (!strcmp(id, "loricaos-release")) {
+        fprintf(stderr, "herald: the system release cannot be removed\n");
         return 1;
     }
-
     snprintf(owner, sizeof(owner), HERALD_DB_DIR "/owners/%s.list", id);
     if (access(owner, F_OK) == 0) {
         if (transaction_begin() != 0)
             return 1;
-        if (txn_remove_owned(id) != 0 || db_remove(id) != 0 ||
-            transaction_finish(1) != 0)
+        if (transaction_finish(txn_remove_owned(id) == 0 && db_remove(id) == 0) != 0)
             return 1;
         printf("removed %s\n", id);
         return 0;
     }
 
+    /* Only the legacy app fallback uses the persisted exec name. */
+    if (errno != ENOENT || !manifest_is_bare_name(e.exec)) {
+        fprintf(stderr, "herald: refusing %s: no usable owner list or app executable\n", id);
+        return 1;
+    }
     snprintf(p, sizeof(p), "/apps/%s/%s", id, e.exec);
     unlink(p);
     snprintf(p, sizeof(p), "/apps/%s/app.ini", id);
@@ -1114,6 +1126,10 @@ int main(int argc, char **argv)
             syscall(SYS_INSTALL_COMMIT);
         printf("system update %s\n", argv[2]);
         return 0;
+    }
+    if (recovery < 0) {
+        fprintf(stderr, "herald: unreadable or unsupported transaction; recovery stopped\n");
+        return 1;
     }
     if (recovery != 0) {
         fprintf(stderr, "herald: system update is awaiting its kernel; run "

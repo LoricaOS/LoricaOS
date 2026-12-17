@@ -1,0 +1,21 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -14,4 +14,4 @@
+ FFI = build/ffmpeg-install
+-CFLAGS = -O2 -fno-pie -no-pie -Wl,--build-id=none -Wall \
++CFLAGS = -Wl,--gc-sections -O2 -fno-pie -no-pie -Wl,--build-id=none -Wall \
+          -DAEGIS_VERSION=\"$(VERSION)\" -Itoolkit/include -I$(FFI)/include
+ SRCS = $(wildcard src/*.c)
+diff --git a/tools/build-ffmpeg.sh b/tools/build-ffmpeg.sh
+--- a/tools/build-ffmpeg.sh
++++ b/tools/build-ffmpeg.sh
+@@ -31,7 +31,7 @@
+   --arch="$ARCH" \
+   --target-os=linux \
+   --prefix="$OUT" \
+-  --extra-cflags="-O2 -fno-pie" \
++  --enable-small --extra-cflags="-ffunction-sections -fdata-sections -fno-pie" \
+   --extra-ldflags="-static -no-pie" \
+   --pkg-config=false \
+   --enable-static --disable-shared \

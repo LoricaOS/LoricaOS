@@ -1,0 +1,47 @@
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -257,8 +257,7 @@ void activate(int id)
+         app.confirm = u->pressed = u->hover = 0;
+         u->focus = pending;
+         if (id == CANCEL) { dprintf(2,"[SETTINGS] cancelled\n"); return; }
+-        if (pending == RESTART || pending == HALT) request(pending == RESTART ? "reboot" : "poweroff");
+-        else if (pending == RESET) preference(RESET);
++        if (pending == RESET) preference(RESET);
+         else apply_system(pending);
+         return;
+     }
+@@ -289,7 +288,9 @@ void activate(int id)
+     case LOGIN:
+         if (app.info.login == 1 || (app.info.login == 0 && app.info.root_account)) confirm(id);
+         break;
+-    case RESET: case RESTART: case HALT: case SYNC: confirm(id); break;
++    case RESTART: request("request-restart"); break;
++    case HALT: request("request-shutdown"); break;
++    case RESET: case SYNC: confirm(id); break;
+     case HOST: u->focus = HOST; break;
+     case VOLUME: return;
+     case RENAME:
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -645,10 +645,6 @@ static void modal(void)
+     switch (app.confirm) {
+     case RESET: title = "Restore default appearance?"; ok = "Restore";
+         notice = "Use Dark, Indigo, Frosted and the LoricaOS wallpaper."; break;
+-    case HALT: case RESTART:
+-        title = app.confirm == HALT ? "Power off this computer?" : "Restart this computer?";
+-        ok = app.confirm == HALT ? "Power Off" : "Restart";
+-        notice = "All apps will close. Save your work first."; break;
+     case LOGIN:
+         title = app.info.login ? "Turn off automatic login?" : "Enable automatic login for root?";
+         notice = app.info.login ? "The next boot will require sign-in." :
+@@ -667,7 +663,7 @@ static void modal(void)
+     text(rect(left+24,y+60,504,35),16,notice,p.muted);
+     button(CANCEL,rect(left+237,y+121,132,41),"Cancel",GLYPH_NEUTRAL);
+     button(ACCEPT,rect(left+381,y+121,145,41),ok,
+-           app.confirm == RESTART || app.confirm == HALT || app.confirm == LOGIN ? GLYPH_DANGER : GLYPH_PRIMARY);
++           app.confirm == LOGIN ? GLYPH_DANGER : GLYPH_PRIMARY);
+ }
+ 
+ void render(void)

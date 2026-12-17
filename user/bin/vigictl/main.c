@@ -58,6 +58,26 @@ main(int argc, char **argv)
 
     const char *cmd = argv[1];
 
+    /* The supervisor's stdout is not the requesting terminal. */
+    if (strcmp(cmd, "status") == 0) {
+        FILE *f = fopen("/run/vigil.status", "r");
+        if (!f) { perror("vigictl: service status unavailable"); return 1; }
+        printf("%-20s %-10s %6s %8s  %s\n", "Service", "State", "PID", "Restarts", "Last failure");
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char name[64], state[16], detail[80];
+            int pid, restarts;
+            if (sscanf(line, "%63[^\t]\t%15[^\t]\t%d\t%d\t%79[^\n]",
+                       name, state, &pid, &restarts, detail) != 5 ||
+                printf("%-20s %-10s %6d %8d  %s\n", name, state, pid, restarts, detail) < 0) {
+                fclose(f);
+                return 1;
+            }
+        }
+        int failed = ferror(f);
+        return fclose(f) || failed || fflush(stdout);
+    }
+
     pid_t pid = read_vigil_pid();
     if (pid <= 0) {
         return 1;
@@ -69,11 +89,9 @@ main(int argc, char **argv)
     }
 
     char buf[192];
-    if (strcmp(cmd, "status") == 0) {
-        snprintf(buf, sizeof(buf), "status");
-    } else if ((strcmp(cmd, "start")   == 0 ||
-                strcmp(cmd, "stop")    == 0 ||
-                strcmp(cmd, "restart") == 0) && argc >= 3) {
+    if ((strcmp(cmd, "start")   == 0 ||
+         strcmp(cmd, "stop")    == 0 ||
+         strcmp(cmd, "restart") == 0) && argc >= 3) {
         snprintf(buf, sizeof(buf), "%s %s", cmd, argv[2]);
     } else {
         usage();

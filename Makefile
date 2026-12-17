@@ -94,10 +94,12 @@ user/bin/$(1)/$(1).elf: $$(MUSL_BUILT) $$(wildcard user/bin/$(1)/*.c) $$(wildcar
 endef
 $(foreach p,$(SIMPLE_USER_PROGS),$(eval $(call SIMPLE_USER_RULE,$(p))))
 
-user/bin/stsh/stsh.elf: user/lib/libinstall/admin_targets.h
+user/bin/stsh/stsh.elf user/bin/login/login.elf: user/lib/libinstall/admin_targets.h
+user/bin/stsh/stsh.elf user/bin/login/login.elf user/bin/shell/shell.elf user/bin/vigil/vigil: user/lib/console_session.h
+user/bin/ip/ip.elf: user/lib/netcfg.h
 
-build/ffmpeg-install/lib/libavformat.a: tools/build-ffmpeg.sh tools/fetch-ffmpeg.sh
-	bash tools/build-ffmpeg.sh
+build/ffmpeg-install/lib/libavformat.a: tools/build-ffmpeg.sh tools/fetch-ffmpeg.sh $(MUSL_BUILT)
+	CC="$(CURDIR)/build/musl-dynamic/usr/bin/musl-gcc" bash tools/build-ffmpeg.sh
 
 user/bin/ffsmoke/ffsmoke.elf: $(MUSL_BUILT) user/bin/ffsmoke/main.c user/bin/ffsmoke/Makefile build/ffmpeg-install/lib/libavformat.a
 	$(MAKE) -C user/bin/ffsmoke
@@ -109,10 +111,14 @@ user/bin/vigil/vigil: user/bin/vigil/main.c $(MUSL_BUILT)
 user/bin/vigictl/vigictl: user/bin/vigictl/main.c $(MUSL_BUILT)
 	$(MAKE) -C user/bin/vigictl
 
-user/bin/dhcp/dhcp: user/bin/dhcp/main.c $(MUSL_BUILT)
+NETWORK_PROFILE := user/lib/network_profile.c user/lib/network_profile.h user/lib/netcfg.h
+user/bin/dhcp/dhcp: $(wildcard user/bin/dhcp/*.[ch]) user/bin/dhcp/Makefile $(NETWORK_PROFILE) $(MUSL_BUILT)
 	$(MAKE) -C user/bin/dhcp
 
-user/bin/chronos/chronos: user/bin/chronos/main.c $(MUSL_BUILT)
+user/bin/netprofile/netprofile.elf: user/bin/netprofile/main.c user/bin/netprofile/Makefile $(NETWORK_PROFILE) user/lib/libinstall/libinstall.a $(MUSL_BUILT)
+	$(MAKE) -C user/bin/netprofile
+
+user/bin/chronos/chronos: user/bin/chronos/main.c user/lib/netcfg.h $(MUSL_BUILT)
 	$(MAKE) -C user/bin/chronos
 
 # TinySSH (tinysshd) — built static with the HOST musl toolchain via its own
@@ -148,9 +154,8 @@ user/bin/lorica-recover/lorica-recover.elf: user/bin/lorica-recover/main.c user/
 # Skipped cleanly when the PRIVATE signing key is absent (CI / a fresh clone:
 # only the public anchor is committed). It can't be prod-signed without the key,
 # and a dev-signed copy wouldn't verify against the embedded prod anchor — so
-# rather than ship a broken fixture, the keyless build omits it. build-rootfs.sh
-# already skips manifest sources that don't exist, so the ISO still builds; the
-# fixture is only needed by herald_test, which runs where the key lives.
+# rather than ship a broken fixture, the keyless diagnostics build omits it.
+# The fixture is only needed by herald_test, which runs where the key lives.
 build/herald-sample.hpkg: tools/herald-pack.sh tools/herald-keygen.sh build/herald-keys/trusted_key.h
 	@if [ ! -f build/herald-keys/herald-dev.key ]; then \
 	    echo "[herald-sample] no signing key — skipping demo fixture (keyless/CI build)"; \
@@ -176,8 +181,8 @@ build/cpptest: user/bin/cpptest/main.cpp tools/setup-cxx-toolchain.sh
 	sh tools/setup-cxx-toolchain.sh
 	$(CXX_AEGIS) $(CXX_FLAGS_AEGIS) -o $@ $<
 
-# Static binary (no musl)
-user/bin/shell/shell.elf:
+# Static fallback shell
+user/bin/shell/shell.elf: user/bin/shell/main.c user/bin/shell/Makefile
 	$(MAKE) -C user/bin/shell
 
 # Libraries
@@ -187,15 +192,20 @@ user/lib/glyph/libglyph.a: $(wildcard user/lib/glyph/*.c user/lib/glyph/*.h) $(M
 user/lib/libauth/libauth.a: user/lib/libauth/auth.c user/lib/libauth/auth.h
 	$(MAKE) -C user/lib/libauth
 
-user/lib/libinstall/libinstall.a: $(wildcard user/lib/libinstall/*.c user/lib/libinstall/*.h) $(MUSL_BUILT) build/bearssl-install/lib/libbearssl.a
+user/lib/libinstall/libinstall.a: $(wildcard user/lib/libinstall/*.c user/lib/libinstall/*.h) user/lib/libinstall/Makefile tools/fetch-installer-zlib.sh $(MUSL_BUILT) build/bearssl-install/lib/libbearssl.a
 	$(MAKE) -C user/lib/libinstall
 
 # Programs with extra library dependencies. The graphical stack (lumen, bastion,
 # citadel-dock, applications, and the GUI apps) is no longer built here — it is
 # fetched as herald packages and assembled into the desktop rootfs (see
 # tools/fetch-components.sh + tools/assemble-desktop-rootfs.sh). Only the
-# installer + gui-installer remain in-tree; gui-installer is the live-only
-# graphical installer and the lone remaining consumer of libglyph.
+# trusted Setup and system administration tools remain image-managed.
+user/bin/ipconfig/ipconfig.elf: user/bin/ipconfig/main.c user/bin/ipconfig/Makefile $(NETWORK_PROFILE) user/lib/glyph/libglyph.a user/lib/libinstall/libinstall.a $(MUSL_BUILT)
+	$(MAKE) -C user/bin/ipconfig
+
+user/bin/disk-utility/disk-utility.elf: $(wildcard user/bin/disk-utility/*.[ch]) user/bin/disk-utility/Makefile user/lib/glyph/libglyph.a user/lib/libinstall/libinstall.a $(MUSL_BUILT)
+	$(MAKE) -C user/bin/disk-utility
+
 user/bin/installer/installer.elf: user/bin/installer/main.c user/lib/libinstall/libinstall.a $(MUSL_BUILT)
 	$(MAKE) -C user/bin/installer
 
@@ -218,7 +228,7 @@ build/curl/curl: build/bearssl-install/lib/libbearssl.a
 curl_bin: build/curl/curl
 
 # Rune text editor (external Rust build)
-user/bin/rune:
+build/rune: tools/build-rune.sh
 	bash tools/build-rune.sh
 
 # ── Limine bootloader: host tool + installer ESP image ──────────────────
@@ -289,18 +299,21 @@ endef
 $(RECOVERY_ROOTFS): user/bin/lorica-recover/lorica-recover.elf tools/build-recovery-rootfs.sh
 	bash tools/build-recovery-rootfs.sh $@
 
-build/lorica-release: VERSION KERNEL_VERSION
-	@mkdir -p build
-	@printf 'NAME=LoricaOS\nVERSION=%s\nKERNEL_VERSION=%s\n' '$(AEGIS_OS_VERSION)' '$(KERNEL_VERSION)' > build/lorica-release
+# Derive both kernel labels from the selected artifact, not the default pin.
+# Re-evaluate on every switch between a local experiment and a release.
+build/kernel-identity: $(KERNEL_STRIPPED)
+	@if test -f build/.kernel-local; then \
+	    printf 'local-%.16s\n' "$$(sha256sum $<)" > $@; \
+	else cmp KERNEL_VERSION build/.kernel-version && cp build/.kernel-version $@; fi
+
+build/lorica-release build/lorica-release.db &: VERSION build/kernel-identity
+	@printf 'NAME=LoricaOS\nVERSION=%s\nKERNEL_VERSION=%s\n' '$(AEGIS_OS_VERSION)' "$$(cat build/kernel-identity)" > build/lorica-release
 	@printf 'loricaos-release\t%s\t\tbuilt-in\n' '$(AEGIS_OS_VERSION)' > build/lorica-release.db
 
-build/lorica-release.db: build/lorica-release
-	@:
-
-update-package: $(KERNEL_STRIPPED) user/bin/herald/herald.elf
+update-package: build/lorica-release
 	bash tools/make-update-package.sh
 
-update-test: update-package $(ESP_SERVER) user/bin/lorica-update/lorica-update.elf build/curl/curl
+update-test: update-package $(ESP_SERVER) user/bin/herald/herald.elf user/bin/lorica-update/lorica-update.elf build/curl/curl
 	bash tools/test-system-update.sh
 
 recovery-test: $(RECOVERY_ROOTFS) $(ESP_SERVER)
@@ -315,36 +328,34 @@ $(ESP_DESKTOP): $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BI
 $(ESP_SERVER): $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BIN) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS) tools/gen-limine-conf.sh
 	$(call ESP_RULE,$@,server-installed)
 
-# ── Wallpaper / logo conversion ──���───────────────────────────────────────────
-# Logo assets ship with the Lumen compositor package, so there is no
-# logo-conversion step in this build.
-
-# (No wallpaper.raw: the default desktop is a compositor-drawn gradient with
-# the Aegis logo centered. Drop a wallpaper.raw into /usr/share to override.)
+# The Lumen package supplies the wallpaper PNGs and raw wordmark.
 
 # ── ISO construction (Limine: BIOS + UEFI from one image) ───────────────
 # Shared staging + xorriso recipe for all three live ISOs.
 #   $(1) = ISO output   $(2) = staging dir   $(3) = gen-limine-conf.sh mode
 # $(1)=ISO output  $(2)=staging dir  $(3)=gen-limine live-mode
-# $(4)=rootfs image  $(5)=ESP image
+# $(4)=rootfs image  $(5)=ESP image  $(6)=optional live test resolution
 define LIMINE_ISO_RULE
 	@rm -rf $(2)
 	@mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
 	cp $(KERNEL_STRIPPED) $(2)/boot/aegis.elf
 	cp $(4) $(2)/boot/rootfs.img
-	cp $(5) $(2)/boot/esp.img
+	$(if $(filter live server dev,$(3)),python3 tools/build-install-media.py $(4) $(5) $(2)/boot/esp.img,cp $(5) $(2)/boot/esp.img)
 	$(if $(IWL_FW),cp $(IWL_FW) $(2)/boot/iwlwifi.ucode,@true)
 	KERNEL_HASH=$$(tools/blake2b.sh $(2)/boot/aegis.elf) \
 	ROOTFS_HASH=$$(tools/blake2b.sh $(2)/boot/rootfs.img) \
 	ESP_HASH=$$(tools/blake2b.sh $(2)/boot/esp.img) \
-	FW_HASH=$$(tools/blake2b.sh $(2)/boot/iwlwifi.ucode) \
-	$(if $(IWL_FW),WITH_FW=1 )sh tools/gen-limine-conf.sh $(3) > $(2)/boot/limine/limine.conf
-	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
+	FW_HASH=$(if $(IWL_FW),$$(tools/blake2b.sh $(2)/boot/iwlwifi.ucode)) \
+	$(if $(IWL_FW),WITH_FW=1 )sh tools/gen-limine-conf.sh $(3) $(6) > $(2)/boot/limine/limine.conf
+	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(2)/boot/limine/
 	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTX64.EFI $(2)/boot/limine/limine.conf $(2)/EFI/BOOT/BOOTX64.EFI
 	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTIA32.EFI $(2)/boot/limine/limine.conf $(2)/EFI/BOOT/BOOTIA32.EFI
-	cp $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/uefi-boot.img
-	mcopy -o -i $(2)/boot/limine/uefi-boot.img $(2)/EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
-	mcopy -o -i $(2)/boot/limine/uefi-boot.img $(2)/EFI/BOOT/BOOTIA32.EFI ::EFI/BOOT/BOOTIA32.EFI
+	# Optical x86 boot volume: only the two enrolled (optionally signed)
+	# loaders, not Limine's multi-architecture FAT image. Keep the root
+	# EFI directory for firmware that reads ISO9660 directly.
+	mformat -C -i $(2)/boot/limine/uefi-boot.img -T 2048 -h 16 -s 63 -c 1 ::
+	mmd -i $(2)/boot/limine/uefi-boot.img ::EFI ::EFI/BOOT
+	mcopy -i $(2)/boot/limine/uefi-boot.img $(2)/EFI/BOOT/BOOTX64.EFI $(2)/EFI/BOOT/BOOTIA32.EFI ::EFI/BOOT/
 	xorriso -as mkisofs -R -r -J \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -356,10 +367,10 @@ define LIMINE_ISO_RULE
 endef
 
 # ── The two production ISOs ─────────────────────────────────────────────────
-$(BUILD)/loricaos-desktop.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-desktop.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/desktop-isodir,live,$(ROOTFS_DESKTOP),$(ESP_DESKTOP))
 
-$(BUILD)/loricaos-server.iso: $(KERNEL_STRIPPED) $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-server.iso: $(KERNEL_STRIPPED) $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/server-isodir,server,$(ROOTFS_SERVER),$(ESP_SERVER))
 
 desktop-iso: $(BUILD)/loricaos-desktop.iso
@@ -376,37 +387,46 @@ microvm-image:
 # Same desktop rootfs (autologin already baked into ROOTFS_DESKTOP below), but a
 # NON-quiet cmdline (dev mode) so vigil's [UBOOT] timeline + service logs reach
 # the serial console for profiling. Build:  make desktop-dev-iso
-$(BUILD)/loricaos-desktop-dev.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-desktop-dev.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/desktop-dev-isodir,dev,$(ROOTFS_DESKTOP),$(ESP_DESKTOP))
 
 desktop-dev-iso: $(BUILD)/loricaos-desktop-dev.iso
 
-# Self-test ISO: the desktop image (carries captest), kernel cmdline `selftest`
-# so vigil runs the userland security probe (/bin/selftest -> /bin/captest).
-$(BUILD)/loricaos-test.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(LIMINE_BIN) tools/gen-limine-conf.sh
-	$(call LIMINE_ISO_RULE,$@,$(BUILD)/selftest-isodir,selftest,$(ROOTFS_DESKTOP),$(ESP_DESKTOP))
+# Test media have private roots. Never depend on a test payload for a normal
+# boot, or reuse an image whose contents depend on the previous make goal.
+$(BUILD)/loricaos-test.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-selftest.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/selftest-isodir,selftest,$(BUILD)/rootfs-selftest.img,$(ESP_SERVER))
 selftest-iso: $(BUILD)/loricaos-test.iso
 
-# FFmpeg-port smoke ISO: server image (ffsmoke + its media live in the base
-# manifest), kernel cmdline `ffsmoke` so vigil decodes a real H.264 mp4 on
-# Aegis. Media + full run: tools/ffsmoke-test.sh. Not a release artifact.
-$(BUILD)/loricaos-ffsmoke.iso: $(KERNEL_STRIPPED) $(ROOTFS_SERVER) $(ESP_SERVER) $(LIMINE_BIN) tools/gen-limine-conf.sh
-	$(call LIMINE_ISO_RULE,$@,$(BUILD)/ffsmoke-isodir,ffsmoke,$(ROOTFS_SERVER),$(ESP_SERVER))
+# Console for interactive stress, benchmark and migration tests.
+.PHONY: diagnostics-iso
+diagnostics-iso: $(BUILD)/loricaos-diagnostics.iso
+$(BUILD)/loricaos-diagnostics.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-diagnostics.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/diagnostics-isodir,test,$(BUILD)/rootfs-diagnostics.img,$(ESP_SERVER))
+
+$(BUILD)/loricaos-ffsmoke.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-ffsmoke.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/ffsmoke-isodir,ffsmoke,$(BUILD)/rootfs-ffsmoke.img,$(ESP_SERVER))
 ffsmoke-iso: $(BUILD)/loricaos-ffsmoke.iso
 
 # Graphical stability soak ISO: desktop image, kernel cmdline `stresssoak` +
 # boot=graphical, so vigil auto-runs /bin/stresstest inside a real graphical
 # session. Auto-boots (timeout 0). Not a release artifact — a soak harness.
-$(BUILD)/loricaos-soak.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(LIMINE_BIN) tools/gen-limine-conf.sh
-	$(call LIMINE_ISO_RULE,$@,$(BUILD)/soak-isodir,soak,$(ROOTFS_DESKTOP),$(ESP_DESKTOP))
+SOAK_SECONDS ?= 600
+$(BUILD)/loricaos-soak.iso: private export SOAK_SECONDS := $(SOAK_SECONDS)
+$(BUILD)/loricaos-soak.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-soak-desktop.img $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/soak-isodir,soak,$(BUILD)/rootfs-soak-desktop.img,$(ESP_DESKTOP))
 soak-iso: $(BUILD)/loricaos-soak.iso
+.PHONY: soak-test
+soak-test: soak-iso
+	python3 -B tools/test-soak.py "$(BUILD)/loricaos-soak.iso" "$(BUILD)/soak-$(SOAK_SECONDS)" --seconds "$(SOAK_SECONDS)"
 
 # Manifest + skeleton sources, per layer. A rootfs rebuilds when any binary it
 # packs OR any skeleton file (cap policies, vigil services, /etc) changes.
-MANIFEST_SRCS_BASE    := $(shell grep -v '^\#' rootfs.manifest 2>/dev/null | awk 'NF>=2 {print $$1}')
+manifest_sources = $(shell awk '!/^[[:space:]]*\#/ && NF>=2 && $$3=="$(1)" {print $$1}' rootfs.manifest 2>/dev/null)
+MANIFEST_SRCS_BASE    := $(call manifest_sources,)
 SKELETON_FILES_BASE    := $(shell find rootfs         -type f 2>/dev/null)
-# rootfs-desktop/ now holds only the gui-installer bundle skeleton (app.ini +
-# caps.d); the rest of the graphical stack is fetched as packages. The desktop
+# rootfs-desktop/ holds the gui-installer bundle skeleton and fallback artwork;
+# the rest of the graphical stack is fetched as packages. The desktop
 # rootfs is assembled, not built from a manifest, so there is no desktop manifest.
 SKELETON_FILES_DESKTOP := $(shell find rootfs-desktop -type f 2>/dev/null)
 
@@ -414,45 +434,47 @@ SKELETON_FILES_DESKTOP := $(shell find rootfs-desktop -type f 2>/dev/null)
 # fetch unpacks coreutils.hpkg's /bin payload into vendor/coreutils/bin/; the
 # rootfs.manifest entries point there, so MANIFEST_SRCS_BASE lists those files as
 # prereqs and this pattern rule satisfies them from the fetch stamp.
-vendor/coreutils/.fetched: COREUTILS_VERSION tools/fetch-coreutils.sh
+vendor/coreutils/.fetched: COREUTILS_VERSION tools/coreutils.sha256 tools/fetch-coreutils.sh
 	bash tools/fetch-coreutils.sh
 vendor/coreutils/bin/%: vendor/coreutils/.fetched
 	@test -f '$@' || { echo "coreutils: $@ missing from fetched package" >&2; exit 1; }
 
-# ffsmoke's H.264 test clip is a cmdline-gated TEST asset — ffsmoke only runs
-# with `ffsmoke` on the kernel cmdline, and tools/ffsmoke-test.sh fetches the
-# real clip. But it is a rootfs.manifest entry, so MANIFEST_SRCS_BASE lists it
-# as a prerequisite of $(ROOTFS_SERVER) with NO rule to build it — which broke
-# `make server-iso`/`desktop-iso` with "No rule to make target" on a clean
-# checkout / CI.
-# Satisfy it with an empty placeholder when the real clip is not staged: ffsmoke
-# never runs in a normal boot, so empty media is harmless, and ffsmoke-test.sh
-# overwrites this (then rebuilds the rootfs) before the actual decode test. The
-# rule has no prerequisites, so make leaves a real, already-fetched clip alone.
+# Only the media smoke image requires this test clip.
 build/ffsmoke-media/clip.mp4:
-	@mkdir -p $(@D)
-	@: > $@
+	@echo 'Provide a nonempty H.264/AAC clip at $@ or run make ffsmoke-test' >&2; exit 1
 
-# No kernel in the rootfs image: the installed system boots the kernel from the
-# FAT ESP (boot():/boot/aegis.elf) — see the ESP rules above.
-$(ROOTFS_SERVER): rootfs.manifest tools/build-rootfs.sh $(MANIFEST_SRCS_BASE) $(SKELETON_FILES_BASE)
+ROOTFS_INPUTS := rootfs.manifest tools/build-rootfs.sh $(MANIFEST_SRCS_BASE) $(SKELETON_FILES_BASE)
+$(ROOTFS_SERVER): $(ROOTFS_INPUTS)
 	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@
+
+define TEST_ROOT
+$(BUILD)/rootfs-$(1).img: $$(ROOTFS_INPUTS) $(call manifest_sources,$(1))
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $$@ --tests $(1)
+endef
+TEST_SUITES := selftest ffsmoke soak diagnostics
+$(foreach suite,$(TEST_SUITES),$(eval $(call TEST_ROOT,$(suite))))
 
 # The desktop rootfs is ASSEMBLED from fetched component packages (the released
 # .hpkgs of the per-component LoricaOS repos), not compiled from in-tree graphical
 # source. fetch-components downloads + unpacks them into an overlay + emits the
 # herald db; make-desktop-meta adds the `desktop` meta-package; assemble layers
 # the overlay + the in-tree gui-installer + the db onto the server base.
-$(BUILD)/desktop-overlay.db: tools/components.list tools/fetch-components.sh tools/make-desktop-meta.sh
+DESKTOP_FONTS := assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf
+$(BUILD)/desktop-overlay.db: VERSION GLYPH_VERSION user/lib/glyph/lumen_proto.h tools/components.list tools/desktop_packages.py tools/fetch-components.sh tools/make-desktop-meta.sh $(DESKTOP_FONTS)
 	bash tools/fetch-components.sh
 	bash tools/make-desktop-meta.sh
 
 # The desktop rootfs bakes /etc/aegis/autologin=live so the LIVE ISO boots
 # straight to the desktop (no greeter friction on a "try it" boot). This is the
-# one sanctioned default: a real install STRIPS it on the first installed boot
-# (vigil), so installed systems always force the greeter. See docs/autologin.md.
-$(ROOTFS_DESKTOP): $(ROOTFS_SERVER) $(BUILD)/desktop-overlay.db user/bin/gui-installer/gui-installer.elf $(SKELETON_FILES_DESKTOP) tools/assemble-desktop-rootfs.sh
+# one sanctioned default: the install template excludes it. See docs/autologin.md.
+DESKTOP_ADMIN := user/bin/gui-installer/gui-installer.elf user/bin/disk-utility/disk-utility.elf \
+                 user/bin/ipconfig/ipconfig.elf
+DESKTOP_INPUTS := $(BUILD)/desktop-overlay.db $(DESKTOP_ADMIN) $(SKELETON_FILES_DESKTOP) tools/assemble-desktop-rootfs.sh tools/catalog-extras.list
+$(ROOTFS_DESKTOP): $(ROOTFS_SERVER) $(DESKTOP_INPUTS)
 	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh $@
+
+$(BUILD)/rootfs-soak-desktop.img: $(BUILD)/rootfs-soak.img $(DESKTOP_INPUTS)
+	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh $@ --soak
 
 rootfs: $(ROOTFS_DESKTOP) $(ROOTFS_SERVER)
 
@@ -470,6 +492,223 @@ test: desktop-iso server-iso $(BUILD)/loricaos-test.iso
 	bash tools/servertest.sh $(BUILD)/loricaos-server.iso
 	bash tools/selftest.sh $(BUILD)/loricaos-test.iso
 
+# Exercise client actions and the desktop workflow on fresh diskless boots.
+.PHONY: desktop-test
+desktop-test: desktop-iso
+	python3 -B tools/test-desktop.py $(BUILD)/loricaos-desktop.iso --launcher --windows
+	python3 -B tools/test-afterglow.py $(BUILD)/loricaos-desktop.iso
+	python3 -B tools/test-workspace.py $(BUILD)/loricaos-desktop.iso
+
+# Qualify existing artifacts, not a fresh rebuild that might change the
+# kernel or component inputs. Keep the slow encrypted guests out of `test`.
+LIFECYCLE_SERVER ?= $(BUILD)/loricaos-server.iso
+LIFECYCLE_DESKTOP ?= $(BUILD)/loricaos-desktop.iso
+
+# Use a matching development pair. These exercise the session policies,
+# not the versions of Bastion and Lumen in the published component lock.
+.PHONY: session-test
+session-test:
+	python3 -B tools/test-console-logins.py "$(LIFECYCLE_SERVER)"
+	python3 -B tools/test-console-logins.py "$(LIFECYCLE_SERVER)" --failed-command
+	python3 -B tools/session_accounts.py "$(LIFECYCLE_SERVER)" --jobs $(OVMF_ARGS)
+	python3 -B tools/test-desktop-accounts.py "$(LIFECYCLE_DESKTOP)" --live-turnover
+	python3 -B tools/test-desktop-accounts.py "$(LIFECYCLE_DESKTOP)" --jobs $(OVMF_ARGS)
+	python3 -B tools/test-draft-recovery.py "$(LIFECYCLE_DESKTOP)" $(OVMF_ARGS)
+
+# Additional checks require Aegis login scopes; keep session-test runnable
+# against the preserved Wave 3 pair. Only disposable disks are used.
+.PHONY: login-scope-test
+login-scope-test:
+	python3 -B tools/test-session-lifetime.py "$(LIFECYCLE_SERVER)" --console
+	python3 -B tools/test-session-lifetime.py "$(LIFECYCLE_DESKTOP)" --unfinished
+	python3 -B tools/test-session-lifetime.py "$(LIFECYCLE_DESKTOP)" --foreground
+	python3 -B tools/test-session-lifetime.py "$(LIFECYCLE_DESKTOP)"
+	python3 -B tools/test-desktop-accounts.py "$(LIFECYCLE_DESKTOP)" --jobs --scopes $(OVMF_ARGS)
+
+# Recovery and endurance use existing media, never a release build. Keep
+# fault injection off the development pair and out of the installer.
+SESSION_PROBES ?= build/session-probes
+.PHONY: desktop-recovery-test session-endurance-test
+desktop-recovery-test:
+	@cmp "$(LIFECYCLE_DESKTOP)" "$(SESSION_PROBES)/desktop.iso" || { echo "Rebuild probes for this desktop ISO" >&2; exit 1; }
+	cd "$(SESSION_PROBES)" && sha256sum -c SHA256SUMS
+	python3 -B tools/test-desktop-recovery.py "$(SESSION_PROBES)/lumen.iso" $(SESSION_CAPTURES)
+	python3 -B tools/test-panel-recovery.py "$(SESSION_PROBES)/lumen-shell.iso" --startup lumen-shell $(SESSION_CAPTURES)
+	python3 -B tools/test-panel-recovery.py "$(SESSION_PROBES)/citadel-dock.iso" --startup citadel-dock $(SESSION_CAPTURES)
+	python3 -B tools/test-panel-recovery.py "$(LIFECYCLE_DESKTOP)" $(SESSION_CAPTURES)
+
+SESSION_COUNT ?= 3
+session-endurance-test:
+	python3 -B tools/test-session-endurance.py "$(LIFECYCLE_DESKTOP)" --sessions "$(SESSION_COUNT)" $(OVMF_ARGS) $(SESSION_CAPTURES)
+
+.PHONY: power-test power-retry-test session-metrics-test update-compat-test update-interrupt-test
+.PHONY: app-actions-test app-capacity-test draft-publication-test
+power-test:
+	python3 -B tools/test-power.py "$(LIFECYCLE_SERVER)" $(OVMF_ARGS) $(if $(POWER_CAPTURES),--captures "$(POWER_CAPTURES)/console")
+	python3 -B tools/test-power.py "$(LIFECYCLE_DESKTOP)" --desktop $(OVMF_ARGS) $(if $(POWER_CAPTURES),--captures "$(POWER_CAPTURES)/desktop")
+
+power-retry-test:
+	cmp "$(LIFECYCLE_DESKTOP)" "$(SESSION_PROBES)/desktop.iso"
+	cd "$(SESSION_PROBES)" && grep -Eq '^[0-9a-f]{64}  power\.iso$$' SHA256SUMS && sha256sum -c SHA256SUMS
+	python3 -B tools/test-power.py "$(SESSION_PROBES)/power.iso" --retry-probe $(if $(POWER_CAPTURES),--captures "$(POWER_CAPTURES)/retry")
+
+session-metrics-test: SESSION_COUNT = 6
+session-metrics-test:
+	python3 -B tools/test-session-endurance.py "$(LIFECYCLE_DESKTOP)" --metrics --sessions "$(SESSION_COUNT)" $(OVMF_ARGS) $(SESSION_CAPTURES)
+
+update-compat-test: export MAKE := $(MAKE)
+update-compat-test:
+	@test -f "$(OTHER_KERNEL)" || { echo 'Set OTHER_KERNEL to a different local x86-64 test ELF' >&2; exit 1; }
+	python3 -B tools/test-update-compat.py "$(LIFECYCLE_SERVER)" --other-kernel "$(OTHER_KERNEL)" $(OVMF_ARGS) $(SESSION_CAPTURES)
+
+update-interrupt-test: export MAKE := $(MAKE)
+update-interrupt-test:
+	python3 -B tools/test-update-interrupt.py "$(LIFECYCLE_SERVER)" $(OVMF_ARGS) $(SESSION_CAPTURES)
+
+app-capacity-test: ACTION_MODE = --capacity
+app-actions-test app-capacity-test:
+	cmp "$(LIFECYCLE_DESKTOP)" "$(SESSION_PROBES)/desktop.iso"
+	cd "$(SESSION_PROBES)" && grep -Eq '^[0-9a-f]{64}  actions\.iso$$' SHA256SUMS && sha256sum -c SHA256SUMS
+	python3 -B tools/test-app-actions.py "$(SESSION_PROBES)/actions.iso" $(ACTION_MODE) $(SESSION_CAPTURES)
+
+draft-publication-test: export MAKE := $(MAKE)
+draft-publication-test:
+	@test -n "$(DRAFT_APPS)" && test -n "$(DRAFT_SDK)" || { echo 'Set DRAFT_APPS and DRAFT_SDK to the matching sources and SDK' >&2; exit 1; }
+	python3 -B tools/test-draft-publication.py "$(LIFECYCLE_DESKTOP)" --apps "$(DRAFT_APPS)" --sdk "$(DRAFT_SDK)" $(OVMF_ARGS) $(SESSION_CAPTURES)
+
+# Explicit local builder only. Read the kernel and firmware from the same
+# development ISO as the root; never run fetch-kernel or update a release.
+.PHONY: session-probe-media
+session-probe-media: private override KERNEL_STRIPPED = build/session-probes/work/aegis.elf
+session-probe-media: private override IWL_FW = build/session-probes/work/iwlwifi.ucode
+session-probe-media: private override SECURE_BOOT_KEY =
+session-probe-media: private override SECURE_BOOT_CERT =
+session-probe-media: export PROBE_MAKE := $(MAKE)
+session-probe-media:
+	@test -x build/limine || { echo 'Need the existing Limine tools from an x86 build' >&2; exit 1; }
+	python3 -B tools/build-session-probes.py "$(LIFECYCLE_DESKTOP)" "$(LUMEN_SRC)" "$(SHELL_SRC)" "$(DOCK_SRC)"
+	$(call SESSION_PROBE_RULE,lumen)
+	$(call SESSION_PROBE_RULE,lumen-shell)
+	$(call SESSION_PROBE_RULE,citadel-dock)
+	$(call SESSION_PROBE_RULE,power)
+	$(call SESSION_PROBE_RULE,actions)
+	cd build/session-probes/work && sha256sum desktop.iso lumen.iso lumen-shell.iso citadel-dock.iso power.iso actions.iso > SHA256SUMS && \
+	    mv desktop.iso lumen.iso lumen-shell.iso citadel-dock.iso power.iso actions.iso .. && mv SHA256SUMS ..
+
+define SESSION_PROBE_RULE
+	$(call LIMINE_ISO_RULE,build/session-probes/work/$(1).iso,build/session-probes/work/stage,session-probe,build/session-probes/work/$(1).img,build/session-probes/work/esp.img)
+endef
+
+.PHONY: lifecycle-test
+lifecycle-test:
+	python3 tools/test-installer.py "$(LIFECYCLE_SERVER)" --lifecycle --nvme4k $(OVMF_ARGS)
+	python3 tools/test-installer.py "$(LIFECYCLE_SERVER)" --lifecycle --encrypted $(OVMF_ARGS)
+	python3 tools/test-installer.py "$(LIFECYCLE_DESKTOP)" --lifecycle --desktop $(OVMF_ARGS)
+	python3 tools/test-installer.py "$(LIFECYCLE_DESKTOP)" --lifecycle --desktop --encrypted $(OVMF_ARGS)
+
+# Full-cohort rehearsal uses the same assembly and live defaults as distribution,
+# but never writes release pins, the vendor cache or the release overlay.
+.PHONY: desktop-rehearsal check-rehearsal-input
+desktop-rehearsal: export REHEARSAL_PACKAGES := $(REHEARSAL_PACKAGES)
+check-rehearsal-input:
+	@test -d "$$REHEARSAL_PACKAGES" || { echo 'Set REHEARSAL_PACKAGES to a complete x86 image package directory' >&2; exit 2; }
+	@test -z "$${LOCAL_KERNEL+x}$${LOCAL_KERNEL_SHA256+x}" || { echo 'Rehearsal requires a published kernel' >&2; exit 2; }
+
+desktop-rehearsal: check-rehearsal-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_ADMIN) build/lorica-release.db
+	python3 tools/desktop_packages.py rehearse "$$REHEARSAL_PACKAGES"
+	cat build/lorica-release.db >> build/desktop-rehearsal/desktop-overlay.db
+	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/desktop-rehearsal/rootfs.img --rehearsal
+	$(call LIMINE_ISO_RULE,build/desktop-rehearsal/desktop.iso,build/desktop-rehearsal/isodir,live,build/desktop-rehearsal/rootfs.img,$(ESP_DESKTOP))
+
+# Local comparison images never feed release targets. Keep the normal
+# server base, firmware, ESP and installer; substitute only selected packages.
+# Do not sign or record a distribution desktop meta-package for this set.
+.PHONY: desktop-candidate check-candidate-input
+desktop-candidate: export CANDIDATE_PACKAGES := $(CANDIDATE_PACKAGES)
+check-candidate-input:
+	@test -n "$$CANDIDATE_PACKAGES" && test -d "$$CANDIDATE_PACKAGES" || \
+	    { echo 'Specify CANDIDATE_PACKAGES=<directory of local .hpkg builds>' >&2; exit 2; }
+
+desktop-candidate: check-candidate-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_ADMIN) build/lorica-release.db
+	bash tools/fetch-components.sh --candidate "$$CANDIDATE_PACKAGES"
+	cat build/lorica-release.db >> build/desktop-candidate/desktop-overlay.db
+	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/desktop-candidate/rootfs.img --candidate
+	$(call LIMINE_ISO_RULE,build/desktop-candidate/desktop.iso,build/desktop-candidate/isodir,live,build/desktop-candidate/rootfs.img,$(ESP_DESKTOP))
+	cd build/desktop-candidate && sha256sum desktop.iso desktop-overlay.db rootfs.img > SHA256SUMS
+	@cat build/desktop-candidate/SHA256SUMS
+
+# Keep theme and resolution fixtures out of the regular candidate and ESP.
+# The normal 1280x800 image intentionally keeps the firmware's default.
+.PHONY: design-test-media
+design-test-media: desktop-candidate
+	mkdir -p build/design-test
+	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/design-test/light.img --candidate-light
+	cp build/desktop-candidate/desktop.iso build/design-test/dark-1280x800.iso
+	$(call LIMINE_ISO_RULE,build/design-test/light-1280x800.iso,build/design-test/stage,live,build/design-test/light.img,$(ESP_DESKTOP))
+	$(call LIMINE_ISO_RULE,build/design-test/dark-800x600.iso,build/design-test/stage,live,build/desktop-candidate/rootfs.img,$(ESP_DESKTOP),800x600)
+	$(call LIMINE_ISO_RULE,build/design-test/light-800x600.iso,build/design-test/stage,live,build/design-test/light.img,$(ESP_DESKTOP),800x600)
+	$(call LIMINE_ISO_RULE,build/design-test/dark-1920x1080.iso,build/design-test/stage,live,build/desktop-candidate/rootfs.img,$(ESP_DESKTOP),1920x1080)
+	$(call LIMINE_ISO_RULE,build/design-test/light-1920x1080.iso,build/design-test/stage,live,build/design-test/light.img,$(ESP_DESKTOP),1920x1080)
+
+# Same candidate desktop, separate diskless test boot. Never inject the
+# probe flag into the preview or release image.
+.PHONY: desktop-probe
+desktop-probe: desktop-candidate
+	$(call LIMINE_ISO_RULE,build/desktop-candidate/probe.iso,build/desktop-candidate/probedir,desktop-probe,build/desktop-candidate/rootfs.img,$(ESP_DESKTOP))
+	python3 tools/test-desktop.py build/desktop-candidate/probe.iso --probe --windows
+
+# Boot through the real greeter, unlike the autologin client-test media.
+# Use the isolated candidate overlay; never edit the production account
+# files, default live ISO or installed boot configuration for these tests.
+.PHONY: session-test-media
+session-test-media: desktop-candidate
+	mkdir -p build/session-test
+	AUTOLOGIN= bash tools/assemble-desktop-rootfs.sh build/session-test/dark.img --candidate
+	AUTOLOGIN= bash tools/assemble-desktop-rootfs.sh build/session-test/light.img --candidate-light
+	$(call LIMINE_ISO_RULE,build/session-test/dark-1280x800.iso,build/session-test/stage,live,build/session-test/dark.img,$(ESP_DESKTOP))
+	$(call LIMINE_ISO_RULE,build/session-test/light-1280x800.iso,build/session-test/stage,live,build/session-test/light.img,$(ESP_DESKTOP))
+	$(call LIMINE_ISO_RULE,build/session-test/dark-800x600.iso,build/session-test/stage,live,build/session-test/dark.img,$(ESP_DESKTOP),800x600)
+	$(call LIMINE_ISO_RULE,build/session-test/light-800x600.iso,build/session-test/stage,live,build/session-test/light.img,$(ESP_DESKTOP),800x600)
+	$(call LIMINE_ISO_RULE,build/session-test/dark-1920x1080.iso,build/session-test/stage,live,build/session-test/dark.img,$(ESP_DESKTOP),1920x1080)
+	$(call LIMINE_ISO_RULE,build/session-test/light-1920x1080.iso,build/session-test/stage,live,build/session-test/light.img,$(ESP_DESKTOP),1920x1080)
+
+# Optional larger fixtures: one boot override, no change to installed modes.
+SCALE_TESTS := $(addprefix scaling-test-,1600x900 1920x1200 2560x1440)
+.PHONY: scaling-test $(SCALE_TESTS)
+scaling-test: $(SCALE_TESTS)
+$(SCALE_TESTS): scaling-test-%: session-test-media
+	$(call LIMINE_ISO_RULE,build/session-test/dark-$*.iso,build/session-test/stage-$*,live,build/session-test/dark.img,$(ESP_DESKTOP),$*)
+	python3 -B tools/test-design.py build/session-test/dark-$*.iso --size $* --session --glass --captures build/session-test/design-$*
+	python3 -B tools/test-settings.py build/session-test/dark-$*.iso --size $* --captures build/session-test/settings-$*
+
+# A private, offline test image, never an input to the normal ISO rules.
+.PHONY: catalog-test-media
+catalog-test-media: export CATALOG_PACKAGES := $(CATALOG_PACKAGES)
+catalog-test-media: $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN)
+	bash tools/build-catalog-fixture.sh
+	$(call LIMINE_ISO_RULE,build/catalog-test/server.iso,build/catalog-test/isodir,server,build/catalog-test/server.img,$(ESP_SERVER))
+
+# Disposable manual-login guests only. Neither fixture is a release input.
+.PHONY: catalog-desktop-base catalog-media-test catalog-optional-test
+catalog-desktop-base: desktop-candidate
+	mkdir -p build/catalog-test
+	AUTOLOGIN= bash tools/assemble-desktop-rootfs.sh build/catalog-test/base.img --candidate
+
+catalog-media-test: catalog-desktop-base
+	bash tools/build-media-fixture.sh
+	$(call LIMINE_ISO_RULE,build/catalog-test/media.iso,build/catalog-test/media-stage,live,build/catalog-test/media.img,$(ESP_DESKTOP))
+
+catalog-optional-test: export CATALOG_PACKAGES := $(CATALOG_PACKAGES)
+catalog-optional-test: catalog-desktop-base
+	bash tools/build-catalog-fixture.sh optional
+	$(call LIMINE_ISO_RULE,build/catalog-test/optional.iso,build/catalog-test/optional-stage,live,build/catalog-test/optional.img,$(ESP_DESKTOP))
+
+.PHONY: sdk-test-media
+sdk-test-media: export CATALOG_PACKAGES := $(SDK_PACKAGE_DIR)
+sdk-test-media: catalog-desktop-base
+	bash tools/build-catalog-fixture.sh sdk
+	$(call LIMINE_ISO_RULE,build/catalog-test/sdk.iso,build/catalog-test/sdk-stage,live,build/catalog-test/sdk.img,$(ESP_DESKTOP))
+
 # FFmpeg-port smoke: build the ffmpeg statics if needed, fetch a real H.264
 # mp4, boot the ffsmoke ISO, expect "[FFSMOKE] PASS" (demux + threaded H.264
 # decode + swscale on Aegis). Needs network for the one-time media fetch.
@@ -477,9 +716,12 @@ ffsmoke-test:
 	bash tools/ffsmoke-test.sh
 
 version:
-	@echo "LoricaOS $(AEGIS_OS_VERSION) (kernel $(KERNEL_VERSION))"
+	@echo "LoricaOS $(AEGIS_OS_VERSION)$(if $(wildcard PRERELEASE),-$(file <PRERELEASE)) (kernel $(KERNEL_VERSION))"
 
 clean:
+	rm -rf $(foreach suite,$(TEST_SUITES) soak-desktop,$(BUILD)/rootfs-$(suite).img) \
+	       $(BUILD)/loricaos-diagnostics.iso $(BUILD)/diagnostics-isodir \
+	       $(BUILD)/loricaos-ffsmoke.iso $(BUILD)/ffsmoke-isodir $(BUILD)/loricaos-soak.iso $(BUILD)/soak-isodir
 	rm -rf $(BUILD)/loricaos-desktop.iso $(BUILD)/loricaos-server.iso $(BUILD)/loricaos-test.iso \
 	       $(BUILD)/loricaos-desktop-dev.iso $(BUILD)/desktop-dev-isodir \
 	       $(BUILD)/desktop-isodir $(BUILD)/server-isodir $(BUILD)/selftest-isodir \

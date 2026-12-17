@@ -1,0 +1,68 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -183,20 +183,18 @@
+     g.dirty = 1;
+ }
+ 
+-/* Iterative flood-fill reveal (explicit stack — no recursion, NCELLS max). */
++/* Mark on entry to the stack. Adjacent empty cells share neighbours;
++ * enqueuing a cell twice would invalidate the NCELLS bound. */
+ static void flood_reveal(int sr, int sc)
+ {
+     int stack[NCELLS][2];
+     int sp = 0;
++    g.cell[sr][sc] |= F_REVEALED;
+     stack[sp][0] = sr; stack[sp][1] = sc; sp++;
+ 
+     while (sp > 0) {
+         sp--;
+         int r = stack[sp][0], c = stack[sp][1];
+-        if (!in_bounds(r, c)) continue;
+-        if (g.cell[r][c] & (F_REVEALED | F_FLAGGED | F_MINE)) continue;
+-
+-        g.cell[r][c] |= F_REVEALED;
+         g.revealed_count++;
+ 
+         if (g.adj[r][c] == 0) {
+@@ -205,8 +203,10 @@
+                     if (!yy && !xx) continue;
+                     int nr = r + yy, nc = c + xx;
+                     if (in_bounds(nr, nc) &&
+-                        !(g.cell[nr][nc] & (F_REVEALED | F_FLAGGED | F_MINE)))
+-                        { stack[sp][0] = nr; stack[sp][1] = nc; sp++; }
++                        !(g.cell[nr][nc] & (F_REVEALED | F_FLAGGED | F_MINE))) {
++                        g.cell[nr][nc] |= F_REVEALED;
++                        stack[sp][0] = nr; stack[sp][1] = nc; sp++;
++                    }
+                 }
+         }
+     }
+--- /dev/null
++++ b/tests/reveal.c
+@@ -0,0 +1,26 @@
++/* Host test: compile with -Itoolkit/include and dead-code elimination. */
++#define main client_main
++#include "../src/main.c"
++#undef main
++#include <assert.h>
++
++int main(void)
++{
++    for (int r = 0; r < ROWS; ++r) {
++        for (int c = 0; c < COLS; ++c) {
++            new_game();
++            g.placed = 1;
++            reveal_cell(r, c);
++            assert(g.revealed_count == NCELLS);
++            new_game();
++            g.placed = 1;
++            int other = (c + 1) % COLS;
++            toggle_flag(r, other);
++            reveal_cell(r, c);
++            assert(g.revealed_count == NCELLS - 1);
++            assert(g.cell[r][other] == F_FLAGGED);
++        }
++    }
++    puts("All board origins: PASS");
++    return 0;
++}

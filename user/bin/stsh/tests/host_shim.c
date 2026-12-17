@@ -66,6 +66,14 @@ int test_setpgid(pid_t pid, pid_t group)
     return setpgid(pid,group);
 }
 
+pid_t test_getpgid(pid_t pid)
+{
+    const char *error = getenv("STSH_TEST_GETPGID");
+    if (!error) return getpgid(pid);
+    errno = !strcmp(error, "unsupported") ? ENOSYS : EPERM;
+    return -1;
+}
+
 void caps_init(void) {}
 int has_cap_delegate(void) { return 0; }
 int caps_builtin(int n, char **v) { (void)n;(void)v; if(capless)_exit(124); puts("fresh-caps"); return 0; }

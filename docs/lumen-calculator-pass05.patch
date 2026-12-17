@@ -1,0 +1,1063 @@
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,22 +1,5 @@
+-/* user/bin/calculator/main.c — Aegis Calculator (external Lumen client)
+- *
+- * A three-mode calculator speaking the Lumen external window protocol
+- * (same pattern as settings / terminal / gui-installer). Pure userspace
+- * logic: a themed button grid, a display, mode tabs, and a small set of
+- * state machines. No new kernel support, no file I/O.
+- *
+- * Modes (mode tabs at the top switch g_st.mode):
+- *   Basic       — four-function double calculator (unchanged behavior).
+- *   Scientific  — adds unary funcs (sin/cos/tan/ln/log/sqrt/x^2/1/x/n!/pi/e),
+- *                 x^y, and a DEG/RAD toggle. Domain errors show "Error".
+- *   Programmer  — 64-bit signed integer with HEX/DEC/OCT/BIN bases, bitwise
+- *                 ops (AND/OR/XOR/NOT/<</>>/MOD) and integer arithmetic, plus
+- *                 a simultaneous all-bases readout.
+- *
+- * Input works two ways: click the on-screen buttons, or type on the
+- * keyboard. Buttons carry a short action string; mouse and keyboard both
+- * funnel through do_action().
+- */
++/* LoricaOS Calculator — Basic, Scientific and Programmer. The same
++ * Glyph controls own the display-scale transform, hit tests and tab order. */
+ #define _GNU_SOURCE
+ #include <stdio.h>
+ #include <string.h>
+@@ -27,6 +10,8 @@
+ #include <math.h>
+ 
+ #include <glyph.h>
++#include <controls.h>
++#include <limits.h>
+ #include <layout.h>
+ #include <lumen_client.h>
+ #include "font.h"
+@@ -44,64 +29,9 @@
+ #define MODE_SCI   1
+ #define MODE_PROG  2
+ 
+-/* ── Layout (fixed-size window sized for the largest mode) ─────────────── */
+-
+-#define WIN_W 400
+-#define WIN_H 540
+-
+-#define PAD     14
+-#define DISP_X  PAD
+-#define DISP_Y  PAD
+-#define DISP_W  (WIN_W - 2 * PAD)
+-#define DISP_H  56
+-
+-#define TABS_Y  (DISP_Y + DISP_H + 12)
+-#define TABS_H  30
+-
+-#define BASE_Y     (TABS_Y + TABS_H + 8)
+-#define BASE_H     26
+-#define READ_Y     (BASE_Y + BASE_H + 8)
+-#define READ_H     72
+-
+-#define CELL_GAP 8
+-
+-#define KEY_ESC '\x1b'
+-
+-/* ── Button table ─────────────────────────────────────────────────────── */
+-
+-/* Color roles — resolved to (runtime-themed) colors by kind_color() at draw
+- * time so the button tables can stay static. */
+-#define COL_DIGIT 0
+-#define COL_OP    1
+-#define COL_FUNC  2
+-#define COL_EQ    3
+-
+-static uint32_t kind_color(unsigned char k)
+-{
+-    switch (k) {
+-    case COL_OP:   return THEME_ACCENT;
+-    case COL_FUNC: return THEME_HOVER;
+-    case COL_EQ:   return THEME_ACCENT;
+-    default:       return THEME_SURFACE_2;   /* COL_DIGIT */
+-    }
+-}
+-
+-/* A laid-out, on-screen button. Both render and hit-testing walk this list,
+- * which layout() rebuilds from the current mode. */
+-typedef struct {
+-    const char   *label;
+-    const char   *action;
+-    int           x, y, w, h;
+-    unsigned char kind;
+-    int           enabled;
+-    int           active;   /* highlighted: current tab / base / DEG */
+-} btn_t;
+-
+-#define MAXBTN 64
+-static btn_t g_btns[MAXBTN];
+-static int   g_nbtns;
+-
+-/* Static grid tables: {label, action}. A NULL action marks a gap cell. */
++enum { WIN_W = 400, WIN_H = 540, KEY_ESC = 27 };
++
++/* Static grid tables: {label, action}. A NULL action extends the previous key. */
+ typedef struct { const char *label, *action; } cell_t;
+ 
+ static const cell_t BASIC[5][4] = {
+@@ -109,27 +39,27 @@
+     { {"7","7"}, {"8","8"}, {"9","9"}, {"*","*"} },
+     { {"4","4"}, {"5","5"}, {"6","6"}, {"-","-"} },
+     { {"1","1"}, {"2","2"}, {"3","3"}, {"+","+"} },
+-    { {"+/-","neg"}, {"0","0"}, {".","."}, {"=","="} },
++    { {"±","neg"}, {"0","0"}, {".","."}, {"=","="} },
+ };
+ 
+ static const cell_t SCI[7][5] = {
+     { {"sin","sin"}, {"cos","cos"}, {"tan","tan"}, {"ln","ln"}, {"log","log"} },
+-    { {"sqrt","sqrt"}, {"x^2","sq"}, {"1/x","inv"}, {"n!","fact"}, {"x^y","pow"} },
+-    { {"pi","pi"}, {"e","e"}, {"DEG","deg"}, {"%","%"}, {"+/-","neg"} },
++    { {"√","sqrt"}, {"x²","sq"}, {"1/x","inv"}, {"n!","fact"}, {"xʸ","pow"} },
++    { {"π","pi"}, {"e","e"}, {"DEG","deg"}, {"%","%"}, {"±","neg"} },
+     { {"C","clr"}, {"<-","back"}, {"7","7"}, {"8","8"}, {"9","9"} },
+     { {"/","/"}, {"*","*"}, {"4","4"}, {"5","5"}, {"6","6"} },
+     { {"-","-"}, {"+","+"}, {"1","1"}, {"2","2"}, {"3","3"} },
+-    { {"=","="}, {NULL,NULL}, {"0","0"}, {".","."}, {NULL,NULL} },
++    { {"=","="}, {NULL,NULL}, {"0","0"}, {NULL,NULL}, {".","."} },
+ };
+ 
+ static const cell_t PROG[7][5] = {
+     { {"AND","and"}, {"OR","or"}, {"XOR","xor"}, {"NOT","not"}, {"MOD","mod"} },
+-    { {"<<","lsh"}, {">>","rsh"}, {"CLR","clr"}, {"<-","back"}, {"+/-","neg"} },
+-    { {"A","A"}, {"B","B"}, {"/","/"}, {"*","*"}, {"-","-"} },
+-    { {"C","C"}, {"D","D"}, {"7","7"}, {"8","8"}, {"9","9"} },
+-    { {"E","E"}, {"F","F"}, {"4","4"}, {"5","5"}, {"6","6"} },
+-    { {NULL,NULL}, {NULL,NULL}, {"1","1"}, {"2","2"}, {"3","3"} },
+-    { {NULL,NULL}, {NULL,NULL}, {"0","0"}, {"=","="}, {"+","+"} },
++    { {"<<","lsh"}, {">>","rsh"}, {"CLR","clr"}, {"<-","back"}, {"±","neg"} },
++    { {"/","/"}, {"*","*"}, {"-","-"}, {"+","+"}, {NULL,NULL} },
++    { {"A","A"}, {"B","B"}, {"7","7"}, {"8","8"}, {"9","9"} },
++    { {"C","C"}, {"D","D"}, {"4","4"}, {"5","5"}, {"6","6"} },
++    { {"E","E"}, {"F","F"}, {"1","1"}, {"2","2"}, {"3","3"} },
++    { {"0","0"}, {NULL,NULL}, {NULL,NULL}, {"=","="}, {NULL,NULL} },
+ };
+ 
+ /* ── State ────────────────────────────────────────────────────────────── */
+@@ -138,7 +68,6 @@
+     int             lfd;
+     lumen_window_t *lwin;
+     surface_t       surf;
+-    int             fb_w, fb_h;
+     int             dirty;
+     int             done;
+ 
+@@ -154,30 +83,12 @@
+ 
+     char   ent[72];      /* current entry being typed (base string in prog) */
+     int    fresh;        /* 1 = next digit starts a new entry */
+-    int    error;        /* 1 = show "Error" until cleared */
+-
+-    int    pressed;      /* index of button under press, -1 = none */
++    int    error;        /* 1 = show the error until cleared */
+ } calc_state_t;
+ 
+ static calc_state_t g_st;
+ static volatile sig_atomic_t s_term;
+ static void sigterm_handler(int s) { (void)s; s_term = 1; }
+-
+-/* ── Drawing helpers (settings idioms) ────────────────────────────────── */
+-
+-static void draw_text_sz(int sz, int x, int y, const char *s, uint32_t color)
+-{
+-    if (g_font_ui)
+-        font_draw_text(&g_st.surf, g_font_ui, sz, x, y, s, color);
+-    else
+-        draw_text_t(&g_st.surf, x, y, s, color);
+-}
+-
+-static int text_w(int sz, const char *s)
+-{
+-    if (g_font_ui) return font_text_width(g_font_ui, sz, s);
+-    return (int)strlen(s) * FONT_W;
+-}
+ 
+ /* ── Number formatting ────────────────────────────────────────────────── */
+ 
+@@ -212,8 +123,7 @@
+     int neg = 0;
+     if (*s == '-') { neg = 1; s++; }
+     unsigned long long u = strtoull(s, NULL, base);
+-    long long v = (long long)u;
+-    return neg ? -v : v;
++    return (long long)(neg ? 0ULL - u : u);
+ }
+ 
+ /* The display string: the live entry, or the accumulator (mode-formatted). */
+@@ -308,6 +218,11 @@
+ static void set_val(double v)
+ {
+     if (!isfinite(v)) { g_st.error = 1; return; }
++    if (g_st.op) {
++        snprintf(g_st.ent, sizeof(g_st.ent), "%.15g", v);
++        g_st.fresh = 0;
++        return;
++    }
+     g_st.acc = v;
+     g_st.ent[0] = '\0';
+     g_st.fresh = 1;
+@@ -372,15 +287,18 @@
+ {
+     long long rhs = entry_int();
+     switch (g_st.iop) {
+-    case '+': g_st.iacc += rhs; break;
+-    case '-': g_st.iacc -= rhs; break;
+-    case '*': g_st.iacc *= rhs; break;
+-    case '/': if (rhs == 0) { g_st.error = 1; g_st.iop = 0; g_st.ent[0] = '\0'; return; } g_st.iacc /= rhs; break;
+-    case '%': if (rhs == 0) { g_st.error = 1; g_st.iop = 0; g_st.ent[0] = '\0'; return; } g_st.iacc %= rhs; break;
++    case '+': g_st.iacc = (long long)((unsigned long long)g_st.iacc + rhs); break;
++    case '-': g_st.iacc = (long long)((unsigned long long)g_st.iacc - rhs); break;
++    case '*': g_st.iacc = (long long)((unsigned long long)g_st.iacc * rhs); break;
++    case '/': case '%':
++        if (rhs == 0 || (g_st.iacc == LLONG_MIN && rhs == -1)) g_st.error = 1;
++        else if (g_st.iop == '/') g_st.iacc /= rhs;
++        else g_st.iacc %= rhs;
++        break;
+     case '&': g_st.iacc &= rhs; break;
+     case '|': g_st.iacc |= rhs; break;
+     case 'x': g_st.iacc ^= rhs; break;
+-    case '<': g_st.iacc <<= (rhs & 63); break;
++    case '<': g_st.iacc = (long long)((unsigned long long)g_st.iacc << (rhs & 63)); break;
+     case '>': g_st.iacc >>= (rhs & 63); break;
+     default:  g_st.iacc = rhs; break;
+     }
+@@ -435,7 +353,7 @@
+     }
+     if      (!strcmp(a, "clr"))  { g_st.iacc = 0; g_st.iop = 0; g_st.ent[0] = '\0'; g_st.fresh = 0; g_st.error = 0; }
+     else if (!strcmp(a, "back")) { if (g_st.error) prog_action("clr"); else { int l = strlen(g_st.ent); if (l) g_st.ent[l-1] = '\0'; } }
+-    else if (!strcmp(a, "neg"))  set_ival(-entry_int());
++    else if (!strcmp(a, "neg"))  set_ival((long long)(0ULL - (unsigned long long)entry_int()));
+     else if (!strcmp(a, "not"))  set_ival(~entry_int());
+     else if (!strcmp(a, "and"))  input_op_int('&');
+     else if (!strcmp(a, "or"))   input_op_int('|');
+@@ -453,6 +371,11 @@
+     if (m == MODE_PROG) {
+         /* carry the current double, truncated to integer */
+         double v = g_st.ent[0] ? atof(g_st.ent) : g_st.acc;
++        if (!g_st.error && (!isfinite(v) || v < -0x1p63 || v >= 0x1p63)) {
++            g_st.error = 1;
++            g_st.op = 0;
++            return;
++        }
+         g_st.iacc = g_st.error ? 0 : (long long)v;
+         g_st.iop = 0;
+     } else if (g_st.mode == MODE_PROG) {
+@@ -460,6 +383,10 @@
+         long long v = entry_int();
+         g_st.acc = g_st.error ? 0 : (double)v;
+         g_st.op = 0;
++    } else {
++        /* Basic and Scientific use the same entry and pending operator. */
++        g_st.mode = m;
++        return;
+     }
+     g_st.ent[0] = '\0';
+     g_st.fresh = 1;
+@@ -477,232 +404,311 @@
+     g_st.base = nb;
+ }
+ 
+-/* ── Unified dispatch (keyboard + mouse) ──────────────────────────────── */
++/* Actions, focus order and pointer targets are built from the same grid.
++ * IDs 1..N are stable even when Programmer disables digits. */
++static glyph_ui_t form;
++static glyph_rect_t readout;
++enum { DISPLAY_ONLY = 2 };
++static const char *actions[GLYPH_MAX_CONTROLS + 1];
++static int action_count;
++static char expression[168], problem[64];
++static struct { char expression[168], result[80]; } history[6];
++static int history_count, show_history;
++
++static const char *op_label(char op)
++{
++    switch (op) {
++    case '*': return "×";
++    case '/': return "÷";
++    case '-': return "−";
++    case '+': return "+";
++    case '^': return "^";
++    case '%': return "mod";
++    case '&': return "AND";
++    case '|': return "OR";
++    case 'x': return "XOR";
++    case '<': return "<<";
++    case '>': return ">>";
++    default: return "";
++    }
++}
++
++static char pending(void)
++{
++    return g_st.mode == MODE_PROG ? g_st.iop : g_st.op;
++}
++
++static void format_left(char *left, size_t n)
++{
++    if (g_st.mode == MODE_PROG) format_base(left, n, g_st.iacc, g_st.base);
++    else snprintf(left, n, "%.10g", g_st.acc);
++}
++
++static void evaluate(const char *action)
++{
++    char op = pending();
++    int equals = !strcmp(action, "=") && op && !g_st.error;
++    int zero = g_st.mode == MODE_PROG ? !entry_int() : !entry_value();
++    if (equals) {
++        char left[80], right[80];
++        format_left(left, sizeof(left));
++        display_string(right, sizeof(right));
++        snprintf(expression, sizeof(expression), "%s %s %s =", left, op_label(op), right);
++    } else if (strcmp(action, "deg")) {
++        expression[0] = 0;
++    }
++    if (g_st.mode == MODE_PROG) prog_action(action);
++    else sd_action(action);
++    if (g_st.error) {
++        const char *why = zero && (op == '/' || op == '%' || !strcmp(action, "inv")) ?
++                          "Cannot divide by zero" : "Outside the valid range";
++        snprintf(problem, sizeof(problem), "%s", why);
++        g_st.op = g_st.iop = 0;
++    } else if (equals) {
++        if (history_count < 6) ++history_count;
++        memmove(history + 1, history, (history_count - 1) * sizeof(history[0]));
++        strcpy(history[0].expression, expression);
++        display_string(history[0].result, sizeof(history[0].result));
++    }
++}
+ 
+ static void do_action(const char *a)
+ {
+     if (!a) return;
++    form.focus = form.pressed = 0;
++    g_st.dirty = 1;
++    if (!strcmp(a, "history")) {
++        show_history ^= 1;
++        return;
++    }
++    if (!strcmp(a, "erase-history")) {
++        memset(history, 0, sizeof(history));
++        history_count = 0;
++        return;
++    }
++    show_history = 0;
+     if (!strncmp(a, "mode:", 5)) {
+-        g_st.pressed = -1;
+         if      (!strcmp(a + 5, "basic")) switch_mode(MODE_BASIC);
+         else if (!strcmp(a + 5, "sci"))   switch_mode(MODE_SCI);
+         else if (!strcmp(a + 5, "prog"))  switch_mode(MODE_PROG);
++        if (g_st.error && !strcmp(a, "mode:prog"))
++            strcpy(problem, "Outside the 64-bit range");
++        expression[0] = 0;
+     } else if (!strncmp(a, "base:", 5)) {
+-        g_st.pressed = -1;
+         switch_base(atoi(a + 5));
+-    } else if (g_st.mode == MODE_PROG) {
+-        prog_action(a);
+-    } else {
+-        sd_action(a);
+-    }
+-    g_st.dirty = 1;
+-}
+-
+-/* Map a typed key to an action string, then dispatch. */
+-static void feed_key(char k)
+-{
+-    char b[2] = { 0, 0 };
+-    if (k == '\r' || k == '\n' || k == '=')            do_action("=");
+-    else if (k == '\b' || k == 127)                    do_action("back");
++        expression[0] = 0;
++    } else evaluate(a);
++}
++
++static void feed_key(unsigned char k)
++{
++    char b[2] = {0};
++    /* After the first digit, typing only changes the numeric display.
++     * Never take the short path when the keypad, active operator, focus,
++     * history or base readouts can also change. */
++    int typing = !g_st.dirty && !form.focus && !form.pressed && !show_history &&
++                 !g_st.fresh && g_st.mode != MODE_PROG && k >= '0' && k <= '9';
++    if (k == KEY_ESC) {
++        if (show_history) do_action("history");
++        else g_st.done = 1;
++    } else if (k == '\t' || (k >= 0xf1 && k <= 0xf4)) {
++        glyph_ui_cycle(&form, k == 0xf1 || k == 0xf4 ? -1 : 1);
++        g_st.dirty = 1;
++    } else if (form.focus && (k == ' ' || k == '\r' || k == '\n')) {
++        int id = form.focus;
++        do_action(actions[id]);
++        if (id > 4 && !show_history) form.focus = id;
++    } else if (k == 'h' || k == 'H') do_action("history");
++    else if (k == 'm' || k == 'M')
++        do_action(g_st.mode == MODE_BASIC ? "mode:sci" : g_st.mode == MODE_SCI ? "mode:prog" : "mode:basic");
++    else if (show_history) return;
++    else if (k == '\r' || k == '\n' || k == '=') do_action("=");
++    else if (k == '\b' || k == 127) do_action("back");
+     else if (g_st.mode == MODE_PROG && g_st.base == 16 &&
+              ((k >= 'a' && k <= 'f') || (k >= 'A' && k <= 'F'))) {
+-        b[0] = (k >= 'a') ? (char)(k - 32) : k;        /* hex A-F entry */
++        b[0] = k >= 'a' ? k - 32 : k;
+         do_action(b);
+-    }
+-    else if (k == 'c' || k == 'C')                     do_action("clr");
+-    else if (k >= '0' && k <= '9')                   { b[0] = k; do_action(b); }
+-    else if (k == '.')                                 do_action(".");
+-    else if (k == '+' || k == '-' || k == '*' || k == '/') { b[0] = k; do_action(b); }
+-    else if (k == '%')                                 do_action("%");
+-    else return;
+-    g_st.dirty = 1;
+-}
+-
+-/* ── Layout: rebuild the on-screen button list for the current mode ───── */
+-
+-static unsigned char classify(const char *a)
+-{
+-    if (a[1] == '\0') {
+-        char c = a[0];
+-        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || c == '.') return COL_DIGIT;
+-        if (c == '=') return COL_EQ;
+-        return COL_OP;   /* + - * / */
+-    }
+-    if (!strcmp(a, "and") || !strcmp(a, "or") || !strcmp(a, "xor") ||
+-        !strcmp(a, "lsh") || !strcmp(a, "rsh") || !strcmp(a, "mod") ||
+-        !strcmp(a, "pow"))
+-        return COL_OP;
+-    return COL_FUNC;     /* clr, back, neg, not, %, sin..., pi, e, deg */
+-}
+-
+-static int digit_enabled(const char *a)
+-{
+-    if (a[1] != '\0') return 1;
+-    char c = a[0];
+-    if (c >= 'A' && c <= 'F') return g_st.base == 16;
+-    if (c >= '0' && c <= '9') return (c - '0') < g_st.base;
+-    return 1;
+-}
+-
+-static void add_btn(const char *label, const char *action,
+-                    int x, int y, int w, int h,
+-                    unsigned char kind, int enabled, int active)
+-{
+-    if (g_nbtns >= MAXBTN || !action) return;
+-    btn_t *b = &g_btns[g_nbtns++];
+-    b->label = label; b->action = action;
+-    b->x = x; b->y = y; b->w = w; b->h = h;
+-    b->kind = kind; b->enabled = enabled; b->active = active;
+-}
+-
+-static void layout(void)
+-{
+-    g_nbtns = 0;
+-
+-    /* Peel the fixed panels off the top of the (padded) client area; whatever
+-     * is left is the button grid. All button rows/grids are equal-split cells,
+-     * so glyph_grid_cell places them — no per-button pixel math, and it reflows
+-     * to whatever window size we're handed. */
+-    glyph_rect_t area = glyph_inset((glyph_rect_t){0, 0, g_st.fb_w, g_st.fb_h}, PAD);
+-    glyph_cut_top(&area, DISP_H, 12);                 /* display panel */
+-    glyph_rect_t tabs = glyph_cut_top(&area, TABS_H, 0);
+-
+-    static const char *tab_lbl[3] = { "Basic", "Scientific", "Programmer" };
+-    static const char *tab_act[3] = { "mode:basic", "mode:sci", "mode:prog" };
++    } else if (k == 'c' || k == 'C') do_action("clr");
++    else if (k == '%' && g_st.mode == MODE_PROG) do_action("mod");
++    else if ((k >= '0' && k <= '9') || (k && strchr(".+-*/%", k))) {
++        b[0] = (char)k;
++        do_action(b);
++        if (typing) g_st.dirty = DISPLAY_ONLY;
++    }
++}
++
++static void button(glyph_rect_t r, const char *label, const char *action,
++                   enum glyph_role role, int flags, int size, enum glyph_symbol symbol)
++{
++    int id = ++action_count;
++    actions[id] = action;
++    glyph_ui_button(&form, id, r, role, flags, label, size, symbol);
++}
++
++static void modes(glyph_rect_t r)
++{
++    glyph_rect_t recent = glyph_cut_right(&r, 40, SP_3);
++    glyph_ui_box(&form, r, 12, form.colors.recessed);
++    r = glyph_inset(r, 4);
++    static const char *const labels[] = {"Basic", "Scientific", "Programmer"};
++    static const char *const names[] = {"mode:basic", "mode:sci", "mode:prog"};
+     for (int i = 0; i < 3; i++) {
+-        glyph_rect_t t = glyph_grid_cell(tabs, 3, 1, CELL_GAP, i, 0);
+-        add_btn(tab_lbl[i], tab_act[i], t.x, t.y, t.w, t.h,
+-                COL_DIGIT, 1, g_st.mode == i);
+-    }
+-
+-    const cell_t *grid;
+-    int rows, cols;
+-
+-    if (g_st.mode == MODE_PROG) {
+-        area.y += 8; area.h -= 8;                     /* gap tabs→base */
+-        glyph_rect_t base = glyph_cut_top(&area, BASE_H, 8);
+-        static const struct { const char *l, *a; int b; } bs[4] = {
+-            {"HEX","base:16",16}, {"DEC","base:10",10},
+-            {"OCT","base:8",8},   {"BIN","base:2",2},
+-        };
+-        for (int i = 0; i < 4; i++) {
+-            glyph_rect_t b = glyph_grid_cell(base, 4, 1, CELL_GAP, i, 0);
+-            add_btn(bs[i].l, bs[i].a, b.x, b.y, b.w, b.h,
+-                    COL_FUNC, 1, g_st.base == bs[i].b);
++        glyph_rect_t tab = glyph_cut_left(&r, i == 0 ? 78 : i == 1 ? 98 : r.w, 4);
++        button(tab, labels[i], names[i], GLYPH_SEGMENT,
++               !show_history && g_st.mode == i ? GLYPH_SELECTED : 0, 16, GLYPH_NONE);
++    }
++    button(recent, "", "history", show_history ? GLYPH_PRIMARY : GLYPH_NEUTRAL,
++           0, 16, GLYPH_CLOCK);
++}
++
++static void draw_history(glyph_rect_t r)
++{
++    glyph_colors_t p = form.colors;
++    glyph_rect_t title = glyph_cut_top(&r, 36, SP_3);
++    if (history_count)
++        button(glyph_cut_right(&title, 78, 8), "Clear", "erase-history",
++               GLYPH_SUBTLE, 0, GLYPH_BODY, GLYPH_NONE);
++    glyph_ui_text(&form, title, 24, GLYPH_LEFT, "Recent calculations", p.ink);
++    if (!history_count) {
++        glyph_ui_symbol(&form, (glyph_rect_t){180,r.y+r.h/2-58,40,40}, GLYPH_CLOCK, p.muted);
++        glyph_ui_text(&form, r, GLYPH_LABEL, GLYPH_CENTER, "No calculations yet", p.ink);
++        r.y += 30; r.h -= 10;
++        glyph_ui_text(&form, r, GLYPH_SMALL, GLYPH_CENTER, "Press H to return to the keypad.", p.muted);
++        return;
++    }
++    int h = r.h / 6;
++    for (int i = 0; i < history_count; i++) {
++        glyph_rect_t row = glyph_cut_top(&r, h, 0);
++        glyph_ui_text(&form, glyph_cut_top(&row, 20, 0), GLYPH_SMALL, GLYPH_RIGHT,
++                      history[i].expression, p.muted);
++        glyph_ui_text(&form, row, 24, GLYPH_RIGHT, history[i].result, p.ink);
++        glyph_ui_box(&form, (glyph_rect_t){row.x,row.y+row.h-1,row.w,1}, 0, p.line);
++    }
++}
++
++static void display(glyph_rect_t r)
++{
++    char value[80], caption[168];
++    glyph_colors_t p = form.colors;
++    display_string(value, sizeof(value));
++    if (pending()) {
++        char left[80];
++        format_left(left, sizeof(left));
++        snprintf(caption, sizeof(caption), "%s %s", left, op_label(pending()));
++    } else snprintf(caption, sizeof(caption), "%s", expression);
++    r = glyph_inset4(r, 0, SP_2, 0, SP_2);
++    glyph_ui_text(&form, glyph_cut_top(&r, 24, 0), GLYPH_LABEL, GLYPH_RIGHT,
++                  caption, p.muted);
++    if (g_st.error) {
++        glyph_ui_text(&form, r, r.h < 32 ? 20 : 29, GLYPH_RIGHT, problem, p.error);
++        return;
++    }
++    int size = r.h > 64 ? 64 : r.h;
++    while (size > 23 && glyph_ui_width(&form, size, value) > r.w) size -= 3;
++    glyph_ui_text(&form, r, size, GLYPH_RIGHT, value, p.ink);
++}
++
++static void programmer(glyph_rect_t *area)
++{
++    static const int bases[] = {16,10,8,2};
++    static const char *const labels[] = {"HEX","DEC","OCT","BIN"};
++    static const char *const names[] = {"base:16","base:10","base:8","base:2"};
++    glyph_rect_t options = glyph_cut_top(area, 30, 5);
++    for (int i = 0; i < 4; i++) {
++        int selected = bases[i] == g_st.base;
++        button(glyph_grid_cell(options,4,1,8,i,0), labels[i], names[i],
++               selected ? GLYPH_PRIMARY : GLYPH_SUBTLE, 0, 15, GLYPH_NONE);
++        if (selected) continue; /* already shown at display size */
++        char number[72];
++        format_base(number, sizeof(number), entry_int(), bases[i]);
++        glyph_rect_t line = glyph_cut_top(area, 18, 0);
++        glyph_ui_text(&form, glyph_cut_left(&line, 38, 4), 14, GLYPH_LEFT,
++                      labels[i], form.colors.muted);
++        glyph_ui_text(&form, line, 15, GLYPH_RIGHT, number, form.colors.ink);
++    }
++    glyph_cut_top(area, 8, 0);
++}
++
++static void keypad(glyph_rect_t area)
++{
++    int basic = g_st.mode == MODE_BASIC, prog = g_st.mode == MODE_PROG;
++    int rows = basic ? 5 : 7, cols = basic ? 4 : 5;
++    int gap = form.height < 500 && !basic ? 6 : 8;
++    for (int r = 0; r < rows; ++r) {
++        int columns = prog && r == 2 ? 4 : cols;
++        for (int c = 0; c < columns; ++c) {
++            cell_t key = basic ? BASIC[r][c] : prog ? PROG[r][c] : SCI[r][c];
++            if (!key.action) continue;
++            int span = 1;
++            while (c + span < columns && !basic &&
++                   !(prog ? PROG[r][c + span] : SCI[r][c + span]).action)
++                ++span;
++            /* Split cumulative edges so rounding never leaves a ragged
++             * final row. Empty cells extend the previous key. */
++            int x = (area.w + gap) * c / columns;
++            int y = (area.h + gap) * r / rows;
++            glyph_rect_t rect = {area.x+x, area.y+y,
++                (area.w+gap)*(c+span)/columns - x - gap,
++                (area.h+gap)*(r+1)/rows - y - gap};
++            const char *a = key.action;
++            int disabled = prog && a[1] == 0 &&
++                ((a[0] >= 'A' && a[0] <= 'F' && g_st.base != 16) ||
++                 (a[0] >= '0' && a[0] <= '9' && a[0]-'0' >= g_st.base));
++            int digit = a[1] == 0 && strchr("0123456789ABCDEF.", a[0]);
++            int op = a[1] == 0 && strchr("+-*/", a[0]);
++            int equals = !strcmp(a, "=");
++            enum glyph_role role = equals ? GLYPH_PRIMARY : digit ? GLYPH_NEUTRAL :
++                                   op ? GLYPH_TINTED : GLYPH_SUBTLE;
++            if (!strcmp(a, "deg")) {
++                key.label = g_st.deg ? "DEG" : "RAD";
++                role = GLYPH_TINTED;
++            }
++            if (op && pending() == a[0] && g_st.fresh) role = GLYPH_PRIMARY;
++            if (op) key.label = op_label(a[0]);
++            int size = basic ? (op || equals ? 34 : 28) : (op || equals ? 23 : 18);
++            if (rect.h < size) size = rect.h - 2;
++            int back = !strcmp(a, "back");
++            button(rect, back ? "" : key.label, a, role, disabled ? GLYPH_DISABLED : 0,
++                   size, back ? GLYPH_BACKSPACE : GLYPH_NONE);
+         }
+-        glyph_cut_top(&area, READ_H, 10);             /* all-bases readout panel */
+-        grid = &PROG[0][0]; rows = 7; cols = 5;
+-    } else {
+-        area.y += 12; area.h -= 12;                   /* gap tabs→grid */
+-        if (g_st.mode == MODE_SCI) { grid = &SCI[0][0];   rows = 7; cols = 5; }
+-        else                       { grid = &BASIC[0][0]; rows = 5; cols = 4; }
+-    }
+-
+-    for (int r = 0; r < rows; r++) {
+-        for (int c = 0; c < cols; c++) {
+-            const cell_t *cell = &grid[r * cols + c];
+-            if (!cell->action) continue;
+-            glyph_rect_t cr = glyph_grid_cell(area, cols, rows, CELL_GAP, c, r);
+-            const char *label = cell->label;
+-            int active = 0, enabled = 1;
+-            if (!strcmp(cell->action, "deg")) { label = g_st.deg ? "DEG" : "RAD"; active = g_st.deg; }
+-            if (g_st.mode == MODE_PROG) enabled = digit_enabled(cell->action);
+-            add_btn(label, cell->action, cr.x, cr.y, cr.w, cr.h,
+-                    classify(cell->action), enabled, active);
+-        }
+-    }
+-}
+-
+-/* ── Render ───────────────────────────────────────────────────────────── */
+-
+-static void draw_display(void)
+-{
+-    surface_t *s = &g_st.surf;
+-    draw_rounded_rect(s, DISP_X, DISP_Y, DISP_W, DISP_H, R_SM, THEME_INPUT_BG);
+-    draw_rounded_outline(s, DISP_X, DISP_Y, DISP_W, DISP_H, R_SM, 1, THEME_BORDER);
+-    char disp[80];
+-    display_string(disp, sizeof(disp));
+-    int tw = text_w(30, disp);
+-    if (tw > DISP_W - 16) {
+-        int dw = text_w(18, disp);
+-        if (dw > DISP_W - 16) dw = DISP_W - 16;
+-        draw_text_sz(18, DISP_X + DISP_W - 8 - dw, DISP_Y + (DISP_H - 20) / 2,
+-                     disp, THEME_TEXT);
+-    } else {
+-        draw_text_sz(30, DISP_X + DISP_W - 8 - tw, DISP_Y + (DISP_H - 32) / 2,
+-                     disp, THEME_TEXT);
+-    }
+-}
+-
+-static void draw_readout(void)
+-{
+-    surface_t *s = &g_st.surf;
+-    draw_rounded_rect(s, DISP_X, READ_Y, DISP_W, READ_H, R_SM, THEME_INPUT_BG);
+-    draw_rounded_outline(s, DISP_X, READ_Y, DISP_W, READ_H, R_SM, 1, THEME_BORDER);
+-
+-    long long cv = entry_int();
+-    static const char *lbl[4] = { "HEX", "DEC", "OCT", "BIN" };
+-    int bases[4] = { 16, 10, 8, 2 };
+-    for (int i = 0; i < 4; i++) {
+-        char v[72];
+-        format_base(v, sizeof(v), cv, bases[i]);
+-        int y = READ_Y + 6 + i * 16;
+-        draw_text_sz(12, DISP_X + 10, y, lbl[i], THEME_TEXT_DIM);
+-        draw_text_sz(12, DISP_X + 46, y, v, THEME_TEXT);
+     }
+ }
+ 
+ static void render(void)
+ {
+     if (!g_st.dirty) return;
++    if (g_st.dirty == DISPLAY_ONLY) {
++        g_st.dirty = 0;
++        glyph_ui_box(&form, readout, 0, form.colors.canvas);
++        display(readout);
++        lumen_window_present(g_st.lwin);
++        return;
++    }
+     g_st.dirty = 0;
+-    layout();
+-    surface_t *s = &g_st.surf;
+-
+-    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, THEME_SURFACE);
+-    draw_display();
+-    if (g_st.mode == MODE_PROG) draw_readout();
+-
+-    for (int i = 0; i < g_nbtns; i++) {
+-        btn_t *b = &g_btns[i];
+-        uint32_t bg;
+-        uint32_t fg;
+-        /* Foreground tracks the fill so labels stay legible under any theme /
+-         * accent: on an accent-filled key use THEME_TEXT_ON_ACCENT (a hardcoded
+-         * white vanished under a light accent like yellow/cyan/lime), and on a
+-         * surface-filled digit/func key use THEME_TEXT (white vanished under the
+-         * light theme). */
+-        if (!b->enabled) { bg = THEME_SURFACE; fg = THEME_TEXT_FAINT; }
+-        else if (i == g_st.pressed || b->active) { bg = THEME_ACCENT; fg = THEME_TEXT_ON_ACCENT; }
+-        else {
+-            bg = kind_color(b->kind);
+-            fg = (b->kind == COL_OP || b->kind == COL_EQ)
+-                 ? THEME_TEXT_ON_ACCENT : THEME_TEXT;
+-        }
+-        draw_rounded_rect(s, b->x, b->y, b->w, b->h, R_SM, bg);
+-        int sz = (b->h >= 28) ? 18 : 15;
+-        int lw = text_w(sz, b->label);
+-        draw_text_sz(sz, b->x + (b->w - lw) / 2, b->y + (b->h - sz - 2) / 2,
+-                     b->label, fg);
+-    }
+-
++    action_count = 0;
++    glyph_ui_begin(&form, &g_st.surf, WIN_W);
++    glyph_rect_t area = {0,0,WIN_W,form.height};
++    glyph_ui_box(&form, area, 0, form.colors.canvas);
++    area = glyph_inset(area, SP_4);
++    modes(glyph_cut_top(&area, 40, SP_3));
++    if (show_history) draw_history(area);
++    else {
++        int height = g_st.mode == MODE_PROG ? 56 : form.height < 500 ? 72 : 96;
++        readout = glyph_cut_top(&area, height, SP_3);
++        display(readout);
++        if (g_st.mode == MODE_PROG) programmer(&area);
++        keypad(area);
++    }
+     lumen_window_present(g_st.lwin);
+ }
+ 
+-/* ── Mouse ────────────────────────────────────────────────────────────── */
+-
+-static void handle_click(int x, int y)
+-{
+-    layout();
+-    for (int i = 0; i < g_nbtns; i++) {
+-        btn_t *b = &g_btns[i];
+-        if (b->enabled && x >= b->x && x < b->x + b->w &&
+-            y >= b->y && y < b->y + b->h) {
+-            g_st.pressed = i;
+-            do_action(b->action);
+-            return;
+-        }
+-    }
++static void pointer(const lumen_event_t *ev)
++{
++    int hover = form.hover, pressed = form.pressed;
++    int id = glyph_ui_pointer(&form, ev->mouse.x, ev->mouse.y,
++                              ev->mouse.evtype, ev->mouse.buttons);
++    if (id) do_action(actions[id]);
++    if (form.hover != hover || form.pressed != pressed) g_st.dirty = 1;
+ }
+ 
+ /* ── Top-bar menu (Lumen app-menu framework) ──────────────────────────── */
+@@ -748,17 +754,16 @@
+         return 1;
+     }
+ 
+-    g_st.lwin = lumen_window_create(g_st.lfd, "Calculator", WIN_W, WIN_H);
++    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Calculator", WIN_W, WIN_H,
++                                        LUMEN_WIN_FLAG_ADAPTIVE);
+     if (!g_st.lwin) {
+         dprintf(2, "[CALC] lumen_window_create failed\n");
+         close(g_st.lfd);
+         return 1;
+     }
+-    g_st.fb_w = g_st.lwin->w;
+-    g_st.fb_h = g_st.lwin->h;
+     g_st.surf = (surface_t){
+         .buf = (uint32_t *)g_st.lwin->backbuf,
+-        .w = g_st.fb_w, .h = g_st.fb_h, .pitch = g_st.lwin->stride,
++        .w = g_st.lwin->w, .h = g_st.lwin->h, .pitch = g_st.lwin->stride,
+     };
+ 
+     font_init();
+@@ -772,7 +777,6 @@
+     g_st.mode = MODE_BASIC;
+     g_st.base = 10;
+     g_st.deg = 1;
+-    g_st.pressed = -1;
+     g_st.dirty = 1;
+     render();
+ 
+@@ -780,29 +784,16 @@
+ 
+     while (!s_term && !g_st.done) {
+         lumen_event_t ev;
+-        int r = lumen_wait_event(g_st.lfd, &ev, 16);
++        int r = lumen_wait_event(g_st.lfd, &ev, 250);
+         if (r < 0) break;
+ 
+         if (r == 1) {
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+-                char k = (char)ev.key.keycode;
+-                if (k == KEY_ESC) break;
+-                feed_key(k);
++                feed_key((unsigned char)ev.key.keycode);
+             }
+-            if (ev.type == LUMEN_EV_MOUSE) {
+-                if (ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
+-                    (ev.mouse.buttons & 1)) {
+-                    handle_click(ev.mouse.x, ev.mouse.y);
+-                    g_st.dirty = 1;
+-                } else if (ev.mouse.evtype == LUMEN_MOUSE_UP) {
+-                    if (g_st.pressed >= 0) {
+-                        g_st.pressed = -1;
+-                        g_st.dirty = 1;
+-                    }
+-                }
+-            }
++            if (ev.type == LUMEN_EV_MOUSE) pointer(&ev);
+         }
+         render();
+     }
+diff --git a/tests/render.c b/tests/render.c
+new file mode 100644
+--- /dev/null
++++ b/tests/render.c
+@@ -0,0 +1,145 @@
++/* Host test for the Calculator candidate. Include the actual application
++ * translation unit; only the Lumen present is replaced. No socket or disk. */
++#define _GNU_SOURCE
++#define main calculator_main
++#include "main.c"
++#undef main
++#include <assert.h>
++#include <time.h>
++
++void lumen_window_present(lumen_window_t *window) { (void)window; }
++
++static void full_frame(void)
++{
++    g_st.dirty = 1;
++    render();
++}
++
++static void setup(int w, int h)
++{
++    g_st = (calc_state_t){.base = 10, .deg = 1};
++    g_st.surf = (surface_t){calloc((w+7)*h, sizeof(uint32_t)), w, h, w+7};
++    assert(g_st.surf.buf);
++#ifdef BASELINE
++    g_st.fb_w = w;
++    g_st.fb_h = h;
++    g_st.pressed = -1;
++#else
++    form = (glyph_ui_t){0};
++    history_count = show_history = 0;
++    expression[0] = 0;
++#endif
++    full_frame();
++}
++
++#ifndef BASELINE
++static void enter(const char *s)
++{
++    while (*s) {
++        feed_key(*s++);
++        int partial = g_st.dirty == DISPLAY_ONLY;
++        render();
++        if (!partial) continue;
++        size_t size = (size_t)g_st.surf.pitch*g_st.surf.h*4;
++        void *pixels = malloc(size);
++        assert(pixels);
++        memcpy(pixels, g_st.surf.buf, size);
++        full_frame();
++        assert(!memcmp(pixels, g_st.surf.buf, size));
++        free(pixels);
++    }
++}
++
++static void bounds(void)
++{
++    for (int i = 0; i < form.count; ++i) {
++        glyph_rect_t a = form.order[i].pixels;
++        assert(a.x >= 0 && a.y >= 0 && a.w > 0 && a.h > 0);
++        assert(a.x+a.w <= g_st.surf.w && a.y+a.h <= g_st.surf.h);
++        assert(glyph_ui_hit(&form, a.x+a.w/2, a.y+a.h/2) == form.order[i].id);
++        for (int j = 0; j < i; ++j) {
++            glyph_rect_t b = form.order[j].pixels;
++            assert(a.x+a.w <= b.x || b.x+b.w <= a.x || a.y+a.h <= b.y || b.y+b.h <= a.y);
++        }
++    }
++    for (int y = 0; y < g_st.surf.h; ++y)
++        for (int x = g_st.surf.w; x < g_st.surf.pitch; ++x)
++            assert(!g_st.surf.buf[y*g_st.surf.pitch+x]);
++}
++
++static void test(void)
++{
++    const int widths[] = {400,400,600,800};
++    const int heights[] = {438,540,810,1080};
++    for (int light = 0; light <= 1; ++light) {
++        for (int i = 0; i < 4; ++i) {
++            glyph_theme_set_light(light);
++            setup(widths[i], heights[i]);
++            bounds();
++            enter("128*24=");
++            assert(g_st.acc == 3072 && history_count == 1);
++            enter("h");
++            assert(show_history);
++            bounds();
++            enter("h8/0=");
++            assert(g_st.error);
++            enter("c");
++            assert(!g_st.error);
++            enter("9\t\t\r");
++            assert(g_st.mode == MODE_SCI);
++            bounds();
++            do_action("sqrt");
++            assert(g_st.acc == 3);
++            enter("c2+9");
++            do_action("sqrt");
++            enter("=");
++            assert(g_st.acc == 5);
++            enter("m");
++            assert(g_st.mode == MODE_PROG);
++            bounds();
++            int count = form.count;
++            do_action("base:2");
++            full_frame();
++            assert(form.count == count-8);
++            bounds();
++            enter("c111+1=");
++            assert(g_st.iacc == 8);
++            do_action("base:16");
++            full_frame();
++            bounds();
++            enter("FFFFFFFFFFFFFFFF+1=");
++            assert(g_st.iacc == 0);
++            free(g_st.surf.buf);
++        }
++    }
++    puts("calculator: PASS (8 layouts, focus, hit boxes, modes, history, errors, incremental repaint)");
++}
++#endif
++
++int main(int argc, char **argv)
++{
++    assert(argc == 2);
++    g_font_ui = font_load(argv[1]);
++    assert(g_font_ui);
++#ifndef BASELINE
++    test();
++#endif
++    glyph_theme_set_light(0);
++    setup(400,540);
++    strcpy(g_st.ent, "3072");
++    full_frame();
++    for (int sample = 0; sample < 5; ++sample) {
++        clock_t start = clock();
++        for (int i = 0; i < 1000; ++i) full_frame();
++        clock_t middle = clock();
++        for (int i = 0; i < 1000; ++i) {
++            strcpy(g_st.ent, "307");
++            feed_key('2');
++            render();
++        }
++        clock_t end = clock();
++        printf("full %.3f us, digit %.3f us\n", (middle-start)*1e3/CLOCKS_PER_SEC,
++               (end-middle)*1e3/CLOCKS_PER_SEC);
++    }
++    free(g_st.surf.buf);
++}
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -4,8 +4,7 @@
+ x86-64 operating system built on the from-scratch
+ [Aegis](https://github.com/LoricaOS/Aegis) kernel.
+ 
+-calculator is a standalone four-function calculator: a button grid, a display,
+-and a small two-operand state machine over `double`. It is a leaf component of
++Calculator supports Basic, Scientific and 64-bit Programmer modes. It is a leaf component of
+ the Lumen desktop, distributed as a [herald](https://github.com/LoricaOS/LoricaOS)
+ package, and runs as an **external client** of the
+ [lumen](https://github.com/LoricaOS/lumen) compositor — it connects to
+@@ -26,23 +25,16 @@
+ 
+ ## What it does
+ 
+-Grounded in `src/main.c`:
+-
+-- Opens a fixed **260x360** window titled "Calculator" via
+-  `lumen_window_create` and draws a 4x5 button grid plus a display panel into
+-  the shared surface.
+-- Pure userspace logic — a two-operand state machine over `double`
+-  (`apply_pending`/`input_op`/`input_equals`). No new kernel support, no file
+-  I/O, no syscalls beyond the compositor socket.
+-- **One input dispatch** (`feed_key`) shared by mouse and keyboard: clicking a
+-  button injects the same character the keyboard would. Supported input is
+-  digits, `+ - * /`, Enter/`=`, Backspace, `c`/`C` clear, `%` percent, and
+-  `+/-` sign negation; Esc closes the window.
+-- Display is right-aligned, drops trailing-zero noise (`%.10g`), shrinks the
+-  font when a result is long, and shows `Error` on divide-by-zero until cleared.
+-- Button colors resolve through `kind_color()` against the toolkit's
+-  runtime-themed accent (`THEME_ACCENT`/`THEME_HOVER`/`THEME_SURFACE_2`) at draw
+-  time, so it tracks the desktop's current accent rather than baking a color in.
++- Type digits and operators; Enter or `=` evaluates. Backspace edits; C
++  clears except in hexadecimal, where C is a digit. Click or Tab to Clear
++  in that case. Escape closes History first and then the window.
++- Tab and arrows move through enabled controls, Enter or Space activates.
++  M cycles modes; H toggles six recent calculations, stored in memory only.
++- Basic and Scientific share an entry. Programmer carries the integer part
++  and supports binary, octal, decimal and hexadecimal displays. The left
++  edge of oversized readouts is elided; the value is not shortened in memory.
++- The 400 × 540 logical view adapts to Lumen's returned pixel size. The
++  keyboard and pointer use the same Glyph controls at every scale.
+ 
+ ## Capabilities
+ 
+@@ -57,12 +49,23 @@
+ The `service` profile and **no** elevated capabilities — calculator is pure
+ compute over a window surface and touches nothing beyond the compositor socket.
+ 
+-## Status
++## Development SDK and host checks
+ 
+-calculator is intentionally small: a single-purpose four-function tool. It is
+-early-stage and expected to grow (scientific functions, expression entry,
+-keyboard-driven memory) as LoricaOS matures. What ships today is complete and
+-honest about its scope rather than feature-padded.
++This candidate needs Glyph's `controls.h` and adaptive window flag. The
++published SDK predates these APIs. Use the matching local SDK in `toolkit/`
++until the coordinated release. Do not replace a versioned package in place.
++
++Compile the host regression test against the matching Glyph **sources**.
++Use `-Wl,-dead_strip` instead of `-Wl,--gc-sections` on macOS. It exercises
++actual application actions and rendering with presentation stubbed out.
++
++```sh
++g=../glyph/lib/glyph
++cc -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
++   -Isrc -I"$g" tests/render.c "$g"/font.c "$g"/theme.c "$g"/draw.c \
++   "$g"/layout.c "$g"/controls.c -lm -o build-test
++./build-test ../lumen/assets/LoricaSans-Regular.ttf
++```
+ 
+ ## Building
+ 

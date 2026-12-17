@@ -7,7 +7,14 @@
 #
 set -euo pipefail
 
-ROOTFS_IMG="${1:?Usage: build-rootfs.sh <output.img> [wallpaper.raw] [logo.raw]}"
+ROOTFS_IMG="${1:?Usage: build-rootfs.sh <output.img> [--tests SUITE | wallpaper.raw logo.raw]}"
+suite=
+if [[ ${2:-} == --tests ]]; then
+    [[ $# == 3 && $3 =~ ^(diagnostics|selftest|soak|ffsmoke)$ ]] ||
+        { echo 'Expected a test suite: diagnostics, selftest, soak or ffsmoke' >&2; exit 2; }
+    suite=$3
+    set -- "$ROOTFS_IMG"
+fi
 WALLPAPER_RAW="${2:-}"
 LOGO_RAW="${3:-}"
 
@@ -25,6 +32,33 @@ else
     WANT_ASSETS=1
 fi
 echo "[rootfs] profile: $PROFILE  (skeletons: ${SKELETONS[*]})"
+
+# A test executable, its capability policy and any Vigil service must
+# travel together. Service names need not match executable names (stresssoak).
+declare -A omitted=()
+for manifest in "${MANIFESTS[@]}"; do
+    while read -r src dest group rest; do
+        [[ -n $src && $src != \#* ]] || continue
+        [[ $group != \#* ]] || group=
+        case "$group" in
+            ''|"$suite") ;;
+            diagnostics|selftest|soak|ffsmoke) omitted["$dest"]=1 ;;
+            *) echo "Unknown test profile: $group ($manifest)" >&2; exit 1 ;;
+        esac
+    done < "$manifest"
+done
+
+skip_fixture() {
+    local path=$1 dir
+    case "$path" in
+        */etc/aegis/caps.d/*) [[ -n ${omitted[/bin/${path##*/}]:-} ]] ;;
+        */etc/vigil/services/*)
+            dir=${path%/*}
+            [[ -d $path ]] && dir=$path
+            [[ -f $dir/run && -n ${omitted[$(<"$dir/run")]:-} ]] ;;
+        *) return 1 ;;
+    esac
+}
 
 # cap_policy grants by these builtin path anchors, while ext2 records their
 # protected inodes at MOUNT. They must exist even in a profile with no payload
@@ -44,13 +78,11 @@ done
 
 # 44 MiB LOGICAL rootfs ext2 (512-byte sectors), but the image is TRUNCATED to
 # its last non-zero block before shipping (see the truncate step at the end), so
-# the ISO carries only the ~14 MiB of real content — NOT the ~30 MiB of trailing
+# the ISO carries only the used prefix — NOT the trailing
 # zero free blocks. The kernel zero-extends the ramdisk back to this full 44 MiB
 # in RAM at boot (ramdisk.c reads s_blocks_count from the ext2 superblock), so:
 #   - the live system's free space costs RAM, not ISO bytes;
-#   - the installer still reads a full 44 MiB image off ramdisk0 -> installed
-#     root keeps its ~27 MiB free space (no regression);
-#   - the ISO shrinks by ~30 MiB.
+#   - build-install-media.py also re-expands the factory copy to this size.
 # 4 KiB blocks are REQUIRED: with 1 KiB blocks a 44 MiB fs spans ~6 block groups
 # and sparse_super scatters backup superblocks into the tail (~24/40 MiB), so the
 # tail wouldn't be zero and couldn't be truncated. 4 KiB blocks -> one block
@@ -65,9 +97,9 @@ rm -f "$ROOTFS_IMG"
 dd if=/dev/zero of="$ROOTFS_IMG" bs=512 count=$P1_SECTORS 2>/dev/null
 # Keep inode tables proportional to an OS image, not mke2fs's tiny-filesystem
 # default (which spent roughly a quarter of every added group on inodes). 32 KiB
-# per inode leaves >1400 inodes in this one-group live image and scales to
-# >180k at the installer's 16 GiB ceiling.
-"$MKE2FS" -t ext2 -F -b 4096 -i 32768 -L aegis-root "$ROOTFS_IMG" >/dev/null 2>&1
+# per inode leaves >1400 inodes in this one-group live image. Reserve the
+# group table for 2 TiB (536870912 4 KiB blocks) before populating it.
+"$MKE2FS" -t ext2 -F -b 4096 -i 32768 -E resize=536870912 -L aegis-root "$ROOTFS_IMG" >/dev/null 2>&1
 
 # ── Helper: batch debugfs commands ───────────────────────────────────────────
 debugfs_run() {
@@ -129,6 +161,7 @@ for SK in "${SKELETONS[@]}"; do
     while IFS= read -r -d '' dir; do
         rel="${dir#$SK}"
         [[ -z "$rel" ]] && continue
+        skip_fixture "$dir" && continue
         ensure_dir "$rel"
     done < <(find "$SK" -type d -print0 | sort -z)
 done
@@ -144,6 +177,7 @@ SUBST_TMP=""
 for SK in "${SKELETONS[@]}"; do
     while IFS= read -r -d '' file; do
         rel="${file#$SK}"
+        skip_fixture "$file" && continue
         if [[ "$rel" == "/etc/motd" || "$rel" == "/etc/lorica-version" ]]; then
             SUBST_TMP="$(mktemp)"
             sed "s/__LORICA_VERSION__/${LORICA_VERSION:-untracked}/g" "$file" > "$SUBST_TMP"
@@ -172,15 +206,14 @@ CHMOD_CMDS=""
 while IFS= read -r line; do
     # Strip comments and blank lines
     line="${line%%#*}"
-    line="$(echo "$line" | xargs)"
-    [[ -z "$line" ]] && continue
+    read -r src dest group <<< "$line"
+    [[ -n $src && -z ${omitted[$dest]:-} ]] || continue
 
-    src=$(echo "$line" | awk '{print $1}')
-    dest=$(echo "$line" | awk '{print $2}')
-
-    if [[ ! -f "$src" ]]; then
-        echo "[rootfs] WARNING: $src not found, skipping"
-        continue
+    if [[ ! -s "$src" ]]; then
+        # The signed example is optional on builders without a private key.
+        case "$src" in build/herald-sample.hpkg|build/herald-sample.hpkg.sig) continue ;; esac
+        echo "[rootfs] missing or empty required input: $src" >&2
+        exit 1
     fi
 
     # Ensure parent directory exists
@@ -243,14 +276,11 @@ if [[ "$WANT_ASSETS" == 1 ]]; then
         fi
     done
 
-    if [[ -d assets ]]; then
-        ensure_dir "/usr/share/fonts"
-        for ttf in assets/*.ttf; do
-            [[ -f "$ttf" ]] || continue
-            name="$(basename "$ttf")"
-            debugfs_run "write $ttf /usr/share/fonts/$name"
-        done
-    fi
+    ensure_dir "/usr/share/fonts"
+    for ttf in assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf; do
+        [[ -s "$ttf" ]] || { echo "[rootfs] missing $ttf" >&2; exit 1; }
+        debugfs_run "write $ttf /usr/share/fonts/${ttf##*/}"
+    done
 fi
 
 # ── Pre-seed the herald installed-package database (DESKTOP profile only) ─────
@@ -278,7 +308,7 @@ validate_grant_anchors
 # ── Truncate trailing zero blocks ────────────────────────────────────────────
 # The fs is one block group (4 KiB blocks) so it has no backup superblocks in
 # the tail; everything past the last used block is zero. Drop those zeros so the
-# ISO carries ~14 MiB instead of 44 MiB. The kernel (kernel/drivers/ramdisk.c)
+# ISO carries only the used prefix. The kernel (kernel/drivers/ramdisk.c)
 # reads s_blocks_count from the superblock and zero-extends the ramdisk back to
 # the full 44 MiB in RAM — byte-identical to the untruncated image. The 4 KiB
 # round-up keeps a whole final block; the superblock (at byte 1024) is never in
@@ -287,9 +317,7 @@ python3 - "$ROOTFS_IMG" <<'PYEOF'
 import os, sys
 path = sys.argv[1]
 data = open(path, 'rb').read()
-i = len(data)
-while i > 0 and data[i-1] == 0:
-    i -= 1
+i = len(data.rstrip(b'\0'))
 size = max(4096, ((i + 4095) // 4096) * 4096)   # block-align, keep >= 1 block
 os.truncate(path, size)
 print(f"[rootfs] truncated {len(data)//1024} KiB -> {size//1024} KiB "

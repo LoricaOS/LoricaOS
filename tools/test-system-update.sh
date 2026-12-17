@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host integration check for the signed package upgrade and FAT kernel swap.
+# Host integration check for signed package upgrade and kernel comparison.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 tmp="$(mktemp -d)"; server_pid=""
@@ -9,7 +9,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Exercise the exact FAT16 parser/writer against an installed-disk-shaped image.
+# Exercise the read-only FAT16 checker against an installed-disk-shaped image.
 dd if=/dev/zero of="$tmp/disk.img" bs=1M count=9 status=none
 dd if=build/esp-server.img of="$tmp/disk.img" bs=1M seek=1 conv=notrunc status=none
 make -C user/bin/lorica-update selftest ESP_IMAGE="$tmp/disk.img"
@@ -61,6 +61,15 @@ chroot "$root" /bin/herald remove herald-probe
 test ! -e "$root/apps/herald-probe/herald-probe"
 test ! -e "$root/etc/aegis/herald/owners/herald-probe.list"
 
+# Desktop system packages have a different bundle name and no exec field.
+printf 'id=lumen-probe\nname=Probe\nversion=1\nclass=system\n' > "$app/manifest"
+HERALD_KEY="$key" bash tools/herald-pack.sh "$app" "$root/system.hpkg"
+chroot "$root" /bin/herald install /system.hpkg
+test -f "$root/apps/herald-probe/herald-probe"
+chroot "$root" /bin/herald remove lumen-probe
+test ! -e "$root/apps/herald-probe/herald-probe"
+test ! -e "$root/etc/aegis/herald/owners/lumen-probe.list"
+
 # An old signed update must fail before applying a marker the new client ignores.
 legacy="$tmp/legacy"
 mkdir -p "$legacy/apps" "$legacy/var/lib/lorica-update"
@@ -80,7 +89,7 @@ for _ in 1 2 3 4 5; do
 done
 chroot "$root" /bin/herald sync
 chroot "$root" /bin/herald upgrade
-grep -Fq pending-kernel "$root/etc/aegis/herald/transaction/state"
+printf 'pending-kernel\nschema=1\n' | cmp - "$root/etc/aegis/herald/transaction/state"
 grep -Fq etc/lorica-release "$root/etc/aegis/herald/owners/loricaos-release.list"
 chroot "$root" /bin/herald recover rollback
 grep -Fq $'loricaos-release\t0.0.0' "$root/etc/aegis/herald/db"

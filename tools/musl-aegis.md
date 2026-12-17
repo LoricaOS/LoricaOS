@@ -72,9 +72,10 @@ failure without needing a Linux toolchain. These are deterministic **host
 models**, not proof of the kernel's VM/scheduling behavior.
 
 For actual integration, build on Linux with `bash tools/build-musl.sh`, rebuild
-Vigil and `vforkstress`, assemble the normal image with the rebuilt libc, and
-boot Aegis with `vfork_stress`. The executable performs 400 successful spawns
-and 400 exact `EBADF` failures, plus missing-executable, unprivileged addopen and
+Vigil and `vforkstress`, then run `make diagnostics-iso`. Run
+`/bin/vforkstress --run` from the diagnostics console, or boot the diagnostics
+root with `vfork_stress` for automatic launch by Vigil. The executable performs
+400 successful spawns and 400 exact `EBADF` failures, plus missing-executable, unprivileged addopen and
 self-exec exit-127 checks. Every case checks for no remaining children. Only
 the verified full run emits `[VFORKSTRESS] OK 400/400`; a hang must be caught by
 the external VM timeout. Validate normal quiet boot/service launch too.

@@ -1,0 +1,1351 @@
+diff --git a/lumen-netman/Makefile b/lumen-netman/Makefile
+--- a/lumen-netman/Makefile
++++ b/lumen-netman/Makefile
+@@ -22,16 +22,28 @@
+ 
+ all: package
+ 
++GLYPH_SRC ?= ../glyph
++TEST_FONT ?= ../lumen/assets/LoricaSans-Regular.ttf
++ifeq ($(shell uname -s),Darwin)
++TEST_LDFLAGS = -Wl,-dead_strip
++else
++TEST_LDFLAGS = -Wl,--gc-sections
++endif
++.PHONY: test
+ test:
+-	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+-	  $(CC) -std=c11 -O2 -ffunction-sections -fdata-sections -Itoolkit/include \
+-	  tests/wifi-selection.c -Wl,--gc-sections -o "$$tmp" && "$$tmp"
++	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
++	  g="$(GLYPH_SRC)/lib/glyph"; \
++	  $(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -ffunction-sections \
++	    -fno-sanitize-recover=all -I"$$g" tests/wifi-selection.c \
++	    "$$g/controls.c" "$$g/layout.c" "$$g/draw.c" "$$g/font.c" "$$g/theme.c" \
++	    -lm $(TEST_LDFLAGS) -o "$$tmp/test"; \
++	  "$$tmp/test" "$(TEST_FONT)"
+ 
+ # Pinned toolkit artifact (the kernel-style fetched build dependency).
+ toolkit/include/glyph.h:
+ 	sh tools/fetch-glyph.sh $(GLYPH_VERSION) toolkit
+ 
+-component.elf: $(SRCS) toolkit/include/glyph.h
++component.elf: $(SRCS) $(wildcard toolkit/include/*.h toolkit/lib/*.a) toolkit/include/glyph.h
+ 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -laudio -lauth -lglyph
+ 
+ package: component.elf
+diff --git a/lumen-netman/README.md b/lumen-netman/README.md
+--- a/lumen-netman/README.md
++++ b/lumen-netman/README.md
+@@ -3,7 +3,7 @@
+ The network status panel for **LoricaOS**, a capability-based,
+ no-ambient-authority x86-64 operating system built on the from-scratch
+ [Aegis](https://github.com/LoricaOS/Aegis) kernel. netman shows the live `eth0`
+-configuration — link state, IPv4 address, subnet, gateway, DNS, and MAC — and
++configuration — IPv4 address, subnet, gateway, DNS and MAC — and
+ refreshes automatically. It is a standalone client of the
+ [lumen](https://github.com/LoricaOS/lumen) compositor, distributed as a
+ [herald](https://github.com/LoricaOS/LoricaOS) system package and installed into
+@@ -28,31 +28,24 @@
+ 
+ ## What it does
+ 
+-`main()` (`src/main.c`) connects to lumen, creates a fixed 460×388 window titled
+-"Network Manager", and runs a 16 ms-timeout event loop. The UI is two themed
+-cards — a status card (a colored dot plus "Connected" / "Not connected" for
+-`eth0`) and a details card — with a Refresh button.
++The adaptive 748×542 client uses Glyph controls. It reads interface configuration
++and the current Wi-Fi list through `network.h`, and displays up to three
++`nameserver` entries from `/etc/resolv.conf`. It does not probe external hosts.
++An address may remain configured with the cable unplugged. Neither the
++physical link state nor internet reachability is supplied by `sys_netcfg`.
++`eth0` is an interface name, not a guarantee of wired Ethernet.
+ 
+-- **Network state.** Read from the kernel via `sys_netcfg` op=1 (syscall 500),
+-  whose result mirrors the kernel `netcfg_info_t` (MAC, IP, mask, gateway). The
+-  subnet mask is also shown as a prefix length (`/24`). DNS is read from the
+-  first `nameserver` line of `/etc/resolv.conf`. IPv4 fields are formatted from
+-  network-byte-order `u32`s.
+-- **Wi-Fi.** Lists AX200 scan results and connects to open or WPA2-PSK/CCMP
+-  networks. WPA2 passphrases are entered in a masked prompt and cleared after
+-  the association request.
+-- **Refresh.** Auto-refreshes about once a second (the 16 ms loop refreshes every
+-  60th tick), and on demand via the Refresh button or Enter / Space. A redraw is
+-  only triggered when the state actually changes. Esc or a close request quits.
+-- **Disconnected state.** When `sys_netcfg` fails or the IP is zero, the card
+-  reads "Not connected" and the detail rows show em dashes, with a hint to check
+-  the cable or DHCP server.
+-
+-## Status
+-
+-netman manages AX200 Wi-Fi association and displays the resulting interface
+-configuration. DHCP, static addressing, and link administration remain automatic
+-and are not user-editable here.
++- Refresh (`R`) reads cached status. The same read runs on a one-second
++  monotonic deadline. Rescan is a separate, explicit radio operation.
++- Page through the scan results with the arrow buttons or wheel. Select a
++  visible row by number, pointer or keyboard. A masked prompt retains the
++  chosen SSID even if results reorder. Escape cancels it. On success the
++  app requests a DHCP restart; association does not imply a new lease.
++  The existing radio calls are synchronous and can take several seconds.
++- Copy details (`Ctrl+C`) copies interface addresses, MAC, resolver entries
++  and Wi-Fi status, not a list of network names. Review before sharing.
++- Escape closes the window outside the prompt. The Network menu includes
++  refresh, rescan, copy and close.
+ 
+ ## Capabilities
+ 
+@@ -66,17 +59,18 @@
+ 
+ - **`service`** — the baseline profile; lets netman connect to the compositor
+   over the Lumen socket.
+-- **`NET_SOCKET`** — authorizes the
+-  `sys_netcfg` op=1 query that reads the live `eth0` state netman displays.
+-- **`NET_ADMIN`** — authorizes the explicit scan and association operations.
++- **`NET_SOCKET`** — read interface state and scan results, request a rescan.
++- **`NET_ADMIN`** — request association with the selected network.
+ 
+ netman holds no `AUTH`, `SETUID`, or `FB` capability.
+ 
+ ## Building
+ 
+-netman builds with a musl cross-compiler against the prebuilt glyph toolkit. The
+-`Makefile` fetches a pinned toolkit artifact, compiles `src/*.c` against it, and
+-packs a signed herald package.
++For the development preview, stage a matching Glyph SDK (including `network.h`)
++in `toolkit/` before building. The old published SDK does not have that API.
++Run `make test GLYPH_SRC=/path/to/glyph TEST_FONT=/path/to/LoricaSans-Regular.ttf`
++to exercise rendering and selection with synthetic results. This does not
++test a physical radio.
+ 
+ ```sh
+ make MUSL_CC=/path/to/musl-gcc HERALD_KEY=/path/to/signing.key
+diff --git a/lumen-netman/src/main.c b/lumen-netman/src/main.c
+--- a/lumen-netman/src/main.c
++++ b/lumen-netman/src/main.c
+@@ -1,497 +1,429 @@
+-/* user/bin/netman/main.c — Aegis Network Manager (external Lumen client)
+- *
+- * A live network status panel: shows the eth0 link state, IPv4 address,
+- * subnet, gateway, DNS and MAC, refreshing automatically. Speaks the Lumen
+- * external window protocol (same pattern as settings / calculator).
+- *
+- * Network state and AX200 association are controlled through sys_netcfg.
+- *
+- * Shipped built-in under /apps/netman AND packaged as a herald .hpkg so it can
+- * be updated from the repo.
+- */
++/* Network Manager. Refreshing the display only reads cached state.
++ * Radio operations require an explicit choice and use the existing netcfg ABI. */
+ #define _GNU_SOURCE
++#include <controls.h>
++#include <font.h>
++#include <lumen_client.h>
++#include <network.h>
++#include <errno.h>
++#include <signal.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+-#include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+-#include <signal.h>
+-#include <stdint.h>
+-
+-#include <glyph.h>
+-#include <lumen_client.h>
+-#include "font.h"
+-
+-#define SYS_NETCFG 500
+-
+-/* Mirrors kernel netcfg_info_t (kernel/syscall/sys_socket.c). */
++
++enum { WIDTH = 748, HEIGHT = 542, SYS_NETCFG = 500 };
++enum { REFRESH = 1, COPY, RESCAN, PREV, NEXT, CANCEL, JOIN, PASSWORD, CLOSE, ROW = 16 };
++
+ typedef struct {
+-    uint8_t  mac[6];
+-    uint8_t  pad[2];
+-    uint32_t ip;
+-    uint32_t mask;
+-    uint32_t gateway;
+-} netcfg_info_t;
+-
+-/* Mirrors kernel wifi_net_pub_t (sys_socket.c / iwl_ax200.h). */
++    char ssid[33], pass[64];
++} wifi_connect_t;
++
+ typedef struct {
+-    char    ssid[33];
+-    uint8_t channel;
+-    uint8_t sec;         /* 0 = open, 1 = secured */
+-    uint8_t connected;
+-    uint8_t pad;
+-} wifi_net_t;
+-#define WIFI_MAX 24
+-
+-/* ── Layout ───────────────────────────────────────────────────────────── */
+-
+-#define WIN_W       460
+-#define WIN_H       600
+-#define PAD         SP_4
+-#define CARD_R      R_MD
+-#define CARD_PAD    SP_4
+-#define ROW_H       (TYPE_BODY + SP_3)
+-
+-/* ── State ────────────────────────────────────────────────────────────── */
++    glyph_network_t net;
++    char dns[3][64];
++    int dns_count;
++} snapshot_t;
+ 
+ static struct {
+-    int           lfd;
+-    lumen_window_t *lwin;
+-    surface_t     surf;
+-    int           fb_w, fb_h;
+-    int           dirty, done;
+-
+-    netcfg_info_t net;
+-    int           have_net;
+-    char          dns[64];
+-
+-    wifi_net_t    wifi[WIFI_MAX];
+-    int           wifi_n;         /* -1 = no adapter, >=0 = count */
+-
+-    int           refresh_x, refresh_y, refresh_w, refresh_h;
+-    int           wifi_list_y, wifi_row_step, wifi_rows;
+-    int           prompt_net;
+-    char          prompt_ssid[33];
+-    char          pass[64];
+-    int           pass_len;
+-    char          status[96];
+-    int           connect_x, connect_y, connect_w, connect_h;
+-} g_st;
+-
+-static volatile sig_atomic_t s_term = 0;
+-static void sigterm_handler(int s) { (void)s; s_term = 1; }
+-
+-/* ── Top-bar menu ─────────────────────────────────────────────────────── */
+-
+-static int refresh_state(void);
+-
+-typedef struct { char ssid[33]; char pass[64]; } wifi_connect_t;
+-
+-static void connect_wifi(const char *ssid)
+-{
+-    wifi_connect_t req;
+-    memset(&req,0,sizeof(req));
+-    strncpy(req.ssid,ssid,sizeof(req.ssid)-1);
+-    memcpy(req.pass,g_st.pass,(size_t)g_st.pass_len);
+-    long rc=syscall(SYS_NETCFG,3,(long)&req,0,0);
+-    int dhcp = rc == 0 ? system("/bin/vigictl restart dhcp") : 0;
+-    memset(&req,0,sizeof(req));memset(g_st.pass,0,sizeof(g_st.pass));g_st.pass_len=0;
+-    snprintf(g_st.status,sizeof(g_st.status),"%s",rc!=0?"Connection failed":dhcp!=0?"Connected; DHCP restart failed":"Connected");
+-    g_st.prompt_net=-1;refresh_state();g_st.dirty=1;
++    lumen_window_t *win;
++    surface_t surface;
++    glyph_ui_t ui;
++    snapshot_t data;
++    int first, rows, dirty, done, prompt, error;
++    wifi_connect_t choice;
++    const char *message;
++    long long message_until;
++} app;
++static volatile sig_atomic_t stopped;
++static void stop(int sig) { (void)sig; stopped = 1; }
++
++static long long millis(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC,&t);
++    return t.tv_sec*1000LL+t.tv_nsec/1000000;
++}
++
++static void notice(const char *text, int error)
++{
++    app.message = text;
++    app.error = error;
++    app.message_until = millis()+(error ? 10000 : 3500);
++    app.dirty = 1;
++}
++
++static void read_dns(snapshot_t *s, FILE *file)
++{
++    if (!file) return;
++    char line[256];
++    while (s->dns_count < 3 && fgets(line,sizeof(line),file)) {
++        char *p = line+strspn(line," \t");
++        if (strncmp(p,"nameserver",10) || (p[10] != ' ' && p[10] != '\t')) continue;
++        p += 10;
++        p += strspn(p," \t");
++        size_t len = strcspn(p," \t\r\n#;");
++        if (!len || len >= sizeof(s->dns[0])) continue;
++        memcpy(s->dns[s->dns_count++],p,len);
++    }
++}
++
++static void refresh(void)
++{
++    snapshot_t next = {0};
++    glyph_network_read(&next.net);
++    FILE *file = fopen("/etc/resolv.conf","r");
++    read_dns(&next,file);
++    if (file) fclose(file);
++    if (!memcmp(&app.data,&next,sizeof(next))) return;
++    if (next.net.wifi_count != app.data.net.wifi_count ||
++        memcmp(next.net.wifi,app.data.net.wifi,sizeof(next.net.wifi))) {
++        /* A row is a position, not an identity. Don't release a click
++         * onto another network after the list is replaced. */
++        app.first = 0;
++        if (app.ui.pressed >= ROW) app.ui.pressed = 0;
++        if (!app.prompt && app.ui.focus >= ROW) app.ui.focus = REFRESH;
++    }
++    if (app.data.net.state != next.net.state) {
++        dprintf(2,"[NETMAN] %s\n",glyph_network_status(&next.net));
++    }
++    app.data = next;
++    app.dirty = 1;
++}
++
++static const char *explanation(const glyph_network_t *n)
++{
++    switch (n->state) {
++    case GLYPH_NET_ABSENT:
++        return n->wifi_count >= 0 ? "Join a Wi-Fi network to request an address." :
++                                    "The system has not registered a network interface.";
++    case GLYPH_NET_NO_ADDRESS: return "The interface is present but has no IPv4 address.";
++    case GLYPH_NET_LOCAL: return "Local address only. No default gateway is configured.";
++    case GLYPH_NET_CONFIGURED: return "An address and gateway are set. Internet access is untested.";
++    default: return "Could not read the interface configuration.";
++    }
++}
++
++static void copy_details(void)
++{
++    const snapshot_t *s = &app.data;
++    const glyph_network_t *n = &s->net;
++    char text[512];
++    int len = snprintf(text,sizeof(text),
++        "%s\nIPv4: %s\nMask: %s\nGateway: %s\nMAC: %s\nWi-Fi: %s\nDNS: %s%s%s%s%s",
++        glyph_network_status(n),*n->address ? n->address : "—",*n->mask ? n->mask : "—",
++        *n->gateway ? n->gateway : "—",*n->mac ? n->mac : "—",glyph_wifi_status(n),
++        s->dns_count ? s->dns[0] : "—",s->dns_count > 1 ? ", " : "",s->dns[1],
++        s->dns_count > 2 ? ", " : "",s->dns[2]);
++    if (len < 0 || (size_t)len >= sizeof(text) || lumen_copy(app.win,LUMEN_CLIP_TEXT,text))
++        notice("Could not copy details.",1);
++    else notice("Network details copied.",0);
++}
++
++static glyph_ui_t *const ui = &app.ui;
++static glyph_rect_t rect(int x,int y,int w,int h) { return (glyph_rect_t){x,y,w,h}; }
++static void label(glyph_rect_t r, int size, const char *s, uint32_t color)
++{
++    glyph_ui_text(ui,r,size,GLYPH_LEFT,s,color);
++}
++
++static void button(int id, glyph_rect_t r, enum glyph_role role, const char *s,
++                   enum glyph_symbol icon, int disabled)
++{
++    glyph_ui_button(ui,id,r,role,disabled ? GLYPH_DISABLED : 0,s,16,icon);
++}
++
++static void details(int y, int h)
++{
++    const snapshot_t *s = &app.data;
++    const glyph_network_t *n = &s->net;
++    glyph_colors_t p = ui->colors;
++    int compact = h < 330;
++    int step = compact ? 33 : 42;
++    glyph_ui_box(ui,rect(24,y,336,h),16,p.raised);
++    label(rect(44,y+5,200,45),20,"Interface",p.ink);
++    glyph_ui_text(ui,rect(240,y+5,100,45),16,GLYPH_RIGHT,*n->mac ? "eth0" : "—",p.muted);
++    y += compact ? 47 : 60;
++    const char *keys[] = {"IPv4 address","Subnet mask","Gateway","MAC address"};
++    const char *values[] = {n->address,n->mask,n->state == GLYPH_NET_LOCAL ? "Not set" : n->gateway,n->mac};
++    for (int i=0;i<4;i++,y+=step) {
++        glyph_ui_box(ui,rect(44,y,296,1),0,p.line);
++        label(rect(44,y,114,step),16,keys[i],p.muted);
++        glyph_ui_text(ui,rect(159,y,181,step),16,GLYPH_RIGHT,*values[i] ? values[i] : "—",p.ink);
++    }
++    glyph_ui_box(ui,rect(44,y,296,1),0,p.line);
++    y += compact ? 4 : 10;
++    label(rect(44,y,130,24),16,"DNS servers",p.muted);
++    if (!s->dns_count) glyph_ui_text(ui,rect(174,y,166,24),16,GLYPH_RIGHT,"None listed",p.ink);
++    for (int i=0; i<s->dns_count; ++i)
++        glyph_ui_text(ui,rect(152,y+24*i,188,24),16,GLYPH_RIGHT,s->dns[i],p.ink);
++}
++
++static void networks(int y, int h)
++{
++    const glyph_network_t *n = &app.data.net;
++    glyph_colors_t p = ui->colors;
++    int count = n->wifi_count, bottom = y+h;
++    glyph_ui_box(ui,rect(376,y,348,h),16,p.raised);
++    label(rect(396,y+5,120,45),20,"Wi-Fi",p.ink);
++    if (count >= 0)
++        button(RESCAN,rect(594,y+10,114,33),GLYPH_SUBTLE,"Rescan",GLYPH_REFRESH,0);
++    if (count <= 0) {
++        int mid = y+h/2+13;
++        glyph_ui_box(ui,rect(522,mid-68,56,56),19,p.tint);
++        glyph_ui_symbol(ui,rect(534,mid-56,32,32),GLYPH_WIFI,p.accent);
++        glyph_ui_text(ui,rect(386,mid,328,32),20,GLYPH_CENTER,glyph_wifi_status(n),p.ink);
++        const char *help = count == -ENODEV ? "No supported radio was detected." :
++                           count < 0 ? "Could not read the radio status." :
++                           "Rescan to update the list.";
++        glyph_ui_text(ui,rect(384,mid+34,332,26),16,GLYPH_CENTER,help,p.muted);
++        return;
++    }
++    int step = h < 330 ? 40 : 49;
++    y += 54;
++    app.rows = (bottom-y-49)/step;
++    if (app.rows < 1) app.rows = 1;
++    for (int k=0;k<app.rows && app.first+k<count;k++,y+=step) {
++        int i = app.first+k, id = ROW+i;
++        const glyph_wifi_t *w = &n->wifi[i];
++        glyph_rect_t r = rect(388,y,324,step-3);
++        glyph_widget_state_t state = glyph_ui_add(ui,id,r,0);
++        if (w->connected || state == GLYPH_WS_HOVER || state == GLYPH_WS_PRESSED)
++            glyph_ui_box(ui,r,10,p.tint);
++        if (ui->focus == id) glyph_ui_outline(ui,r,10,2,p.accent);
++        if (w->sec) glyph_ui_symbol(ui,rect(396,y,17,step-3),GLYPH_LOCK,p.muted);
++        label(rect(420,y,198,step-3),17,*w->ssid ? w->ssid : "Hidden network",p.ink);
++        char channel[20] = "";
++        if (w->channel) snprintf(channel,sizeof(channel),"Ch %u",w->channel);
++        glyph_ui_text(ui,rect(620,y,80,step-3),15,GLYPH_RIGHT,
++                      w->connected ? "Joined" : channel,w->connected ? p.accent : p.muted);
++    }
++    char range[40];
++    int end = app.first+app.rows;
++    snprintf(range,sizeof(range),"%d–%d of %d",app.first+1,end<count ? end : count,count);
++    label(rect(397,bottom-46,160,36),15,range,p.muted);
++    if (count > app.rows) {
++        button(PREV,rect(611,bottom-44,42,32),GLYPH_SUBTLE,"",GLYPH_BACK,!app.first);
++        button(NEXT,rect(663,bottom-44,42,32),GLYPH_SUBTLE,"",GLYPH_NEXT,end>=count);
++    }
++}
++
++static void prompt(void)
++{
++    draw_blend_rect(&app.surface,0,0,app.surface.w,app.surface.h,0x080c1a,152);
++    glyph_ui_begin(ui,&app.surface,WIDTH);
++    glyph_colors_t p = ui->colors;
++    int y = (ui->height-222)/2;
++    glyph_ui_box(ui,rect(134,y,480,222),18,p.canvas);
++    glyph_ui_outline(ui,rect(134,y,480,222),18,1,p.line);
++    label(rect(158,y+14,432,38),22,"Join Wi-Fi",p.ink);
++    label(rect(158,y+54,432,29),18,app.choice.ssid,p.muted);
++    glyph_ui_field(ui,PASSWORD,rect(158,y+94,432,44),GLYPH_SECRET,app.choice.pass,
++                   "Password · 8–63 characters",GLYPH_LOCK);
++    button(CANCEL,rect(346,y+161,112,38),GLYPH_NEUTRAL,"Cancel",GLYPH_NONE,0);
++    button(JOIN,rect(470,y+161,120,38),GLYPH_PRIMARY,"Join",GLYPH_NONE,strlen(app.choice.pass)<8);
++}
++
++static void render(void)
++{
++    glyph_ui_begin_glass(ui,&app.surface,WIDTH);
++    glyph_colors_t p = ui->colors;
++    const glyph_network_t *n = &app.data.net;
++    int compact = ui->height < 500, top = compact ? 94 : 114;
++    int footer = ui->height-(compact ? 60 : 72);
++    int center = top/2;
++    draw_fill_rect(&app.surface,0,0,app.surface.w,app.surface.h,p.canvas);
++    glyph_ui_box(ui,rect(24,center-27,54,54),17,p.tint);
++    glyph_ui_symbol(ui,rect(35,center-16,32,32),GLYPH_NETWORK,p.accent);
++    label(rect(96,center-35,468,39),29,glyph_network_status(n),p.ink);
++    label(rect(96,center+4,488,30),16,explanation(n),p.muted);
++    button(REFRESH,rect(596,center-20,128,40),GLYPH_NEUTRAL,"Refresh",GLYPH_REFRESH,0);
++    details(top,footer-top);
++    networks(top,footer-top);
++    label(rect(27,footer,514,ui->height-footer),16,
++          app.message ? app.message : "Live configuration  ·  Link state not reported",
++          app.error ? p.error : p.muted);
++    button(COPY,rect(568,footer+(ui->height-footer-36)/2,156,36),GLYPH_TINTED,
++           "Copy details",GLYPH_NONE,0);
++    if (app.prompt) prompt();
++    lumen_window_present(app.win);
++    app.dirty = 0;
++}
++
++static void clear_choice(void)
++{
++    memset(&app.choice,0,sizeof(app.choice));
++    app.prompt = 0;
++    ui->focus = ui->hover = ui->pressed = 0;
++    app.dirty = 1;
++}
++
++static void connect_wifi(void)
++{
++    /* Preserve the selected network if a background refresh reorders rows. */
++    app.prompt = 0;
++    notice("Joining Wi-Fi…",0);
++    render();
++    int rc = syscall(SYS_NETCFG,3,(long)&app.choice,0,0);
++    int error = errno;
++    clear_choice();
++    if (rc != 0) {
++        notice(error == EBUSY ? "Already associated with a different network." :
++               error == EINVAL ? "Check the Wi-Fi password format." :
++               error == EPERM ? "Permission to join was denied." :
++               "Could not join this network.",1);
++    } else if (system("/bin/vigictl restart dhcp") != 0) {
++        notice("Wi-Fi joined. Could not restart DHCP.",1);
++    } else {
++        notice("Wi-Fi joined. Address requested.",0);
++    }
++    refresh();
+ }
+ 
+ static void select_wifi(int row)
+ {
+-    g_st.status[0] = 0;
+-    if (g_st.wifi[row].sec) {
+-        memcpy(g_st.prompt_ssid, g_st.wifi[row].ssid, sizeof(g_st.prompt_ssid));
+-        g_st.prompt_ssid[sizeof(g_st.prompt_ssid) - 1] = '\0';
+-        g_st.prompt_net = row;
+-        g_st.pass_len = 0;
+-        g_st.dirty = 1;
+-    } else {
+-        connect_wifi(g_st.wifi[row].ssid);
+-    }
+-}
+-
+-enum { CMD_RESCAN = 1, CMD_CLOSE };
+-
+-static void publish_menu(void)
++    if (row < 0 || row >= app.data.net.wifi_count) return;
++    const glyph_wifi_t *w = &app.data.net.wifi[row];
++    if (!*w->ssid) { notice("A network name is required.",1); return; }
++    if (w->connected) { notice("Already associated.",0); return; }
++    clear_choice();
++    strcpy(app.choice.ssid,w->ssid);
++    if (!w->sec) { connect_wifi(); return; }
++    app.prompt = 1;
++    ui->focus = PASSWORD;
++}
++
++static void activate(int id)
++{
++    app.dirty = 1;
++    if (id == CLOSE) { app.done = 1; return; }
++    if (app.prompt) {
++        if (id == CANCEL) clear_choice();
++        else if ((id == JOIN || id == PASSWORD) && strlen(app.choice.pass) >= 8) connect_wifi();
++        return;
++    }
++    switch (id) {
++    case REFRESH: refresh(); notice("Updated configuration.",0); break;
++    case COPY: copy_details(); break;
++    case RESCAN:
++        if (app.data.net.wifi_count >= 0) {
++            notice("Scanning for Wi-Fi networks…",0);
++            render();
++            int rc = syscall(SYS_NETCFG,4,0,0,0);
++            refresh();
++            notice(rc < 0 ? "Wi-Fi scan failed." : "Wi-Fi scan complete.",rc < 0);
++        } else notice(glyph_wifi_status(&app.data.net),1);
++        break;
++    case PREV: case NEXT: {
++        int pos = app.first+(id == NEXT ? app.rows : -app.rows);
++        if (pos >= 0 && pos < app.data.net.wifi_count) {
++            app.first = pos;
++            ui->focus = ROW+pos;
++            ui->pressed = ui->hover = 0;
++        }
++        break;
++    }
++    default: if (id >= ROW) select_wifi(id-ROW); break;
++    }
++}
++
++static void key(unsigned k)
++{
++    enum { UP=0xf1, DOWN, RIGHT, LEFT };
++    ui->hover = ui->pressed = 0;
++    app.dirty = 1;
++    if (k == 27) activate(app.prompt ? CANCEL : CLOSE);
++    else if (k == '\r' || k == '\n') activate(ui->focus ? ui->focus : REFRESH);
++    else if (k == '\t' || (k >= UP && k <= LEFT))
++        glyph_ui_cycle(ui,(k == UP || k == LEFT) ? -1 : 1);
++    else if (app.prompt) {
++        if (ui->focus != PASSWORD) {
++            if (k == ' ') activate(ui->focus);
++            return;
++        }
++        char *s = app.choice.pass;
++        size_t len = strlen(s);
++        if (k == 21) memset(s,0,sizeof(app.choice.pass));
++        else if ((k == 8 || k == 127) && len) s[len-1] = 0;
++        else if (k >= 32 && k < 127 && len+1 < sizeof(app.choice.pass)) {
++            s[len] = (char)k;
++            s[len+1] = 0;
++        }
++    } else if (k == ' ') activate(ui->focus ? ui->focus : REFRESH);
++    else if (k == 'r') activate(REFRESH);
++    else if (k == 3) activate(COPY);
++    else if (k >= '1' && k <= '9' && k-'1' < (unsigned)app.rows)
++        select_wifi(app.first+k-'1');
++}
++
++static void pointer(const lumen_event_t *ev)
++{
++    if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
++        if (!app.prompt && ev->mouse.x >= glyph_px(ui,376) && ev->mouse.scroll)
++            activate(ev->mouse.scroll < 0 ? NEXT : PREV);
++        return;
++    }
++    int old_hover = ui->hover, old_press = ui->pressed;
++    int id = glyph_ui_pointer(ui,ev->mouse.x,ev->mouse.y,ev->mouse.evtype,ev->mouse.buttons);
++    if (old_hover != ui->hover || old_press != ui->pressed) app.dirty = 1;
++    if (id) {
++        ui->focus = id;
++        if (id != PASSWORD) activate(id);
++    }
++}
++
++static void menu(void)
+ {
+     lumen_set_menu_t m;
+-    glyph_menu_reset(&m, g_st.lwin->id);
+-    int net = glyph_menu_add_col(&m, "Network");
+-    glyph_menu_add_item(&m, net, "Rescan", CMD_RESCAN);
+-    int file = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, file, "Close", CMD_CLOSE);
+-    lumen_window_set_menu(g_st.lwin, &m);
+-}
+-
+-static void menu_invoke(uint32_t cmd)
+-{
+-    switch (cmd) {
+-    case CMD_RESCAN: (void)syscall(SYS_NETCFG, 4, 0, 0, 0); if (refresh_state()) g_st.dirty = 1; break;
+-    case CMD_CLOSE:  g_st.done = 1; break;
+-    }
+-}
+-
+-/* ── Helpers ──────────────────────────────────────────────────────────── */
+-
+-static int text_w(int sz, const char *s)
+-{
+-    if (g_font_ui) return font_text_width(g_font_ui, sz, s);
+-    return glyph_text_width(s);
+-}
+-
+-static void draw_text_sz(int sz, int x, int y, const char *s, uint32_t color)
+-{
+-    if (g_font_ui) font_draw_text(&g_st.surf, g_font_ui, sz, x, y, s, color);
+-    else           draw_text_t(&g_st.surf, x, y, s, color);
+-}
+-
+-/* network-byte-order u32 -> dotted quad (bytes are MSB-first in memory) */
+-static void fmt_ip(uint32_t addr, char *out, size_t n)
+-{
+-    const uint8_t *b = (const uint8_t *)&addr;
+-    snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+-}
+-
+-static int mask_to_prefix(uint32_t mask)
+-{
+-    int bits = 0;
+-    const uint8_t *b = (const uint8_t *)&mask;
+-    for (int i = 0; i < 4; i++)
+-        for (int k = 0; k < 8; k++)
+-            if (b[i] & (1u << k)) bits++;
+-    return bits;
+-}
+-
+-/* Read the first nameserver from /etc/resolv.conf into out. */
+-static void read_dns(char *out, size_t n)
+-{
+-    out[0] = '\0';
+-    FILE *f = fopen("/etc/resolv.conf", "r");
+-    if (!f) return;
+-    char line[128];
+-    while (fgets(line, sizeof(line), f)) {
+-        if (strncmp(line, "nameserver", 10) == 0) {
+-            char *p = line + 10;
+-            while (*p == ' ' || *p == '\t') p++;
+-            char *e = p;
+-            while (*e && *e != '\n' && *e != '\r' && *e != ' ') e++;
+-            *e = '\0';
+-            strncpy(out, p, n - 1);
+-            out[n - 1] = '\0';
+-            break;
++    glyph_menu_reset(&m,app.win->id);
++    int c = glyph_menu_add_col(&m,"Network");
++    glyph_menu_add_item(&m,c,"Refresh   R",REFRESH);
++    glyph_menu_add_item(&m,c,"Rescan Wi-Fi",RESCAN);
++    glyph_menu_add_item(&m,c,"Copy details   Ctrl+C",COPY);
++    glyph_menu_add_item(&m,c,"Close",CLOSE);
++    lumen_window_set_menu(app.win,&m);
++}
++
++int main(void)
++{
++    int fd = lumen_connect_retry();
++    if (fd < 0) return 1;
++    app.win = lumen_window_create_ex(fd,"Network Manager",WIDTH,HEIGHT,
++                                     LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
++    if (!app.win) { close(fd); return 1; }
++    app.surface = (surface_t){app.win->backbuf,app.win->w,app.win->h,app.win->stride};
++    signal(SIGTERM,stop);
++    signal(SIGPIPE,SIG_IGN);
++    font_init();
++    menu();
++    refresh();
++    render();
++    dprintf(2,"[NETMAN] connected %dx%d\n",app.win->w,app.win->h);
++    long long next = millis()+1000;
++    while (!stopped && !app.done) {
++        lumen_event_t ev;
++        long long wait = next-millis();
++        int rc = lumen_wait_event(fd,&ev,wait > 0 ? (int)wait : 0);
++        if (rc < 0) break;
++        if (rc) switch (ev.type) {
++        case LUMEN_EV_CLOSE_REQUEST: app.done = 1; break;
++        case LUMEN_EV_THEME: glyph_theme_load(); app.dirty = 1; break;
++        case LUMEN_EV_FOCUS: ui->pressed = ui->hover = 0; app.dirty = 1; break;
++        case LUMEN_EV_MENU_INVOKE: activate(ev.menu.command); break;
++        case LUMEN_EV_KEY: if (ev.key.pressed) key(ev.key.keycode); break;
++        case LUMEN_EV_MOUSE: pointer(&ev); break;
+         }
+-    }
+-    fclose(f);
+-}
+-
+-/* Re-read all network state. Returns 1 if anything changed since last read. */
+-static int refresh_state(void)
+-{
+-    netcfg_info_t prev = g_st.net;
+-    int prev_have = g_st.have_net;
+-    char prev_dns[64];
+-    memcpy(prev_dns, g_st.dns, sizeof(prev_dns));
+-
+-    int prev_wifi_n = g_st.wifi_n;
+-    wifi_net_t prev_wifi[WIFI_MAX];
+-    memcpy(prev_wifi, g_st.wifi, sizeof(prev_wifi));
+-
+-    memset(&g_st.net, 0, sizeof(g_st.net));
+-    g_st.have_net = (syscall(SYS_NETCFG, 1, (long)&g_st.net, 0, 0) == 0);
+-    read_dns(g_st.dns, sizeof(g_st.dns));
+-
+-    /* op=2: read the Wi-Fi scan list (needs NET_SOCKET; ENODEV if no adapter). */
+-    long n = syscall(SYS_NETCFG, 2, (long)g_st.wifi, WIFI_MAX, 0);
+-    g_st.wifi_n = (n >= 0) ? (int)n : -1;
+-
+-    return prev_have != g_st.have_net ||
+-           memcmp(&prev, &g_st.net, sizeof(prev)) != 0 ||
+-           strcmp(prev_dns, g_st.dns) != 0 ||
+-           prev_wifi_n != g_st.wifi_n ||
+-           memcmp(prev_wifi, g_st.wifi, sizeof(prev_wifi)) != 0;
+-}
+-
+-/* ── Render ───────────────────────────────────────────────────────────── */
+-
+-static int draw_card(int x, int y, int w, int h)
+-{
+-    draw_rounded_rect(&g_st.surf, x, y, w, h, CARD_R, glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_CARD));
+-    return y + CARD_PAD;
+-}
+-
+-/* label/value row inside a card */
+-static int kv_row(int x, int w, int y, const char *label, const char *value,
+-                  uint32_t vcolor)
+-{
+-    draw_text_sz(TYPE_BODY, x + CARD_PAD, y, label, glyph_glass_muted());
+-    int vw = text_w(TYPE_BODY, value);
+-    draw_text_sz(TYPE_BODY, x + w - CARD_PAD - vw, y, value, vcolor);
+-    return y + ROW_H;
+-}
+-
+-/* small padlock glyph: a body rect + a shackle outline above it */
+-static void draw_lock(int x, int y, uint32_t col)
+-{
+-    surface_t *s = &g_st.surf;
+-    draw_rounded_outline(s, x + 2, y, 6, 7, 2, 1, col);   /* shackle */
+-    draw_rounded_rect(s, x, y + 4, 10, 7, 2, col);        /* body */
+-}
+-
+-static void draw_button(int x, int y, int w, int h, const char *label,
+-                        uint32_t bg)
+-{
+-    surface_t *s = &g_st.surf;
+-    draw_rounded_rect(s, x, y, w, h, R_SM, bg);
+-    draw_rounded_outline(s, x, y, w, h, R_SM, 1, THEME_BORDER);
+-    int tw = text_w(TYPE_BODY, label);
+-    draw_text_sz(TYPE_BODY, x + (w - tw) / 2, y + (h - TYPE_BODY) / 2 - 1,
+-                 label, THEME_TEXT_ON_ACCENT);
+-}
+-
+-static void render(void)
+-{
+-    if (!g_st.dirty) return;
+-    g_st.dirty = 0;
+-
+-    surface_t *s = &g_st.surf;
+-    int cw = WIN_W - 2 * PAD;
+-    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+-
+-    int connected = g_st.have_net && g_st.net.ip != 0;
+-
+-    /* ── Status card ── */
+-    int sc_h = 72;
+-    draw_card(PAD, PAD, cw, sc_h);
+-    int dot_cx = PAD + CARD_PAD + 8;
+-    int dot_cy = PAD + sc_h / 2;
+-    draw_circle_filled(s, dot_cx, dot_cy, 8,
+-                       connected ? THEME_OK : glyph_glass_faint());
+-    int tx = dot_cx + 8 + SP_4;
+-    draw_text_sz(TYPE_TITLE, tx, PAD + SP_4,
+-                 connected ? "Connected" : "Not connected", THEME_TEXT);
+-    draw_text_sz(TYPE_CAPTION, tx, PAD + SP_4 + TYPE_TITLE + SP_1,
+-                 "eth0  \xc2\xb7  Ethernet", glyph_glass_muted());
+-
+-    /* ── Details card ── */
+-    int dc_y = PAD + sc_h + SP_4;
+-    int dc_h = CARD_PAD + 5 * ROW_H + CARD_PAD - SP_1;
+-    int y = draw_card(PAD, dc_y, cw, dc_h);
+-
+-    char buf[64], buf2[80];
+-    if (connected) {
+-        fmt_ip(g_st.net.ip, buf, sizeof(buf));
+-        y = kv_row(PAD, cw, y, "IPv4 Address", buf, THEME_TEXT);
+-        fmt_ip(g_st.net.mask, buf, sizeof(buf));
+-        snprintf(buf2, sizeof(buf2), "%s  (/%d)", buf,
+-                 mask_to_prefix(g_st.net.mask));
+-        y = kv_row(PAD, cw, y, "Subnet Mask", buf2, THEME_TEXT);
+-        fmt_ip(g_st.net.gateway, buf, sizeof(buf));
+-        y = kv_row(PAD, cw, y, "Gateway", buf, THEME_TEXT);
+-        y = kv_row(PAD, cw, y, "DNS", g_st.dns[0] ? g_st.dns : "—", THEME_TEXT);
+-    } else {
+-        y = kv_row(PAD, cw, y, "IPv4 Address", "—", glyph_glass_muted());
+-        y = kv_row(PAD, cw, y, "Subnet Mask", "—", glyph_glass_muted());
+-        y = kv_row(PAD, cw, y, "Gateway", "—", glyph_glass_muted());
+-        y = kv_row(PAD, cw, y, "DNS", "—", glyph_glass_muted());
+-    }
+-    snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+-             g_st.net.mac[0], g_st.net.mac[1], g_st.net.mac[2],
+-             g_st.net.mac[3], g_st.net.mac[4], g_st.net.mac[5]);
+-    (void)kv_row(PAD, cw, y, "MAC Address", buf, THEME_TEXT);
+-
+-    /* ── Refresh button (position first so the Wi-Fi list can size to fit) ── */
+-    int bw = 120, bh = 36;
+-    int bx = PAD;
+-    int by = WIN_H - PAD - bh;
+-
+-    /* ── Wi-Fi card ── */
+-    int wc_y = dc_y + dc_h + SP_4;
+-    int wc_h = by - SP_4 - wc_y;
+-    draw_card(PAD, wc_y, cw, wc_h);
+-    draw_text_sz(TYPE_CAPTION, PAD + CARD_PAD, wc_y + CARD_PAD,
+-                 "WI-FI NETWORKS", glyph_glass_muted());
+-    int list_y = wc_y + CARD_PAD + TYPE_CAPTION + SP_3;
+-    int row_step = ROW_H + 2;
+-    int avail_rows = (wc_y + wc_h - CARD_PAD - list_y) / row_step;
+-    g_st.wifi_list_y=list_y;g_st.wifi_row_step=row_step;g_st.wifi_rows=0;
+-
+-    if (g_st.wifi_n < 0) {
+-        draw_text_sz(TYPE_BODY, PAD + CARD_PAD, list_y,
+-                     "No Wi-Fi adapter detected", glyph_glass_faint());
+-    } else if (g_st.wifi_n == 0) {
+-        draw_text_sz(TYPE_BODY, PAD + CARD_PAD, list_y,
+-                     "No networks found", glyph_glass_faint());
+-    } else {
+-        int rows = g_st.wifi_n < avail_rows ? g_st.wifi_n : avail_rows;
+-        g_st.wifi_rows=rows;
+-        for (int i = 0; i < rows; i++) {
+-            wifi_net_t *w = &g_st.wifi[i];
+-            int ry = list_y + i * row_step;
+-            char label[40];
+-            snprintf(label, sizeof(label), "%d  %s", i + 1, w->ssid);
+-            if (w->connected)
+-                draw_circle_filled(s, PAD + CARD_PAD + 4, ry + TYPE_BODY / 2, 4, THEME_OK);
+-            draw_text_sz(TYPE_BODY, PAD + CARD_PAD + 16, ry, label,
+-                         w->connected ? THEME_OK : THEME_TEXT);
+-            /* right side: optional "ch N", then a lock for secured networks */
+-            int rx = PAD + cw - CARD_PAD;
+-            if (w->channel > 0) {
+-                char chb[16];
+-                snprintf(chb, sizeof(chb), "ch %d", w->channel);
+-                int chw = text_w(TYPE_CAPTION, chb);
+-                rx -= chw;
+-                draw_text_sz(TYPE_CAPTION, rx, ry + 1, chb, glyph_glass_faint());
+-                rx -= SP_3;
+-            }
+-            if (w->sec)
+-                draw_lock(rx - 12, ry, glyph_glass_muted());
++        if (millis() >= next) {
++            refresh();
++            next = millis()+1000;
++            if (app.message && millis() >= app.message_until) notice(NULL,0);
+         }
+-        if (g_st.wifi_n > rows) {
+-            char more[24];
+-            snprintf(more, sizeof(more), "+%d more", g_st.wifi_n - rows);
+-            draw_text_sz(TYPE_CAPTION, PAD + CARD_PAD, list_y + rows * row_step,
+-                         more, glyph_glass_faint());
+-        }
+-    }
+-
+-    g_st.refresh_x = bx; g_st.refresh_y = by;
+-    g_st.refresh_w = bw; g_st.refresh_h = bh;
+-    draw_button(bx, by, bw, bh, "Refresh", THEME_ACCENT);
+-
+-    const char *hint = connected
+-        ? "Managed by DHCP. Configuration is automatic."
+-        : "No lease. Check the cable or DHCP server.";
+-    draw_text_sz(TYPE_CAPTION, bx + bw + SP_4,
+-                 by + (bh - TYPE_CAPTION) / 2 - 1,
+-                 g_st.status[0]?g_st.status:hint, glyph_glass_muted());
+-
+-    if(g_st.prompt_net>=0){
+-        int mw=360,mh=150,mx=(WIN_W-mw)/2,my=(WIN_H-mh)/2;
+-        draw_rounded_rect(s,mx,my,mw,mh,R_MD,THEME_SURFACE_2);
+-        draw_rounded_outline(s,mx,my,mw,mh,R_MD,1,THEME_BORDER);
+-        draw_text_sz(TYPE_TITLE,mx+SP_4,my+SP_4,"Wi-Fi password",THEME_TEXT);
+-        draw_text_sz(TYPE_CAPTION,mx+SP_4,my+SP_4+TYPE_TITLE+SP_2,
+-                     g_st.prompt_ssid,glyph_glass_muted());
+-        char stars[64];for(int i=0;i<g_st.pass_len;i++)stars[i]='*';stars[g_st.pass_len]=0;
+-        draw_rounded_outline(s,mx+SP_4,my+72,mw-2*SP_4,32,R_SM,1,THEME_BORDER);
+-        draw_text_sz(TYPE_BODY,mx+SP_4+8,my+80,stars,THEME_TEXT);
+-        g_st.connect_x=mx+mw-112;g_st.connect_y=my+mh-38;
+-        g_st.connect_w=96;g_st.connect_h=28;
+-        draw_button(g_st.connect_x,g_st.connect_y,g_st.connect_w,g_st.connect_h,
+-                    "Connect",g_st.pass_len>=8?THEME_ACCENT:THEME_SURFACE_2);
+-    }
+-
+-    lumen_window_present(g_st.lwin);
+-}
+-
+-/* ── Main ─────────────────────────────────────────────────────────────── */
+-
+-static int hit(int x, int y, int rx, int ry, int rw, int rh)
+-{
+-    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+-}
+-
+-int main(int argc, char **argv)
+-{
+-    (void)argc; (void)argv;
+-
+-    g_st.lfd = lumen_connect_retry();
+-    if (g_st.lfd < 0) {
+-        dprintf(2, "[NETMAN] lumen_connect failed (%d)\n", g_st.lfd);
+-        return 1;
+-    }
+-
+-    g_st.lwin = lumen_window_create_ex(g_st.lfd, "Network Manager", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+-    if (!g_st.lwin) {
+-        dprintf(2, "[NETMAN] lumen_window_create failed\n");
+-        close(g_st.lfd);
+-        return 1;
+-    }
+-    g_st.fb_w = g_st.lwin->w;
+-    g_st.fb_h = g_st.lwin->h;
+-    g_st.surf = (surface_t){
+-        .buf = (uint32_t *)g_st.lwin->backbuf,
+-        .w = g_st.fb_w, .h = g_st.fb_h, .pitch = g_st.lwin->stride,
+-    };
+-
+-    font_init();
+-    g_st.prompt_net=-1;
+-    publish_menu();
+-
+-    struct sigaction sa;
+-    memset(&sa, 0, sizeof(sa));
+-    sa.sa_handler = sigterm_handler;
+-    sigaction(SIGTERM, &sa, NULL);
+-
+-    refresh_state();
+-    g_st.dirty = 1;
+-    render();
+-
+-    dprintf(2, "[NETMAN] connected %dx%d\n", g_st.lwin->w, g_st.lwin->h);
+-
+-    int tick = 0;
+-    while (!s_term && !g_st.done) {
+-        lumen_event_t ev;
+-        int r = lumen_wait_event(g_st.lfd, &ev, 16);
+-        if (r < 0) break;
+-
+-        if (r == 1) {
+-            if (ev.type == LUMEN_EV_THEME) {
+-                glyph_theme_load();
+-                g_st.dirty = 1;
+-            }
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+-            if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+-            if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+-                char k = (char)ev.key.keycode;
+-                if(g_st.prompt_net>=0){
+-                    if(k=='\x1b'){memset(g_st.pass,0,sizeof(g_st.pass));g_st.pass_len=0;g_st.prompt_net=-1;g_st.dirty=1;continue;}
+-                    if(k=='\b'||k==127){if(g_st.pass_len>0)g_st.pass[--g_st.pass_len]=0;g_st.dirty=1;continue;}
+-                    if(k=='\r'||k=='\n'){if(g_st.pass_len>=8)connect_wifi(g_st.prompt_ssid);continue;}
+-                    if(k>=0x20&&k<=0x7e&&g_st.pass_len<63){g_st.pass[g_st.pass_len++]=k;g_st.pass[g_st.pass_len]=0;g_st.dirty=1;}
+-                    continue;
+-                }
+-                if (k == '\x1b') break;
+-                if(k>='1'&&k<='9'){
+-                    int row=k-'1';
+-                    if(row<g_st.wifi_rows) select_wifi(row);
+-                    continue;
+-                }
+-                if (k == '\r' || k == '\n' || k == ' ') {
+-                    if (refresh_state()) g_st.dirty = 1;
+-                }
+-            }
+-            if (ev.type == LUMEN_EV_MOUSE &&
+-                ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
+-                (ev.mouse.buttons & 1) &&
+-                hit(ev.mouse.x,ev.mouse.y,g_st.refresh_x,g_st.refresh_y,g_st.refresh_w,g_st.refresh_h)) {
+-                if(refresh_state())g_st.dirty=1;
+-            } else if(ev.type==LUMEN_EV_MOUSE&&ev.mouse.evtype==LUMEN_MOUSE_DOWN&&
+-                      (ev.mouse.buttons&1)&&g_st.prompt_net<0){
+-                int row=(ev.mouse.y-g_st.wifi_list_y)/g_st.wifi_row_step;
+-                if(ev.mouse.y>=g_st.wifi_list_y&&row>=0&&row<g_st.wifi_rows){
+-                    select_wifi(row);
+-                }
+-            } else if(ev.type==LUMEN_EV_MOUSE&&ev.mouse.evtype==LUMEN_MOUSE_DOWN&&
+-                      (ev.mouse.buttons&1)&&g_st.prompt_net>=0){
+-                if(g_st.pass_len>=8&&hit(ev.mouse.x,ev.mouse.y,g_st.connect_x,
+-                   g_st.connect_y,g_st.connect_w,g_st.connect_h))connect_wifi(g_st.prompt_ssid);
+-            }
+-        } else {
+-            /* Timeout tick (~16ms). Auto-refresh once a second. */
+-            if (++tick >= 60) {
+-                tick = 0;
+-                if (refresh_state()) g_st.dirty = 1;
+-            }
+-        }
+-        render();
+-    }
+-
+-    lumen_window_destroy(g_st.lwin);
+-    close(g_st.lfd);
+-    dprintf(2, "[NETMAN] exit\n");
++        if (app.dirty && !app.done) render();
++    }
++    clear_choice();
++    lumen_window_destroy(app.win);
++    close(fd);
++    dprintf(2,"[NETMAN] exit\n");
+     return 0;
+ }
+diff --git a/lumen-netman/tests/wifi-selection.c b/lumen-netman/tests/wifi-selection.c
+--- a/lumen-netman/tests/wifi-selection.c
++++ b/lumen-netman/tests/wifi-selection.c
+@@ -1,49 +1,139 @@
++/* Render the real client with a synthetic scan list. No host radio, files
++ * from /etc, subprocesses or Lumen session are used. */
+ #define _GNU_SOURCE
+ #include <assert.h>
+ #include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
+ 
+-#define main netman_main
++static long mock_syscall(long number, ...);
++static int mock_system(const char *command);
++static FILE *mock_open(const char *path, const char *mode);
+ #define syscall mock_syscall
+ #define system mock_system
++#define fopen mock_open
++#define main netman_main
+ #include "../src/main.c"
+ #undef main
++#undef fopen
++#undef system
+ #undef syscall
+-#undef system
+ 
++static glyph_network_t fixture;
+ static wifi_connect_t request;
++static int joins, restarts, join_error;
+ 
+-long mock_syscall(long number, ...)
++void glyph_network_read(glyph_network_t *n) { *n = fixture; }
++const char *glyph_network_status(const glyph_network_t *n) { (void)n; return "No IPv4 address"; }
++const char *glyph_wifi_status(const glyph_network_t *n) { (void)n; return "Not associated"; }
++void lumen_window_present(lumen_window_t *win) { (void)win; }
++int lumen_copy(lumen_window_t *w, unsigned kind, const char *data)
++{
++    (void)w;
++    assert(kind == LUMEN_CLIP_TEXT && !strstr(data,"Studio"));
++    return 0;
++}
++static FILE *mock_open(const char *path, const char *mode)
++{
++    (void)path;
++    (void)mode;
++    return NULL;
++}
++
++static long mock_syscall(long number, ...)
+ {
+     va_list args;
+-    va_start(args, number);
+-    int op = va_arg(args, int);
+-    long data = va_arg(args, long);
++    va_start(args,number);
++    assert(number == SYS_NETCFG && va_arg(args,int) == 3);
++    memcpy(&request,(void *)va_arg(args,long),sizeof(request));
+     va_end(args);
+-    if (number == SYS_NETCFG && op == 3) {
+-        memcpy(&request, (void *)data, sizeof(request));
+-        return 0;
+-    }
+-    return -1;
++    joins++;
++    errno = join_error;
++    return join_error ? -1 : 0;
+ }
+ 
+-int mock_system(const char *command)
++static int mock_system(const char *command)
+ {
+-    assert(strcmp(command, "/bin/vigictl restart dhcp") == 0);
++    assert(!strcmp(command,"/bin/vigictl restart dhcp"));
++    restarts++;
+     return 0;
+ }
+ 
+-int main(void)
++static void layout(int w, int h)
+ {
+-    strcpy(g_st.wifi[0].ssid, "selected");
+-    g_st.wifi[0].sec = 1;
+-    select_wifi(0);
+-    strcpy(g_st.wifi[0].ssid, "different after refresh");
+-    strcpy(g_st.pass, "password");
+-    g_st.pass_len = 8;
+-    connect_wifi(g_st.prompt_ssid);
+-    assert(strcmp(request.ssid, "selected") == 0);
+-    assert(strcmp(request.pass, "password") == 0);
+-    assert(g_st.pass_len == 0 && g_st.pass[0] == 0);
+-    puts("Wi-Fi selection survives a scan refresh: PASS");
+-    return 0;
++    app.surface = (surface_t){calloc((size_t)w*h,4),w,h,w};
++    assert(app.surface.buf);
++    for (int i=0; i<GLYPH_WIFI_MAX; ++i) {
++        snprintf(fixture.wifi[i].ssid,33,"Studio %02d",i);
++        fixture.wifi[i].sec = 1;
++    }
++    fixture.wifi_count = GLYPH_WIFI_MAX;
++    fixture.associated = -1;
++    fixture.state = GLYPH_NET_NO_ADDRESS;
++    refresh();
++    render();
++    assert(app.rows > 0);
++    int seen = 0;
++    for (;;) {
++        for (int i=0; i<ui->count; ++i) {
++            glyph_rect_t r = ui->order[i].pixels;
++            assert(r.x>=0 && r.y>=0 && r.x+r.w<=w && r.y+r.h<=h);
++            assert(glyph_ui_hit(ui,r.x+r.w/2,r.y+r.h/2) == ui->order[i].id);
++            if (ui->order[i].id >= ROW) assert(ui->order[i].id == ROW+seen++);
++        }
++        if (seen == GLYPH_WIFI_MAX) break;
++        activate(NEXT);
++        render();
++    }
++    ui->pressed = ROW+app.first;
++    strcpy(fixture.wifi[0].ssid,"Reordered");
++    refresh();
++    assert(!ui->pressed && !app.first);
++    select_wifi(1);
++    assert(app.prompt);
++    strcpy(fixture.wifi[1].ssid,"Changed after selection");
++    refresh();
++    render();
++    assert(ui->focus == PASSWORD && ui->count == 2);
++    for (int i=0; i<7; ++i) key('x');
++    key('\n');
++    assert(!joins);
++    key('x');
++    key('\n');
++    assert(joins == 1 && restarts == 1 && !strcmp(request.ssid,"Studio 01"));
++    assert(!app.prompt && !*app.choice.pass);
++    select_wifi(2);
++    key('x');
++    key(27);
++    assert(!app.prompt && !*app.choice.pass && joins == 1);
++    join_error = EIO;
++    app.data.net.wifi[3].sec = 0;
++    select_wifi(3);
++    assert(app.error && joins == 2 && restarts == 1);
++    copy_details();
++    free(app.surface.buf);
++    memset(&app,0,sizeof(app));
++    joins = restarts = join_error = 0;
+ }
++
++int main(int argc, char **argv)
++{
++    assert(argc == 2);
++    g_font_ui = font_load(argv[1]);
++    assert(g_font_ui);
++    snapshot_t s = {0};
++    FILE *file = tmpfile();
++    assert(file);
++    fputs("# ignored\n nameserver\t10.0.0.2 # home\nnameserverX bad\n"
++          "nameserver 10.0.0.3\nnameserver 10.0.0.4\nnameserver 10.0.0.5\n",file);
++    rewind(file);
++    read_dns(&s,file);
++    fclose(file);
++    assert(s.dns_count == 3 && !strcmp(s.dns[0],"10.0.0.2") && !strcmp(s.dns[2],"10.0.0.4"));
++    layout(748,438);
++    layout(748,542);
++    glyph_theme_set_light(1);
++    layout(1122,813);
++    puts("Network Manager: PASS (24 entries, reorder, modal, join result, DNS and layout)");
++}
+diff --git a/lumen-settings/src/main.c b/lumen-settings/src/main.c
+--- a/lumen-settings/src/main.c
++++ b/lumen-settings/src/main.c
+@@ -409,10 +409,12 @@
+     render();
+     dprintf(2,"[SETTINGS] connected %dx%d\n",app.win->w,app.win->h);
+     time_t last = time(NULL);
++    long long next_network = 0;
+     while (!stopped && !app.done) {
+         lumen_event_t ev;
+         int live = app.page == CLOCK && !app.confirm && !*app.query;
+-        int n = lumen_wait_event(fd,&ev,live ? 1000 : -1);
++        int network = app.page == NETWORK && !*app.query && app.info.network.state != GLYPH_NET_UNKNOWN;
++        int n = lumen_wait_event(fd,&ev,live || network ? 1000 : -1);
+         if (n < 0) break;
+         if (n && app.choosing && (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY))
+             choose(&ev);
+@@ -435,6 +437,12 @@
+         case LUMEN_EV_MOUSE: pointer(&ev); break;
+         }
+         if (live && time(NULL) != last) { last = time(NULL); app.dirty = 1; }
++        if (network && app.page == NETWORK && !*app.query && milliseconds() >= next_network) {
++            glyph_network_t before = app.info.network;
++            inspect(NETWORK);
++            if (memcmp(&before,&app.info.network,sizeof(before))) app.dirty = 1;
++            next_network = milliseconds()+1000;
++        }
+         if (app.dirty && !app.done) render();
+     }
+     release_picture();
+diff --git a/lumen-settings/src/settings.h b/lumen-settings/src/settings.h
+--- a/lumen-settings/src/settings.h
++++ b/lumen-settings/src/settings.h
+@@ -6,6 +6,7 @@
+ #include <apps.h>
+ #include <glyph_term.h>
+ #include <file_dialog.h>
++#include <network.h>
+ #include <time.h>
+ 
+ enum { WIDTH = 864, HEIGHT = 600, ROWS = 6, MAX_DISKS = 24 };
+@@ -37,7 +38,7 @@
+ typedef struct {
+     char version[40], kernel[80], hostname[65], cpu[80], arch[32], cores[16];
+     char memory[80], uptime[48], display[48], user[64], uid[24], home[128];
+-    char network[64], address[24], mask[24], gateway[24], mac[24];
++    glyph_network_t network;
+     char automatic[64], smart[96], wear[96];
+     int ntp, login, root_account, disks, count;
+     disk_t disk[MAX_DISKS];
+diff --git a/lumen-settings/src/system.c b/lumen-settings/src/system.c
+--- a/lumen-settings/src/system.c
++++ b/lumen-settings/src/system.c
+@@ -10,11 +10,7 @@
+ #include <sys/utsname.h>
+ #include <unistd.h>
+ 
+-enum { SET_HOST = 170, NETCFG = 500, SET_AUTOLOGIN = 501, SET_NTP = 502 };
+-typedef struct {
+-    uint8_t mac[6], pad[2];
+-    uint32_t ip, mask, gateway;
+-} netcfg_t;
++enum { SET_HOST = 170, SET_AUTOLOGIN = 501, SET_NTP = 502 };
+ 
+ static int read_text(const char *path, char *out, size_t cap)
+ {
+@@ -122,29 +118,6 @@
+     }
+ }
+ 
+-static void ip(char *out, uint32_t address)
+-{
+-    const uint8_t *a = (const uint8_t *)&address;
+-    if (!address) strcpy(out,"—");
+-    else snprintf(out,24,"%u.%u.%u.%u",a[0],a[1],a[2],a[3]);
+-}
+-
+-static void network(info_t *i)
+-{
+-    netcfg_t net = {0};
+-    int valid = syscall(NETCFG,1,(long)&net,0,0) == 0;
+-    uint8_t *m = net.mac;
+-    int device = valid && (m[0]|m[1]|m[2]|m[3]|m[4]|m[5]);
+-    strcpy(i->network,!valid ? "Status unavailable" : !device ? "No adapter detected" :
+-           net.ip ? "IPv4 configured" : "No IPv4 address");
+-    if (device) snprintf(i->mac,sizeof(i->mac),"%02X:%02X:%02X:%02X:%02X:%02X",
+-                         m[0],m[1],m[2],m[3],m[4],m[5]);
+-    else strcpy(i->mac,"—");
+-    ip(i->address,net.ip);
+-    ip(i->mask,net.mask);
+-    ip(i->gateway,net.gateway);
+-}
+-
+ void inspect(enum page page)
+ {
+     info_t *i = &app.info;
+@@ -161,7 +134,7 @@
+         const char *w = getenv("LUMEN_FB_W"), *h = getenv("LUMEN_FB_H");
+         if (w && h) snprintf(i->display,sizeof(i->display),"%s × %s",w,h);
+         else strcpy(i->display,"Unavailable");
+-    } else if (page == NETWORK) network(i);
++    } else if (page == NETWORK) glyph_network_read(&i->network);
+     else if (page == STORAGE) storage(i);
+     else if (page == ACCESS) permissions(i);
+     else if (page == ACCOUNT) {
+diff --git a/lumen-settings/src/view.c b/lumen-settings/src/view.c
+--- a/lumen-settings/src/view.c
++++ b/lumen-settings/src/view.c
+@@ -464,17 +464,33 @@
+     info_t *i = &app.info;
+     int y = top, h = compact ? 72 : 108;
+     if (app.page == NETWORK) {
++        const glyph_network_t *net = &i->network;
++        if (net->state == GLYPH_NET_UNKNOWN) {
++            /* Some sessions can launch Network Manager but cannot read
++             * interface data here. Don't present a failed query as no NIC. */
++            card(y,h);
++            badge(x+18,y+h/2-20,40,NETWORK);
++            text(rect(x+76,y+h/2-30,width-292,34),21,"Network Manager",p.ink);
++            text(rect(x+76,y+h/2+4,width-250,26),16,"Interface details and Wi-Fi",p.muted);
++            button(NETMAN,rect(x+width-142,y+(h-38)/2,124,38),"Open",GLYPH_PRIMARY);
++            y += h+16;
++            hint(y,"Settings can’t read network status in this session.");
++            hint(y+26,"Open Network Manager to see the current configuration.");
++            return;
++        }
+         card(y,h);
+         badge(x+18,y+h/2-20,40,NETWORK);
+-        text(rect(x+76,y,width-300,h),21,i->network,p.ink);
++        text(rect(x+76,y+h/2-29,width-300,32),21,glyph_network_status(net),p.ink);
++        text(rect(x+76,y+h/2+3,width-300,25),16,
++             net->associated >= 0 ? "Wi-Fi associated" : glyph_wifi_status(net),p.muted);
+         button(NETMAN,rect(x+width-208,y+(h-38)/2,190,38),"Network Manager",GLYPH_TINTED);
+         y += h+15;
+         card(y,4*row);
+-        pair(y,row,"IPv4 address",i->address);
+-        pair(y+row,row,"Subnet mask",i->mask);
+-        pair(y+2*row,row,"Gateway",i->gateway);
+-        pair(y+3*row,row,"MAC address",i->mac);
+-        hint(y+4*row+9,"An IP address alone does not establish internet access.");
++        pair(y,row,"IPv4 address",net->address);
++        pair(y+row,row,"Subnet mask",net->mask);
++        pair(y+2*row,row,"Gateway",net->state == GLYPH_NET_LOCAL ? "Not set" : net->gateway);
++        pair(y+3*row,row,"MAC address",net->mac);
++        hint(y+4*row+9,"Addresses describe configuration, not internet access.");
+     } else if (app.page == ALERTS) {
+         card(y,2*row);
+         toggle(BANNERS,y,"Show Wi-Fi availability banners",g_glyph_theme.wifi_banners);

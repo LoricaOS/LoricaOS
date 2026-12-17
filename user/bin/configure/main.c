@@ -122,9 +122,10 @@ int main(void)
     /* Mark configured — this flips the kernel's first-boot exception off on every
      * subsequent boot, so this program can never write /etc/aegis again. Write it
      * before the self-cleanup so idempotency holds even if a delete below fails. */
-    {
-        int fd = open(CONFIGURED_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { write(fd, "1\n", 2); close(fd); }
+    int fd = open(CONFIGURED_MARK, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        perror("configure: create completion marker");
+        return 1;
     }
 
     /* Self-cleanup: delete our own caps grant so nothing carrying the first-boot
@@ -139,7 +140,13 @@ int main(void)
      * hit zero). vigil removes /bin/configure after we exit — when it is no
      * longer mapped — gated on the configured marker (see run_first_boot_setup). */
     unlink("/etc/aegis/caps.d/configure");   /* our capability grant */
-    sync();
+    /* Aegis fsync flushes the entire ext2 volume and reports writeback
+     * errors. A void sync() cannot tell us the account reached disk. */
+    int committed = write(fd, "1\n", 2) == 2 && fsync(fd) == 0;
+    if (close(fd) != 0 || !committed) {
+        fprintf(stderr, "Error: could not confirm account writeback.\n");
+        return 1;
+    }
 
     printf("\nOK: Account '%s' created and LoricaOS configured.\n", user);
     printf("  You'll log in with this password from now on"
