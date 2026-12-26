@@ -1,0 +1,59 @@
+#!/bin/sh
+# PID 1 in a disposable, networkless Linux control VM. WPE runs as uid 1000.
+export PATH=/bin:/usr/bin
+/usr/bin/busybox --install -s /bin
+fail() {
+    echo 'RENDER FAILED'
+    poweroff -f
+    exit 1
+}
+receive_file() {
+    # Stay below the 4096-byte serial line limit, including the terminator.
+    IFS= read -r -t 30 encoded </dev/ttyS0 || fail
+    [ -n "$encoded" ] && [ "${#encoded}" -le 4000 ] || fail
+    printf '%s\n' "$encoded" | base64 -d >"$1" || fail
+    [ "$(base64 "$1" | tr -d '\n')" = "$encoded" ] || fail
+    sha256sum "$1"
+}
+set -e
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mkdir -p /run/user/1000 /home/lantern /dev/shm /dev/pts
+chmod 1777 /tmp
+mount -t tmpfs tmpfs /dev/shm
+mount -t devpts devpts /dev/pts
+chown 1000:1000 /run/user/1000 /home/lantern
+chmod 700 /run/user/1000
+export HOME=/home/lantern XDG_RUNTIME_DIR=/run/user/1000
+export LD_LIBRARY_PATH=/lib/lantern FONTCONFIG_PATH=/lib/lantern/etc FONTCONFIG_FILE=/lib/lantern/etc/fonts.conf
+export GIO_MODULE_DIR=/usr/lib/x86_64-linux-gnu/gio/modules GIO_USE_VFS=local GSETTINGS_BACKEND=memory GIO_USE_PROXY_RESOLVER=dummy NO_AT_BRIDGE=1
+export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=softpipe
+echo "BEGIN CONTROL"
+uname -a
+ip link set lo up
+if grep -q 'lantern.relay=[12]' /proc/cmdline; then
+    stty -echo </dev/ttyS0
+    echo 'LANTERN READY'
+    IFS= read -r -t 180 request </dev/ttyS0 || fail
+    [ "$request" = 'LANTERN GET https://example.com/' ] || fail
+    echo 'LANTERN REQUEST ACCEPTED'
+    if grep -q 'lantern.relay=2' /proc/cmdline; then
+        [ -z "$(ls -A /pages)" ] || fail
+        receive_file /pages/index.html
+        receive_file /pages/s.js
+        echo 'LANTERN SOURCE RECEIVED'
+    fi
+fi
+httpd -p 127.0.0.1:8080 -h /pages || fail
+# This guest boots with an empty /tmp and handles exactly one request.
+su lantern -c 'id; bwrap --version; timeout 120 /usr/bin/lantern-view http://127.0.0.1:8080/' || fail
+[ ! -f /tmp/lantern.error ] || fail
+[ "$(wc -c </tmp/lantern.frame)" -eq 1024016 ] || fail
+echo 'BEGIN FRAME'
+gzip -c /tmp/lantern.frame | base64
+echo 'END FRAME'
+echo 'END CONTROL'
+poweroff -f

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Bubblewrap needs a mounted root for pivot_root. Switch out of initramfs first.
+set -e
+BB=/usr/bin/busybox
+$BB mkdir /newroot
+$BB mount -t tmpfs -o size=850M tmpfs /newroot
+$BB cp -a /bin /usr /lib /lib64 /dev /proc /sys /tmp /home /run /var /etc /control /pages /newroot/
+exec $BB switch_root /newroot /control
