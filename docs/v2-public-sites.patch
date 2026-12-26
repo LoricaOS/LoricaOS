@@ -1,0 +1,219 @@
+diff --git a/docs/docs/architecture.md b/docs/docs/architecture.md
+--- a/docs/docs/architecture.md
++++ b/docs/docs/architecture.md
+@@ -31,7 +31,7 @@
+ 
+ ### Aegis — the kernel
+ 
+-Aegis is a standalone, clean-slate kernel and nothing else, targeting **x86-64 and arm64** — the arm64 port runs on QEMU virt and boots natively on the Raspberry Pi 5. It **embeds no userland**: at boot it mounts the root filesystem the bootloader provides and execs `/bin/vigil` as init, panicking "no init found" if there is none — exactly like Linux. Its surface is a small, deliberate one: a capability-checked syscall boundary, an SMP scheduler, paging and a physical/virtual memory manager, a pluggable VFS (ext2 or FAT32 on disk, ramfs, procfs, memfd), an IP/TCP/UDP network stack with sockets, and drivers (NVMe, xHCI, PS/2, framebuffer, HDA). It is written **entirely in C**.
++Aegis is a standalone, clean-slate kernel and nothing else, targeting **x86-64 and arm64**. It **embeds no userland**: at boot it mounts the root filesystem the bootloader provides and execs `/bin/vigil` as init, panicking "no init found" if there is none — exactly like Linux. Its surface is a small, deliberate one: a capability-checked syscall boundary, an SMP scheduler, paging and a physical/virtual memory manager, a pluggable VFS (ext2 or FAT32 on disk, ramfs, procfs, memfd), an IP/TCP/UDP network stack with sockets, and drivers (NVMe, xHCI, PS/2, framebuffer, HDA). It is written **entirely in C**.
+ 
+ Crucially, Aegis is **independently adoptable**. It publishes a versioned `aegis.elf` that *an* OS consumes — LoricaOS is the reference OS, but it is not a privileged one. Another operating system could build its own userland on Aegis the same way LoricaOS does: fetch the artifact, provide a rootfs with an init at `/bin/vigil`, and boot. The kernel knows nothing about Lumen, herald, or the desktop.
+ 
+@@ -61,7 +61,7 @@
+ 
+ ### herald + Chancery
+ 
+-**herald** is the package manager and **Chancery** is the signed repository it pulls from. Packages are `.hpkg` files — manifest-first, uncompressed POSIX `ustar` archives — carrying a detached ECDSA-P256/SHA-256 signature. Every component above (except the in-tree installer and the kernel) is delivered as a herald package. The desktop image is *assembled from* these packages with the herald installed-package database pre-seeded, and additional packages are installable on demand from Chancery once a system is running.
++**herald** is the package manager and **Chancery** is the signed repository it pulls from. Packages are `.hpkg` files — manifest-first, uncompressed POSIX `ustar` archives — carrying a detached ECDSA-P256/SHA-256 signature. Every component above (except the in-tree installer and the kernel) is delivered as a herald package. The desktop image is *assembled from* these packages with the herald installed-package database pre-seeded. Additional installs require a reachable signed catalog compatible with the installed OS.
+ 
+ ## The fetched-artifact model
+ 
+diff --git a/docs/docs/building.md b/docs/docs/building.md
+--- a/docs/docs/building.md
++++ b/docs/docs/building.md
+@@ -163,7 +163,7 @@
+   in `vendor/components/` and rewrites `components.list` for you. To add a
+   *new* app to the default desktop image, add a `<herald-id> <version>` line
+   (fingerprint filled in by the same relock step) — apps not on that list
+-  remain installable on demand via herald.
++  require a compatible catalog for installation via herald.
+ - **The kernel** — Aegis builds in the [`LoricaOS/Aegis`](https://github.com/LoricaOS/Aegis)
+   repository and is released as `aegis.elf`. To build LoricaOS against a kernel
+   you built yourself, place it at `vendor/aegis-<KERNEL_VERSION>.elf` (or bump
+diff --git a/docs/docs/configuration.md b/docs/docs/configuration.md
+--- a/docs/docs/configuration.md
++++ b/docs/docs/configuration.md
+@@ -115,7 +115,7 @@
+ on the bring-up list. It resolves cleanly through `kconf` today; it builds once
+ `arch/armv8m` + the no-MMU backend land.
+ 
+-## MicroVMs — boot in Firecracker {: #microvms-boot-in-firecracker }
++## MicroVMs — kernel configuration {: #microvms-boot-in-firecracker }
+ 
+ If the MMU axis reaches *down* to the MCU, the microVM axis reaches *up* to the
+ cloud. A microVM (Firecracker, cloud-hypervisor, QEMU `-machine microvm`) is a
+@@ -160,20 +160,10 @@
+ still work with no I/O APIC. PCI `depends on ACPI` (x86 PCIe config space comes
+ from the MCFG table), so this drops the bus too.
+ 
+-The result is a ~233 KB-`.text` kernel that boots a real capability-secured
+-userland the way Firecracker boots one — raw ELF in, virtio-mmio out, nothing
+-legacy in between:
+-
+-```sh
+-make microvm_defconfig && make
+-qemu-system-x86_64 -machine microvm -global virtio-mmio.force-legacy=false \
+-    -kernel build/aegis.elf -append "boot=text" \
+-    -drive id=root,file=rootfs.img,format=raw,if=none \
+-    -device virtio-blk-device,drive=root -nographic
+-```
+-
+-cloud-hypervisor is covered by the same PVH boot with ACPI + PCI + virtio-pci
+-left on (it uses a PCI bus), so a single tree serves the whole microVM matrix.
++These are kernel build options, not an OS support matrix. The LoricaOS
++development bundle was tested with QEMU `microvm`, not Firecracker or
++cloud-hypervisor. Use the instructions shipped with your exact bundle,
++including a VirtIO entropy device. A desktop ISO is not a PVH image.
+ 
+ ## Pluggable disk filesystem — `ext2` is now optional
+ 
+diff --git a/docs/docs/desktop.md b/docs/docs/desktop.md
+--- a/docs/docs/desktop.md
++++ b/docs/docs/desktop.md
+@@ -15,7 +15,8 @@
+ 
+ ## Bastion — the login greeter
+ 
+-The first graphical thing you see on a desktop boot is **Bastion**, the display
++The 1.6.2 live desktop signs in automatically. On manual-login builds, the
++first graphical screen is **Bastion**, the display
+ manager and greeter. It draws the LoricaOS logo and a username/password prompt
+ directly to the framebuffer — before any compositor exists yet — and
+ authenticates you against the system credential store (`/etc/passwd` +
+@@ -27,7 +28,7 @@
+ 
+ !!! tip "Logging in on the live ISO"
+ 
+-    The live image ships a single account. At the Bastion prompt, log in with:
++    The live image ships a single account. If prompted by Bastion, log in with:
+ 
+     - **Username:** `live`
+     - **Password:** `live`
+@@ -80,5 +81,5 @@
+     Every graphical component links **Glyph**, the LoricaOS GUI toolkit. Glyph
+-    provides the software drawing primitives, the TTF text rendering (Inter for
+-    UI, JetBrains Mono for the terminal), the runtime theme system, procedural
++    provides the software drawing primitives, TrueType rendering for UI
++    and terminal text, the runtime theme system, procedural
+     icons, the terminal-emulator core, and the *client* side of Lumen's window
+     protocol. It is a build-time library baked into each app — there is no shared
+@@ -140,7 +141,5 @@
+ 
+ !!! tip "Adding more apps"
+ 
+-    These are just the apps that ship on the desktop image — the desktop is not a
+-    fixed set. Every app is a signed `.hpkg` package, so you can install more with
+-    the **herald** package manager (`herald install <name>`). See
++    Additional apps depend on a working, compatible signed feed. See
+     [Packages](packages.md) for how packaging and installation work.
+diff --git a/docs/docs/kernel.md b/docs/docs/kernel.md
+--- a/docs/docs/kernel.md
++++ b/docs/docs/kernel.md
+@@ -13,7 +13,7 @@
+ ## What Aegis is
+ 
+ - **Clean-slate.** No code shared with Linux, BSD, or any other kernel. The boot path, the SMP bring-up, the paging code, the VFS, the TCP/IP stack, and the drivers were all written from scratch.
+-- **Two architectures.** Aegis targets **x86-64** and **arm64/aarch64** from one source tree. The arm64 port runs on QEMU virt (UEFI/Limine) and boots **natively on the Raspberry Pi 5** (BCM2712) — NVMe, RP1 Gigabit Ethernet, USB HID, the VideoCore framebuffer, SoC thermal/fan control, and 4-core SMP all work on real hardware.
++- **Two architectures.** Aegis targets **x86-64** and **arm64/aarch64** from one source tree. For the OS download and tested VM profiles see [Getting Started](getting-started.md). A Raspberry Pi 5 build target is not a board qualification.
+ - **Capability-based.** There is no ambient authority. Authority comes only from unforgeable capability tokens validated at the syscall boundary; `uid 0` is not special (see [The Security Model](security-model.md)).
+ - **POSIX-compatible.** The syscall surface is POSIX-ish — processes, fork/exec, signals, file descriptors, pipes, sockets, `futex`, `epoll` — enough that ordinary Unix userland ports run on it.
+ - **Freestanding C.** The kernel is freestanding C end to end (`-ffreestanding -nostdlib`, no SSE, kernel code model). The capability subsystem (`kernel/cap`) was originally a `no_std` Rust static library; it was migrated to C so the kernel builds with a C cross-compiler alone — a prerequisite for LoricaOS self-hosting.
+diff --git a/docs/docs/packages.md b/docs/docs/packages.md
+--- a/docs/docs/packages.md
++++ b/docs/docs/packages.md
+@@ -1,6 +1,13 @@
+ # Packages (herald)
+ 
+-LoricaOS distributes software as signed **`.hpkg`** packages, installed by **herald**, the system package manager. The desktop image is itself assembled from herald packages, and more are installable on demand from a **Chancery**-signed repository.
++LoricaOS distributes software as signed **`.hpkg`** packages, installed by **herald**, the system package manager. The desktop image is itself assembled from herald packages. A compatible, signed catalog is required for additional downloads.
++
++!!! warning "Public catalog not verified"
++
++    The configured endpoint returned HTTP 530 in the last release review.
++    These examples describe the protocol, not an available upgrade path.
++    Keep the original trust anchor and don't import a database or pending
++    transaction from 1.6.2 into a development build.
+ 
+ Like everything else in LoricaOS, herald assumes no ambient authority. It does not hold the network capability; it cannot mutate the system app tree on its own; and it trusts nothing it has not cryptographically verified. The transport is explicitly *outside* the trusted computing base — every artifact is checked against an offline signing key after it is fetched, so plain HTTP and a MITM'd HTTPS are equally safe.
+ 
+@@ -109,12 +116,7 @@
+ 
+ For each source, herald fetches `<base-url>/dists/<suite>/Release` (and `.sig`) and `<base-url>/dists/<suite>/<component>/binary-<arch>/Packages`, caching the verified lists under `/var/lib/herald/lists/`.
+ 
+-!!! note "Repository host is moving"
+-
+-    The repository is currently served at **`herald.byexec.com`** — a temporary
+-    host. It is moving to **`herald.loricaos.org`**; the `sources.list` entry
+-    will change accordingly. The trust model is unaffected: the host name is not
+-    trusted, only the signing key is.
++Use the source shipped with your release. An index from a source repository is not a replacement for the live feed.
+ 
+ ## Capabilities for installed apps
+ 
+diff --git a/herald-repo/RELEASE.md b/herald-repo/RELEASE.md
+new file mode 100644
+--- /dev/null
++++ b/herald-repo/RELEASE.md
+@@ -0,0 +1,29 @@
++# Catalog promotion is on hold
++
++This checkout is not an authoritative backup of the served repository.
++At `e5fbad2`, `stable` names only x86_64. Its signature verifies with
++its own public point, **not** the current LoricaOS trust anchor. The index
++lists Lantern without its pool file, the desktop lacks Shell and Video,
++and there is no system release package. Do not publish this tree.
++Do not replace the client's anchor with `key.pub`.
++
++Before a new promotion:
++
++1. Record the OS revision, supported profiles, signing operator, publisher,
++   named rollback owner and approval. Keep private keys out of the tree.
++2. Snapshot the **complete** previous served tree and verify that it can be
++   restored independently. Preserve all existing package slots byte-for-byte.
++   Use new versions for changed archives, even if a payload looks identical.
++3. Stage separately. Verify the Release signature with the OS public key,
++   each advertised architecture's index hash and size, and every indexed
++   pool object. Compare desktop and OS packages to the exact release media
++   with `tools/check-release.py` in the reviewed LoricaOS tree. Exercise
++   installation and recovery in disposable guests with the intended client.
++4. Promote the entire verified tree together, retaining the previous tree
++   for rollback. The existing delete-then-extract script does **not** provide
++   this guarantee. Do not run it as a release gate.
++5. Re-fetch the configured endpoint from two networks. Check signatures,
++   indexes and installs again. On any failure stop announcements and have
++   the rollback owner restore the previous verified tree as a unit. Recheck
++   both networks. This cannot downgrade installed systems; issue a newer
++   corrective package for clients already affected.
+diff --git a/docs/mkdocs.yml b/docs/mkdocs.yml
+--- a/docs/mkdocs.yml
++++ b/docs/mkdocs.yml
+@@ -8,15 +8,13 @@
+ theme:
+   name: material
+-  logo: assets/logo.png
+-  favicon: assets/favicon.png
++  logo: assets/mark.png
++  favicon: assets/mark.png
+   palette:
+     scheme: slate
+     primary: black
+     accent: blue
+-  font:
+-    text: Inter
+-    code: JetBrains Mono
++  font: false
+   icon:
+     repo: fontawesome/brands/github
+   features:
+     - navigation.sections
+@@ -28,6 +26,9 @@
+ extra_css:
+   - assets/extra.css
+ 
++extra_javascript:
++  - assets/labels.js
++
+ markdown_extensions:
+   - admonition
+   - attr_list

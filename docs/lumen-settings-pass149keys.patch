@@ -1,0 +1,117 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -11,6 +11,8 @@
+ - **Appearance**: Light or Dark, eight accents, Solid / Frosted / Clearer glass,
+-  four wallpaper presets or a local PNG, JPEG or BMP. Keep the file in place:
++  five wallpaper presets or a local PNG, JPEG or BMP. Keep the file in place:
+   the desktop uses its path, not a copy. Reset affects only this page.
+ - **Desktop & Dock**: display size, night light, window animations and dock
+-  hover lift. Turning off animations also suppresses lift.
++  hover lift. Turning off animations also suppresses lift. Search for
++  `shortcuts` and press Enter twice to open the keyboard guide. Escape
++  closes the guide without closing Settings.
+ - **Pointer**: speed, natural scrolling and double-click timing, with a test
+diff --git a/src/settings.h b/src/settings.h
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -28,3 +28,4 @@
+     RESULT = 40, NAV = 64, STYLE = 80, GLASS = 90, ACCENT = 100, WALL = 110, SPEED = 120,
+-    INTERVAL = 130, SCHEME = 140, FONT = 150, CURSOR = 160, HISTORY = 170
++    INTERVAL = 130, SCHEME = 140, FONT = 150, CURSOR = 160, HISTORY = 170,
++    SHORTCUTS = 180
+ };
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -55,4 +55,5 @@
+     {DESKTOP,LIFT,"Lift dock icons","hover"},
+     {DESKTOP,MOTION,"Window animations","motion"},
++    {DESKTOP,SHORTCUTS,"Keyboard shortcuts","keys move resize tile switch windows"},
+     {POINTER,INTERVAL,"Double-click speed","double click"},
+     {POINTER,SPEED,"Pointer speed","mouse"},
+@@ -75,5 +76,6 @@
+ #ifdef SETTINGS_UPDATE_PREVIEW
+     {SYSTEM,UPDATES,"Update preview","updates"},
+ #endif
++    {SYSTEM,MONITOR,"System Monitor","processes tasks"},
+     {SYSTEM,HOST,"Device name","hostname"}
+ };
+@@ -255,3 +257,16 @@
+     glyph_ui_t *u = &app.ui;
+     app.dirty = 1;
++    if (app.confirm == SHORTCUTS) {
++        if (id == CANCEL) {
++            app.confirm = u->pressed = u->hover = 0;
++            u->focus = SHORTCUTS;
++            dprintf(2,"[SETTINGS] shortcuts dismissed\n");
++        }
++        return;
++    }
++    if (!app.confirm && id == SHORTCUTS) {
++        if (app.page != DESKTOP) navigate(DESKTOP);
++        confirm(SHORTCUTS);
++        return;
++    }
+ #ifdef SETTINGS_UPDATE_PREVIEW
+@@ -425,3 +440,4 @@
+     int file = glyph_menu_add_col(&m,"Settings");
+     glyph_menu_add_item(&m,file,"Find a setting   Ctrl+F",FIND);
++    glyph_menu_add_item(&m,file,"Keyboard shortcuts…",SHORTCUTS);
+     glyph_menu_add_item(&m,file,"Close",CLOSE);
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -294,8 +294,43 @@
+     hint(y,glyph_theme_animations() ? "Night light warms the entire display." :
+            "Dock lift pauses while animations are off.");
+-    if (!compact) {
+-        glyph_ui_heading(ui,rect(x+2,y+40,width-4,24),17,GLYPH_LEFT,"Window shortcuts",p.ink);
+-        hint(y+68,"Alt + 1 / 2   Tile left / right       Alt + 3   Maximize       Alt + 0   Restore");
+-        hint(y+94,"Alt + M   Minimize       Alt + `   Switch windows       Alt + Space   Search");
++    int sy = y + (compact ? 30 : 46);
++    button(SHORTCUTS,rect(x,sy,202,36),"Keyboard shortcuts…",GLYPH_NEUTRAL);
++    text(rect(x+220,sy,width-222,36),16,"Alt + /   Navigate the menu bar",p.muted);
++    if (!compact) hint(sy+49,"Drag a window to an edge to tile it, or use Alt + 1 and Alt + 2.");
++}
++
++static void shortcuts(void)
++{
++    static const struct { const char *keys, *label; } items[] = {
++        {"Alt + /", "Navigate the menu bar"},
++        {"Alt + Space", "Find an app or window"},
++        {"Alt + `", "Show window previews"},
++        {"Alt + N / P", "Next / previous window"},
++        {"Alt + G / R", "Move / resize with arrows"},
++        {"Alt + 1 / 2", "Tile left / right"},
++        {"Alt + 3 / 0", "Maximize / restore or center"},
++        {"Alt + M", "Minimize"},
++        {"Alt + W / Q", "Close window / quit app"},
++        {"Ctrl + Alt + T", "Toggle quick terminal"},
++        {"Ctrl + Alt + L", "Lock screen"},
++        {"Ctrl + Alt + Q", "Review sign-out"}
++    };
++    int step = compact ? 38 : 48, h = 151+6*step;
++    int x0 = (ui->width-726)/2, y = (ui->height-h)/2;
++    draw_blend_rect(ui->surface,0,0,ui->surface->w,ui->surface->h,0x080c1a,146);
++    glyph_ui_begin(ui,&app.surface,ui->width);
++    p = ui->colors;
++    box(rect(x0,y,726,h),18,p.canvas);
++    glyph_ui_outline(ui,rect(x0,y,726,h),18,1,p.line);
++    glyph_ui_heading(ui,rect(x0+22,y+9,450,44),25,GLYPH_LEFT,"Keyboard shortcuts",p.ink);
++    for (int i=0; i<12; ++i) {
++        int col = x0+20+348*(i/6), line = y+60+step*(i%6);
++        glyph_rect_t cap = rect(col,line,112,29);
++        box(cap,8,p.tint);
++        center(cap,15,items[i].keys,p.accent);
++        text(rect(col+123,line,214,29),16,items[i].label,p.ink);
+     }
++    text(rect(x0+22,y+h-75,530,25),16,"Move or resize: Tab switches modes. Space toggles 1 px steps.",p.muted);
++    text(rect(x0+22,y+h-49,530,25),16,"Enter applies the outline. Esc cancels.",p.muted);
++    button(CANCEL,rect(x0+575,y+h-68,130,38),"Done",GLYPH_PRIMARY);
+ }
+@@ -653,3 +688,4 @@
+ static void modal(void)
+ {
++    if (app.confirm == SHORTCUTS) { shortcuts(); return; }
+ #ifdef SETTINGS_UPDATE_PREVIEW

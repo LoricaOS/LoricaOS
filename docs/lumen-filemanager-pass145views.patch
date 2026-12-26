@@ -1,0 +1,1024 @@
+diff --git a/Makefile b/Makefile
+index 7212a7f..f0a6d45 100644
+--- a/Makefile
++++ b/Makefile
+@@ -56,5 +56,5 @@ check:
+ 	$(HOSTCC) $(CHECK_FLAGS) -Wno-unused-result -I"$$g" -c "$$g/lumen_client.c" -o "$$tmp/lumen.o"; \
+ 	$(HOSTCC) $(CHECK_FLAGS) -I"$$g" test/client_test.c src/tree.c "$$g/document.c" "$$g/file_dialog.c" \
+ 	    "$$g/launch.c" "$$tmp/lumen.o" "$$g/controls.c" "$$g/layout.c" "$$g/draw.c" \
+-	    "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/client"; \
++	    "$$g/font.c" "$$g/theme.c" src/preview.c -pthread -lm -o "$$tmp/client"; \
+ 	cd "$$tmp" && ./check && ./client "$(abspath $(TEST_FONT))"
+diff --git a/README.md b/README.md
+index 6210e0c..2d0a4bb 100644
+--- a/README.md
++++ b/README.md
+@@ -41,6 +41,21 @@ input. Arrows select a match, Enter opens it, and Tab returns to browsing
+ without losing the filter. Esc clears the filter before it closes Files.
+ Changing folders clears the filter; switching away and back does not.
+ 
++Use the footer or View menu to change the current tab:
++
++- `S` cycles Name, Size (largest first), Type (extension) and Modified
++  (newest first). `R` reverses the arrow. Folders stay first.
++- Space toggles Preview. Click an item or use arrows to inspect it without
++  opening it. After filtering, press Tab to browse before using these keys.
++  Esc clears the filter, then hides Preview, then closes Files.
++
++Visible PNG, JPEG and BMP images get thumbnails. One worker reads at idle;
++it never queues a directory or writes a cache to disk. Image input is
++limited to 8 MiB, 4096 pixels per side and 2,097,152 pixels overall, with
++a separate 32 MiB decoder allocation budget. Text shows up to the first
++2 KiB of UTF-8. Other files still show their information. Refresh with
++Ctrl+L to discard cached results after an external change.
++
+ Use `1` for list and `2` for grid. In grid, arrows move between tiles;
+ `[` and `]` go back and forward in either view. Ctrl+B duplicates the
+ current tab, Tab cycles and Ctrl+W closes a tab when there is more than
+diff --git a/src/main.c b/src/main.c
+index f9bc88a..4f130c1 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -18,6 +18,7 @@
+ #include <time.h>
+ #include <unistd.h>
+ #include "tree.h"
++#include "preview.h"
+ 
+ #define SYS_SPAWN 514
+ enum { MAX_ENTRIES = 512, HISTORY = 32, MAX_TABS = 4, TAB_HEIGHT = 40,
+@@ -27,14 +28,24 @@ enum action {
+     BACK, FORWARD, UP, HOME, ROOT, TERMINAL, REFRESH, HIDDEN, OPEN,
+     CHOOSE, OPEN_WITH, DEFAULT, EDITOR, IMAGE, AUDIO, VIDEO, REPLACE, DUPLICATE,
+     VOLUMES, DISKS, FIND, CLEAR, LIST, GRID, NEW_TAB, NEXT_TAB, CLOSE_TAB, OPEN_TAB,
++    SORT = 48, REVERSE, PREVIEW,
+     BREAD = 64, TAB = 80
+ };
+-typedef struct { char name[GLYPH_PATH]; off_t bytes; int folder, volume; } entry_t;
++enum order { BY_NAME, BY_SIZE, BY_TYPE, BY_DATE, ORDERS };
++static const char *sort_labels[] = {"Name","Size","Type","Modified"};
++typedef struct {
++    char name[GLYPH_PATH];
++    off_t bytes;
++    time_t modified;
++    int folder, volume, kind;
++    preview_t preview;
++} entry_t;
+ /* Only the active tab owns a directory snapshot. Re-read on activation;
+  * don't keep a second copy of a directory (or a stale mount) alive. */
+ typedef struct {
+     char history[HISTORY][GLYPH_PATH], query[GLYPH_PATH], selection[GLYPH_PATH];
+     int pos, len, hidden, grid, first, follow_selection;
++    int sort, descending, preview;
+ } tab_t;
+ enum route { VISIT, TRAVERSE, RESCAN };
+ typedef struct { int cmd; const char *label; } item_t;
+@@ -47,7 +58,8 @@ static const item_t edit[] = {{COPY,"Copy"}, {CUT,"Cut"}, {PASTE,"Paste"}};
+ static const item_t go[] = {{BACK,"Back"}, {FORWARD,"Forward"}, {UP,"Up"}, {HOME,"Home"},
+                             {VOLUMES,"Volumes"}, {DISKS,"Disk Utility"}};
+ static const item_t view[] = {{REFRESH,"Refresh"}, {HIDDEN,"Show Hidden"}, {FIND,"Filter Folder   Ctrl+F"},
+-                              {LIST,"List   1"}, {GRID,"Grid   2"}};
++                              {LIST,"List   1"}, {GRID,"Grid   2"}, {PREVIEW,"Preview   Space"},
++                              {SORT,"Change sort   S"}, {REVERSE,"Reverse sort   R"}};
+ static const item_t tabs[] = {{NEW_TAB,"New Tab   Ctrl+B"}, {NEXT_TAB,"Next Tab   Tab"},
+                               {CLOSE_TAB,"Close Tab   Ctrl+W"}};
+ static const char *opener[] = {
+@@ -67,7 +79,8 @@ static struct {
+     char source[GLYPH_PATH], target[GLYPH_PATH], paste_dir[GLYPH_PATH];
+     tab_t tabs[MAX_TABS];
+     int active, ntabs;
+-    entry_t entries[MAX_ENTRIES], *results[MAX_ENTRIES];
++    entry_t entries[MAX_ENTRIES], *ordered[MAX_ENTRIES], *results[MAX_ENTRIES];
++    int new_tiles, first_thumbnail;
+     int total, count, selected, press, px, py, last, drop, hover, scroll, offset;
+     long last_click;
+     item_t menu[10];
+@@ -78,13 +91,20 @@ static struct {
+ static volatile sig_atomic_t done;
+ static void stop(int sig) { (void)sig; done = 1; }
+ static tab_t *tab(void) { return &fm.tabs[fm.active]; }
+-static int side(void) { return fm.win->w >= 590 ? 154 : 0; }
++static int side(void) { return fm.win->w >= (tab()->preview ? 810 : 590) ? 154 : 0; }
++/* Keep the toolbar full width. In compact windows give the preview the
++ * space occupied by Places rather than obscuring the file selection. */
++static int list_right(void)
++{
++    int pane = tab()->preview ? (fm.win->w-side())*43/100 : 0;
++    return fm.win->w - (pane > 384 ? 384 : pane);
++}
+ static int strip(void) { return fm.ntabs > 1 ? TAB_HEIGHT : 0; }
+ static int top(void) { return TOP+strip(); }
+ static int pitch(void) { return tab()->grid ? TILE : ROW; }
+ static int columns(void)
+ {
+-    int n = (fm.win->w-side()-22)/112;
++    int n = (list_right()-side()-22)/112;
+     return tab()->grid && n > 1 ? n : 1;
+ }
+ /* Scrolling is always in complete rows. Selection, hover and drag indices
+@@ -96,6 +116,12 @@ static int visible(void)
+ }
+ static int rows(void) { return (fm.count+columns()-1)/columns(); }
+ static int limit(void) { return rows() > visible() ? rows()-visible() : 0; }
++static int first_item(void) { return tab()->first*columns(); }
++static int end_item(void)
++{
++    int end = first_item()+visible()*columns();
++    return end < fm.count ? end : fm.count;
++}
+ static void message(const char *s, int error)
+ {
+     snprintf(fm.message,sizeof(fm.message),"%s",s);
+@@ -112,10 +138,25 @@ static entry_t *current(void)
+ {
+     return fm.selected >= 0 && fm.selected < fm.count ? fm.results[fm.selected] : NULL;
+ }
++static const char *extension(const char *name);
++static int file_type(const char *ext);
++
++/* Sort references, never the snapshot: thumbnail jobs belong to entries,
++ * not to transient row numbers. Folders stay first in either direction. */
+ static int compare(const void *a, const void *b)
+ {
+-    const entry_t *x = a, *y = b;
+-    return x->folder != y->folder ? y->folder-x->folder : strcasecmp(x->name,y->name);
++    const entry_t *x = *(entry_t *const *)a, *y = *(entry_t *const *)b;
++    if (x->folder != y->folder) return y->folder-x->folder;
++    if (tab()->descending) { const entry_t *tmp = x; x = y; y = tmp; }
++    int order = 0;
++    if (tab()->sort == BY_SIZE && !x->folder)
++        order = (x->bytes > y->bytes) - (x->bytes < y->bytes);
++    if (tab()->sort == BY_TYPE && !x->folder)
++        order = strcasecmp(extension(x->name),extension(y->name));
++    if (tab()->sort == BY_DATE)
++        order = (x->modified > y->modified) - (x->modified < y->modified);
++    if (!order) order = strcasecmp(x->name,y->name);
++    return order ? order : strcmp(x->name,y->name);
+ }
+ static void reset_pointer(void)
+ {
+@@ -175,7 +216,7 @@ static void filter(int editing)
+     fm.count = 0;
+     fm.selected = -1;
+     for (int i=0; i<fm.total; ++i) {
+-        entry_t *e = &fm.entries[i];
++        entry_t *e = fm.ordered[i];
+         if (*t->query && !strcasestr(e->name,t->query)) continue;
+         if (!strcmp(e->name,t->selection)) fm.selected = fm.count;
+         fm.results[fm.count++] = e;
+@@ -185,6 +226,65 @@ static void filter(int editing)
+     else if (editing) reveal();
+ }
+ 
++static void sort_snapshot(int reveal_selection)
++{
++    qsort(fm.ordered,fm.total,sizeof(*fm.ordered),compare);
++    filter(reveal_selection);
++}
++
++static void forget_previews(void)
++{
++    for (int i=0; i<fm.total; ++i) preview_forget(&fm.entries[i].preview);
++    fm.first_thumbnail = 0;
++}
++
++/* No file I/O in paint or pointer events, no speculative queue to drain
++ * after a scroll. At idle choose the current selection first, then only
++ * visible image files. A negative result lasts until the next snapshot. */
++static entry_t *next_preview(void)
++{
++    if (fm.modal || fm.nmenu || fm.scroll || fm.press >= 0) return NULL;
++    entry_t *e = current();
++    if (tab()->preview && e && !preview_detail(&e->preview) &&
++        e->preview.state != INFORMATION && e->preview.state != TOO_LARGE) return e;
++    int end = end_item();
++    for (int i=first_item(); i<end; ++i) {
++        e = fm.results[i];
++        if (e->kind == IMAGE && e->preview.state == UNREAD) return e;
++    }
++    return NULL;
++}
++
++static int preview_timeout(int normal)
++{
++    if (normal >= 0 && normal < 32) return normal;
++    return preview_busy() || next_preview() ? 32 : normal;
++}
++
++static void preview_step(void)
++{
++    preview_t *updated = preview_collect(0);
++    if (preview_busy()) return;
++    entry_t *e = next_preview();
++    /* Lumen presents the whole surface. Batch new sprites, but show a
++     * selected result immediately and always flush the last batch. */
++    int selected = current() && updated == &current()->preview;
++    if (updated) ++fm.new_tiles;
++    if (fm.new_tiles && (!e || fm.new_tiles >= 4 || selected)) fm.dirty = 1;
++    if (updated && updated->tile.px && !fm.first_thumbnail) {
++        fm.first_thumbnail = 1;
++        dprintf(2,"[FILES] thumbnail=%dx%d\n",updated->tile.w,updated->tile.h);
++    }
++    if (selected && tab()->preview && preview_detail(updated))
++        dprintf(2,"[FILES] preview-ready=%s\n",updated->state == PICTURE ? "image" :
++                updated->state == TEXT ? "text" : "info");
++    if (!e) return;
++    char path[GLYPH_PATH];
++    if (glyph_path_join(path,fm.cwd,e->name)) { e->preview.state = INFORMATION; return; }
++    preview_start(&e->preview,path,e->kind == IMAGE,tab()->preview && e == current());
++    if (!preview_busy()) fm.dirty = 1;
++}
++
+ static void reflow(void)
+ {
+     reset_pointer();
+@@ -229,6 +329,8 @@ static int navigate(const char *path, enum route route)
+         fm.ui.focus = t->first = 0;
+     }
+     strcpy(fm.cwd,dir);
++    forget_previews();
++    int virtual = path_within(dir,"/proc") || path_within(dir,"/dev") || path_within(dir,"/sys");
+     fm.total = fm.limited = 0;
+     while (d) {
+         errno = 0;
+@@ -246,15 +348,20 @@ static int navigate(const char *path, enum route route)
+             fm.limited = 1;
+             continue;
+         }
+-        entry_t *e = &fm.entries[fm.total++];
++        entry_t *e = &fm.entries[fm.total];
++        fm.ordered[fm.total++] = e;
+         strcpy(e->name,de->d_name);
+         e->volume = mode;
+         e->folder = S_ISDIR(st.st_mode);
+         e->bytes = st.st_size;
++        e->modified = st.st_mtime;
++        e->kind = mode ? VOLUMES : e->folder ? FOLDER : file_type(extension(e->name));
++        if (virtual || !S_ISREG(st.st_mode) || !e->bytes || e->kind == AUDIO || e->kind == VIDEO)
++            e->preview.state = INFORMATION;
++        else if (e->kind == IMAGE && e->bytes > PREVIEW_BYTES) e->preview.state = TOO_LARGE;
+     }
+     if (d) closedir(d);
+-    qsort(fm.entries,fm.total,sizeof(entry_t),compare);
+-    filter(0);
++    sort_snapshot(0);
+     if (route == VISIT && (!t->len || strcmp(t->history[t->pos],dir))) {
+         if (t->pos+1 == HISTORY) {
+             memmove(t->history,t->history+1,sizeof(t->history[0])*(HISTORY-1));
+@@ -608,6 +715,21 @@ static void action(int cmd)
+         t->grid = cmd == GRID;
+         reflow();
+         break;
++    case PREVIEW:
++        t->preview ^= 1;
++        reflow();
++        dprintf(2,"[FILES] preview=%s tab=%d\n",t->preview ? "on" : "off",fm.active+1);
++        break;
++    case SORT: case REVERSE:
++        if (cmd == REVERSE) t->descending ^= 1;
++        else {
++            t->sort = (t->sort+1)%ORDERS;
++            t->descending = t->sort == BY_SIZE || t->sort == BY_DATE;
++        }
++        sort_snapshot(1);
++        dprintf(2,"[FILES] sort=%s order=%s tab=%d\n",sort_labels[t->sort],
++                t->descending ? "desc" : "asc",fm.active+1);
++        break;
+     case NEW_TAB: new_tab(NULL); break;
+     case NEXT_TAB: if (fm.ntabs > 1) activate((fm.active+1)%fm.ntabs); break;
+     case CLOSE_TAB: close_tab(); break;
+@@ -695,13 +817,16 @@ static void key(int k)
+         }
+     }
+     switch (k) {
+-    case 27: action(fm.ui.focus == FIND || *t->query ? CLEAR : CLOSE); break;
++    case 27: action(fm.ui.focus == FIND || *t->query ? CLEAR : t->preview ? PREVIEW : CLOSE); break;
+     case 6: case '/': action(FIND); break;
+     case 2: action(NEW_TAB); break;
+     case 23: action(CLOSE_TAB); break;
+     case '\t': action(NEXT_TAB); break;
+     case '1': action(LIST); break;
+     case '2': action(GRID); break;
++    case ' ': action(PREVIEW); break;
++    case 's': case 'S': action(SORT); break;
++    case 'r': case 'R': action(REVERSE); break;
+     case '[': action(BACK); break;
+     case ']': action(FORWARD); break;
+     case 0xf1: move_vertical(-1); break;
+@@ -729,7 +854,7 @@ static void key(int k)
+ 
+ static glyph_rect_t cell(int n)
+ {
+-    int cols = columns(), col = n%cols, width = fm.win->w-side()-22;
++    int cols = columns(), col = n%cols, width = list_right()-side()-22;
+     int start = col*width/cols, end = (col+1)*width/cols;
+     int gap = tab()->grid ? 2 : 0;
+     return (glyph_rect_t){side()+8+start+gap,top()+(n/cols-tab()->first)*pitch()+2,
+@@ -765,7 +890,9 @@ static void mouse(const lumen_event_t *ev)
+     int x = ev->mouse.x, y = ev->mouse.y, row = item_at(x,y);
+     int down = ev->mouse.evtype == LUMEN_MOUSE_DOWN;
+     if (fm.nmenu) {
+-        fm.highlight = menu_at(x,y);
++        int highlight = menu_at(x,y);
++        if (fm.highlight == highlight && !down) return;
++        fm.highlight = highlight;
+         if (down) {
+             if (fm.highlight >= 0) action(fm.menu[fm.highlight].cmd);
+             else fm.nmenu = 0;
+@@ -790,6 +917,7 @@ static void mouse(const lumen_event_t *ev)
+         int distance = tab()->grid ? 1 : 3;
+         scroll(tab()->first+(ev->mouse.scroll > 0 ? -distance : distance));
+     } else if (down && (ev->mouse.buttons & 2)) {
++        if (x >= list_right() && y >= top()) return;
+         if (row >= 0) select_item(row);
+         else { fm.selected = -1; tab()->selection[0] = 0; }
+         context(x,y,0);
+@@ -807,7 +935,8 @@ static void mouse(const lumen_event_t *ev)
+             fm.press = fm.last = row;
+             fm.px = x; fm.py = y;
+             fm.last_click = now;
+-        } else if (x >= fm.win->w-12 && limit() && y >= top() && y < top()+visible()*pitch()) {
++        } else if (x >= list_right()-12 && x < list_right() && limit() &&
++                   y >= top() && y < top()+visible()*pitch()) {
+             fm.scroll = 1;
+             fm.offset = thumb()/2;
+         }
+@@ -836,6 +965,7 @@ static void drop(const lumen_event_t *ev)
+     fm.drop = -1;
+     fm.dirty = 1;
+     if (y < strip()) return; /* never move into a background tab */
++    if (x >= list_right() && y >= top()) return; /* the preview isn't a drop target */
+     if (row >= 0 && fm.results[row]->folder) {
+         if (glyph_path_join(dir,fm.cwd,fm.results[row]->name)) return;
+         fm.drop = row;
+@@ -1088,6 +1218,155 @@ static void location(int volumes)
+     }
+ }
+ 
++/* Both list and grid use a small area-filtered sprite; enlarging the
++ * preview never means sampling the source file or a full-size raster. */
++static void photo(glyph_rect_t r, const glyph_pixbuf_t *img)
++{
++    glyph_ui_t *u = &fm.ui;
++    int w = r.w, h = r.h;
++    if (img->w*h > img->h*w) h = (img->h*w+img->w/2)/img->w;
++    else w = (img->w*h+img->h/2)/img->h;
++    if (w < 1) w = 1;
++    if (h < 1) h = 1;
++    int x = r.x+(r.w-w)/2, y = r.y+(r.h-h)/2;
++    glyph_rect_t frame = {x-3,y-3,w+6,h+6};
++    glyph_ui_box(u,frame,4,u->colors.raised);
++    glyph_ui_outline(u,frame,4,1,u->colors.line);
++    draw_blit_alpha_scaled(u->surface,x,y,w,h,img->px,img->w,img->h);
++}
++
++static const char *size_label(const entry_t *e, char size[32])
++{
++    if (e->volume) return e->volume==1 ? "Read only" : "Read and write";
++    if (e->folder) return "Folder";
++    static const char *units[] = {"B","KiB","MiB","GiB","TiB"};
++    off_t n = e->bytes;
++    int i = 0, tenth = 0;
++    while (n >= 1024 && i < 4) {
++        tenth = n%1024*10/1024;
++        n /= 1024;
++        ++i;
++    }
++    if (tenth && n < 100) snprintf(size,32,"%ld.%d %s",(long)n,tenth,units[i]);
++    else snprintf(size,32,"%ld %s",(long)n,units[i]);
++    return size;
++}
++
++static void date_label(const entry_t *e, char date[32])
++{
++    struct tm tm;
++    date[0] = 0;
++    if (e->modified > 0 && gmtime_r(&e->modified,&tm))
++        strftime(date,32,"%Y-%m-%d  %H:%M",&tm);
++}
++
++/* Re-wrap only after a width or content change, not on every hover. */
++static void wrap_excerpt(preview_detail_t *d, int width)
++{
++    if (d->wrap_width == width) return;
++    d->wrap_width = width;
++    d->lines = 0;
++    const char *text = d->text;
++    while (*text && d->lines < 64) {
++        const char *start = text, *word = NULL;
++        int used = 0;
++        while (*text && *text != '\n') {
++            const char *p = text;
++            uint32_t c = font_next(&p);
++            used += g_font_ui ? font_advance(g_font_ui,16,c) : FONT_W;
++            if (text != start && (used > width || p-start > 150)) {
++                if (word) text = word;
++                break;
++            }
++            text = p;
++            if (c == ' ') word = text;
++        }
++        if (*text == '\n') ++text;
++        d->breaks[++d->lines] = text-d->text;
++    }
++}
++
++static void excerpt(glyph_rect_t r, preview_detail_t *d, int truncated)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_ui_box(u,r,9,u->colors.raised);
++    glyph_ui_outline(u,r,9,1,u->colors.line);
++    r = glyph_inset4(r,6,10,6,10);
++    wrap_excerpt(d,r.w);
++    int lines = r.h/18 < d->lines ? r.h/18 : d->lines;
++    for (int i=0; i<lines; ++i) {
++        char line[160];
++        int y = r.y+i*18, len = d->breaks[i+1]-d->breaks[i];
++        memcpy(line,d->text+d->breaks[i],len);
++        if (len && line[len-1] == '\n') --len;
++        line[len] = 0;
++        if (i+1 == lines && (truncated || d->text[d->breaks[lines]])) strcat(line,"…");
++        glyph_ui_text(u,(glyph_rect_t){r.x,y,r.w,18},16,GLYPH_LEFT,line,u->colors.ink);
++    }
++}
++
++static void property(glyph_rect_t *body, const char *key, const char *value)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_rect_t r = glyph_cut_bottom(body,19,5);
++    if (r.w >= 220) {
++        glyph_rect_t title = glyph_cut_left(&r,78,6);
++        glyph_ui_text(u,title,14,GLYPH_LEFT,key,u->colors.muted);
++        glyph_ui_text(u,r,14,GLYPH_RIGHT,value,u->colors.ink);
++    } else glyph_ui_text(u,r,14,GLYPH_CENTER,value,u->colors.muted);
++}
++
++static void inspector(void)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
++    int left = list_right(), top_y = top(), height = u->height-top_y-FOOT;
++    glyph_rect_t pane = {left,top_y,u->width-left,height};
++    draw_fill_rect(u->surface,left,top_y,pane.w,height,p.rail);
++    draw_fill_rect(u->surface,left,top_y,1,height,p.line);
++    entry_t *e = current();
++    if (!e) {
++        glyph_ui_text(u,pane,16,GLYPH_CENTER,"Select an item",p.muted);
++        return;
++    }
++    glyph_rect_t body = glyph_inset4(pane,7,10,9,10);
++    glyph_rect_t name = glyph_cut_top(&body,23,0);
++    glyph_rect_t meta = glyph_cut_top(&body,19,6);
++    glyph_ui_heading(u,name,17,GLYPH_CENTER,e->name,p.ink);
++    const preview_t *v = &e->preview;
++    preview_detail_t *detail = preview_detail(v);
++    const char *kind = e->kind == IMAGE ? "Image" : e->kind == AUDIO ? "Audio" :
++                       e->kind == VIDEO ? "Video" : v->state == TEXT ? "Text" : "File";
++    char label[80], size[32], date[32];
++    const char *bytes = size_label(e,size);
++    if (e->folder) snprintf(label,sizeof(label),"%s",bytes);
++    else snprintf(label,sizeof(label),"%s · %s",kind,bytes);
++    glyph_ui_text(u,meta,15,GLYPH_CENTER,label,p.muted);
++    date_label(e,date);
++    if (body.h >= 200) property(&body,"Location",fm.cwd);
++    if (body.h >= 126 && *date) property(&body,"Modified",date);
++    if (body.h >= 110 && v->state == PICTURE) {
++        snprintf(label,sizeof(label),"%d × %d px",v->width,v->height);
++        property(&body,"Dimensions",label);
++    } else if (body.h >= 150 && !e->folder && e->bytes >= 1024) {
++        snprintf(label,sizeof(label),"%ld bytes",(long)e->bytes);
++        property(&body,"Size",label);
++    }
++    if (detail && detail->picture.px) photo(glyph_inset(body,5),&detail->picture);
++    else if (detail && v->state == TEXT) excerpt(body,detail,e->bytes > PREVIEW_TEXT_BYTES);
++    else if (v->tile.px) photo(glyph_inset(body,5),&v->tile);
++    else {
++        int k = body.h >= 84 ? 2 : 1;
++        int y = body.y+(body.h-28*k-22)/2;
++        pictogram(e->kind,body.x+body.w/2-14*k,y,k);
++        const char *info = v->state == TOO_LARGE ? "Image too large" :
++                           v->state == UNREAD ? "Loading…" :
++                           e->folder ? "Enter to browse" : !e->bytes ? "Empty file" :
++                           "No preview available";
++        glyph_ui_text(u,(glyph_rect_t){body.x,y+28*k+2,body.w,20},15,GLYPH_CENTER,info,p.muted);
++    }
++}
++
+ static void draw_item(int n)
+ {
+     entry_t *e = fm.results[n];
+@@ -1104,31 +1383,64 @@ static void draw_item(int n)
+     }
+     if (n == fm.press) draw_blend_rounded_rect(u->surface,r.x,r.y,r.w,r.h,10,p.accent,28);
+     if (n == fm.drop) glyph_ui_outline(u,r,10,2,p.accent);
+-    int kind = e->volume ? VOLUMES : e->folder ? FOLDER : file_type(extension(e->name));
+-    char size[32];
+-    const char *detail = e->volume ? (e->volume==1 ? "Read only" : "Read and write") : "Folder";
+-    if (!e->folder) {
+-        if (e->bytes < 1024) snprintf(size,sizeof(size),"%ld B",(long)e->bytes);
+-        else snprintf(size,sizeof(size),"%ld KiB",(long)((e->bytes-1)/1024+1));
+-        detail = size;
++    char size[32], date[32];
++    const char *detail = size_label(e,size);
++    if (tab()->sort == BY_DATE && !e->volume) {
++        date_label(e,date);
++        if (*date) { date[10] = 0; detail = date; }
+     }
++    const glyph_pixbuf_t *tile = &e->preview.tile;
+     if (grid) {
+-        pictogram(kind,r.x+r.w/2-28,r.y+2,2);
++        if (tile->px) photo((glyph_rect_t){r.x+r.w/2-38,r.y+7,76,46},tile);
++        else pictogram(e->kind,r.x+r.w/2-28,r.y+2,2);
+         glyph_ui_text(u,(glyph_rect_t){r.x+6,r.y+57,r.w-12,20},16,GLYPH_CENTER,e->name,p.ink);
+         glyph_ui_text(u,(glyph_rect_t){r.x+5,r.y+76,r.w-10,18},14,GLYPH_CENTER,detail,p.muted);
+     } else {
+-        int meta = e->volume ? 116 : e->folder ? 22 : 94;
+-        pictogram(kind,r.x+13,r.y+3,1);
++        int meta = r.w < 270 ? 0 : e->volume ? 116 : e->folder && tab()->sort != BY_DATE ? 22 : 94;
++        if (tile->px) photo((glyph_rect_t){r.x+11,r.y+6,32,22},tile);
++        else pictogram(e->kind,r.x+13,r.y+3,1);
+         glyph_ui_text(u,glyph_inset4(r,0,meta+22,0,52),17,GLYPH_LEFT,e->name,p.ink);
+-        if (kind == FOLDER) chevron(r.x+r.w-19,r.y+r.h/2);
+-        else glyph_ui_text(u,(glyph_rect_t){r.x+r.w-14-meta,r.y,meta,r.h},15,GLYPH_RIGHT,detail,p.muted);
++        if (e->kind == FOLDER && meta <= 22) chevron(r.x+r.w-19,r.y+r.h/2);
++        else if (meta) glyph_ui_text(u,(glyph_rect_t){r.x+r.w-14-meta,r.y,meta,r.h},15,GLYPH_RIGHT,detail,p.muted);
++    }
++}
++
++/* Sort key and direction are separate hit targets. Keep both available
++ * even when the sidebar and the hint have folded away. */
++static void status_bar(const char *count, const char *hint)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
++    tab_t *t = tab();
++    glyph_rect_t bar = {side()+12,u->height-FOOT+4,u->width-side()-30,28};
++    int compact = bar.w < 440;
++    glyph_rect_t preview = glyph_cut_right(&bar,compact ? 88 : 98,8);
++    glyph_ui_button(u,PREVIEW,preview,t->preview ? GLYPH_TINTED : GLYPH_SUBTLE,
++                    t->preview ? GLYPH_SELECTED : 0,"Preview",15,GLYPH_EYE);
++    glyph_rect_t arrow = glyph_cut_right(&bar,28,2);
++    glyph_rect_t sort = glyph_cut_right(&bar,compact ? 78 : 103,10);
++    char label[32];
++    snprintf(label,sizeof(label),"%s%s",compact ? "" : "Sort: ",sort_labels[t->sort]);
++    glyph_ui_button(u,SORT,sort,GLYPH_SUBTLE,0,label,15,GLYPH_NONE);
++    glyph_ui_button(u,REVERSE,arrow,GLYPH_SUBTLE,0,"",15,GLYPH_NONE);
++    int x = arrow.x+13, y = arrow.y+13, dir = t->descending ? 1 : -1;
++    draw_fill_rect(u->surface,x,y-6,2,14,p.accent);
++    for (int i=0; i<6; ++i) {
++        draw_fill_rect(u->surface,x-i,y+dir*(6-i),2,2,p.accent);
++        draw_fill_rect(u->surface,x+i,y+dir*(6-i),2,2,p.accent);
++    }
++    if (*fm.message) glyph_ui_text(u,bar,15,GLYPH_LEFT,fm.message,fm.error?p.error:p.muted);
++    else {
++        glyph_rect_t total = glyph_cut_left(&bar,glyph_ui_width(u,15,count)+4,10);
++        glyph_ui_text(u,total,15,GLYPH_LEFT,count,*t->query ? p.accent : p.muted);
++        if (bar.w >= 130) glyph_ui_text(u,bar,15,GLYPH_LEFT,hint,p.muted);
+     }
+ }
+ 
+ static void paint(void)
+ {
+     if (!fm.dirty || done) return;
+-    fm.dirty = 0;
++    fm.dirty = fm.new_tiles = 0;
+     int w = fm.win->w, h = fm.win->h, left = side();
+     fm.surface = (surface_t){fm.win->backbuf,w,h,fm.win->stride};
+     surface_t *s = &fm.surface;
+@@ -1142,22 +1454,24 @@ static void paint(void)
+     int volumes = !strcmp(fm.cwd,"/mnt"), filtered = !!*tab()->query;
+     location(volumes);
+     draw_fill_rect(s,left,top()-1,w-left,1,p.line);
++    int right = list_right();
+     if (!fm.count) {
+-        int y = top()+(h-top()-FOOT)/2, x = (left+w)/2;
++        int y = top()+(h-top()-FOOT)/2, x = (left+right)/2;
+         if (filtered) glyph_ui_symbol(u,(glyph_rect_t){x-22,y-50,44,44},GLYPH_SEARCH,p.accent);
+         else pictogram(volumes ? VOLUMES : FOLDER,x-28,y-57,2);
+-        glyph_ui_text(u,(glyph_rect_t){left,y,w-left,28},21,GLYPH_CENTER,
++        glyph_ui_text(u,(glyph_rect_t){left,y,right-left,28},21,GLYPH_CENTER,
+                       filtered?"No matches":volumes?"No mounted volumes":"No visible items",p.ink);
+-        glyph_ui_text(u,(glyph_rect_t){left,y+28,w-left,24},16,GLYPH_CENTER,
++        glyph_ui_text(u,(glyph_rect_t){left,y+28,right-left,24},16,GLYPH_CENTER,
+                       filtered?"Try a shorter name or press Esc to clear":
+                       volumes?"Choose Manage disks to mount a drive":"Ctrl+E creates a document here",p.muted);
+     }
+-    int first = tab()->first*columns();
+-    for (int i=first; i<fm.count && i<first+visible()*columns(); ++i) draw_item(i);
++    int end = end_item();
++    for (int i=first_item(); i<end; ++i) draw_item(i);
+     if (limit()) {
+         int y = top()+tab()->first*(visible()*pitch()-thumb())/limit();
+-        glyph_ui_box(u,(glyph_rect_t){w-9,y,5,thumb()},2,p.faint);
++        glyph_ui_box(u,(glyph_rect_t){right-9,y,5,thumb()},2,p.faint);
+     }
++    if (tab()->preview) inspector();
+     draw_fill_rect(s,left,h-FOOT,w-left,1,p.line);
+     char count[36];
+     if (filtered) snprintf(count,sizeof(count),"%d of %d%s",fm.count,fm.total,fm.limited?"+":"");
+@@ -1166,9 +1480,7 @@ static void paint(void)
+                        u->focus == FIND ? "Enter to open · Tab to browse · Esc to clear" :
+                        filtered ? "Ctrl+F to edit · Esc to clear" :
+                        tab()->grid && current() ? current()->name : "Ctrl+T opens Terminal here";
+-    glyph_ui_text(u,(glyph_rect_t){left+18,h-FOOT,w-left-122,FOOT},15,GLYPH_LEFT,
+-                  *fm.message ? fm.message : hint,fm.error?p.error:p.muted);
+-    glyph_ui_text(u,(glyph_rect_t){w-96,h-FOOT,78,FOOT},15,GLYPH_RIGHT,count,filtered?p.accent:p.muted);
++    status_bar(count,hint);
+     if (fm.nmenu) {
+         glyph_rect_t r = {fm.mx,fm.my,194,fm.nmenu*32+12};
+         glyph_ui_box(u,r,13,p.raised);
+@@ -1266,12 +1578,15 @@ int main(int argc,char **argv)
+     dprintf(2,"[FILES] connected %dx%d at %d,%d cwd=%s\n",fm.win->w,fm.win->h,fm.win->x,fm.win->y,fm.cwd);
+     while (!done) {
+         lumen_event_t ev;
+-        int n = lumen_wait_event(fd,&ev,pending_children ? 250 : -1);
++        int n = lumen_wait_event(fd,&ev,preview_timeout(pending_children ? 250 : -1));
+         reap_openers();
+         if (n < 0 || (n && ev.type == LUMEN_EV_CLOSE_REQUEST)) break;
+         if (n) handle(&ev);
++        else preview_step();
+         paint();
+     }
++    forget_previews();
++    preview_collect(1);
+     reap_openers();
+     lumen_window_destroy(fm.win);
+     close(fd);
+diff --git a/src/preview.c b/src/preview.c
+new file mode 100644
+index 0000000..65e8613
+--- /dev/null
++++ b/src/preview.c
+@@ -0,0 +1,200 @@
++#define _GNU_SOURCE
++#include "preview.h"
++#include <document.h>
++#include <font.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* Glyph's full-size path loader checks dimensions after decoding. Instead
++ * use the SDK's memory decoder on the exact bytes we inspected. Limit even
++ * intermediate allocations (e.g. an expanding PNG stream). One worker,
++ * one cumulative allocation budget, including the cost of reallocations. */
++static size_t budget;
++static void *allocate(void *p, size_t size)
++{
++    if (!size || size > budget) return NULL;
++    budget -= size;
++    return realloc(p,size);
++}
++#define STB_IMAGE_IMPLEMENTATION
++#define STBIDEF static __attribute__((unused))
++#define STBI_ONLY_PNG
++#define STBI_ONLY_JPEG
++#define STBI_ONLY_BMP
++#define STBI_NO_STDIO
++#define STBI_NO_GIF
++#define STBI_NO_LINEAR
++#define STBI_NO_SIMD
++#define STBI_MAX_DIMENSIONS 4096
++#define STBI_ASSERT(x) ((void)0)
++#define STBI_MALLOC(n) allocate(NULL,n)
++#define STBI_REALLOC(p,n) allocate(p,n)
++#define STBI_FREE(p) free(p)
++#include <stb_image.h>
++
++static struct {
++    /* Only the UI touches target. The slot can disappear while decoding. */
++    preview_t *target;
++    pthread_t thread;
++    int running;
++    atomic_int ready;
++    char path[GLYPH_PATH];
++    int image, large;
++    preview_t result;
++    preview_detail_t detail;
++} job;
++static const preview_t *owner;
++static preview_detail_t selected_detail;
++
++static glyph_pixbuf_t reduce(const uint32_t *pixels, int w, int h, int maxw, int maxh)
++{
++    int dw = w, dh = h;
++    if (w > maxw || h > maxh) {
++        if (w*maxh > h*maxw) { dw = maxw; dh = (h*maxw+w/2)/w; }
++        else { dh = maxh; dw = (w*maxh+h/2)/h; }
++    }
++    if (!dw) dw = 1;
++    if (!dh) dh = 1;
++    uint32_t *px = malloc(dw*dh*sizeof(*px));
++    if (px) draw_resample_argb(px,dw,dh,pixels,w,h);
++    return (glyph_pixbuf_t){px,dw,dh};
++}
++
++static void decode(const unsigned char *bytes, int len)
++{
++    int w, h, channels;
++    budget = 32*1024*1024;
++    if (!stbi_info_from_memory(bytes,len,&w,&h,&channels) || w < 1 || h < 1) return;
++    if ((long long)w*h > 2*1024*1024) { job.result.state = TOO_LARGE; return; }
++    unsigned char *rgba = stbi_load_from_memory(bytes,len,&w,&h,&channels,4);
++    if (!rgba) return;
++    uint32_t *pixels = (uint32_t *)rgba;
++    for (int i=0; i<w*h; ++i) {
++        const unsigned char *p = rgba+4*i;
++        pixels[i] = ((uint32_t)p[3]<<24) | (p[0]<<16) | (p[1]<<8) | p[2];
++    }
++    job.result.width = w;
++    job.result.height = h;
++    job.result.tile = reduce(pixels,w,h,76,46);
++    if (job.large) job.detail.picture = reduce(pixels,w,h,360,360);
++    stbi_image_free(rgba);
++    if (job.result.tile.px) job.result.state = PICTURE;
++}
++
++/* Never render a binary prefix as text. A split scalar at the byte limit
++ * isn't a malformed document; drop only that last character. */
++static int text_prefix(int n, int truncated)
++{
++    char *s = job.detail.text;
++    if (memchr(s,0,n)) return 0;
++    s[n] = 0;
++    const char *p = s;
++    while (*p) {
++        const char *start = p;
++        uint32_t c = font_next(&p);
++        if (c == 0xfffd && p == start+1) {
++            if (!truncated || s+n-start > 3) return 0;
++            s[start-s] = 0;
++            break;
++        }
++        if (c == '\t' || (c == '\r' && *p == '\n')) s[start-s] = ' ';
++        else if (c == '\r') s[start-s] = '\n';
++        else if ((c < 32 && c != '\n') || (c >= 127 && c < 160)) return 0;
++    }
++    return *s != 0;
++}
++
++static void *read_preview(void *unused)
++{
++    (void)unused;
++    job.result = (preview_t){.state=INFORMATION};
++    job.detail = (preview_detail_t){0};
++    int fd = open(job.path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
++    if (fd >= 0) {
++        struct stat st;
++        off_t size = !fstat(fd,&st) && S_ISREG(st.st_mode) ? st.st_size : 0;
++        int len = 0;
++        if (job.image && size > PREVIEW_BYTES) job.result.state = TOO_LARGE;
++        else if (size > 0) len = !job.image && size > PREVIEW_TEXT_BYTES ? PREVIEW_TEXT_BYTES : size;
++        unsigned char *bytes = job.image ? (len ? malloc(len) : NULL) : (unsigned char *)job.detail.text;
++        int used = 0;
++        while (bytes && used < len) {
++            ssize_t n = read(fd,bytes+used,len-used);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) break;
++            used += n;
++        }
++        close(fd);
++        if (used && used == len) {
++            if (job.image) decode(bytes,len);
++            else if (text_prefix(len,len<size)) job.result.state = TEXT;
++        }
++        if (job.image) free(bytes);
++    }
++    atomic_store(&job.ready,1);
++    return NULL;
++}
++
++preview_detail_t *preview_detail(const preview_t *item)
++{
++    return owner && item == owner ? &selected_detail : NULL;
++}
++
++void preview_forget(preview_t *item)
++{
++    if (item == job.target) job.target = NULL;
++    if (item == owner) {
++        free(selected_detail.picture.px);
++        selected_detail = (preview_detail_t){0};
++        owner = NULL;
++    }
++    free(item->tile.px);
++    *item = (preview_t){0};
++}
++
++int preview_busy(void) { return job.running; }
++
++void preview_start(preview_t *item, const char *path, int image, int large)
++{
++    if (job.running || strlen(path) >= sizeof(job.path)) return;
++    strcpy(job.path,path);
++    job.target = item;
++    job.image = image;
++    job.large = large;
++    atomic_store(&job.ready,0);
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr,1024*1024);
++    int rc = pthread_create(&job.thread,&attr,read_preview,NULL);
++    pthread_attr_destroy(&attr);
++    if (rc) { preview_forget(item); item->state = INFORMATION; }
++    else job.running = 1;
++}
++
++preview_t *preview_collect(int wait)
++{
++    if (!job.running || (!wait && !atomic_load(&job.ready))) return NULL;
++    pthread_join(job.thread,NULL);
++    job.running = 0;
++    preview_t *item = job.target;
++    job.target = NULL;
++    if (!item) {
++        free(job.result.tile.px);
++        free(job.detail.picture.px);
++        return NULL;
++    }
++    free(item->tile.px);
++    *item = job.result;
++    if (job.large) {
++        if (owner) free(selected_detail.picture.px);
++        selected_detail = job.detail;
++        owner = item;
++    }
++    return job.large || item->tile.px ? item : NULL;
++}
+diff --git a/src/preview.h b/src/preview.h
+new file mode 100644
+index 0000000..7c3bf04
+--- /dev/null
++++ b/src/preview.h
+@@ -0,0 +1,33 @@
++/* A directory entry owns its tiny sprite and negative cache. Only the
++ * selected entry needs a larger picture or the beginning of a document. */
++#ifndef FILES_PREVIEW_H
++#define FILES_PREVIEW_H
++
++#include <image_load.h>
++
++/* Include an uncompressed 1080p desktop screenshot. */
++enum { PREVIEW_BYTES = 8*1024*1024, PREVIEW_TEXT_BYTES = 2048 };
++enum preview_state { UNREAD, INFORMATION, TOO_LARGE, PICTURE, TEXT };
++typedef struct {
++    enum preview_state state;
++    int width, height;
++    glyph_pixbuf_t tile;
++} preview_t;
++typedef struct {
++    glyph_pixbuf_t picture;
++    char text[PREVIEW_TEXT_BYTES+1];
++    /* UI-only wrap cache, replaced together with the selection. */
++    int wrap_width, lines;
++    unsigned short breaks[65];
++} preview_detail_t;
++
++/* UI thread only. Forget before reusing an entry, including on refresh.
++ * A single background read owns its path, input buffer and result. */
++preview_detail_t *preview_detail(const preview_t *item);
++void preview_forget(preview_t *item);
++int preview_busy(void);
++void preview_start(preview_t *item, const char *path, int image, int large);
++/* Returns the entry that needs repainting, or NULL. */
++preview_t *preview_collect(int wait);
++
++#endif
+diff --git a/test/client_test.c b/test/client_test.c
+index 16e9f33..5f8f767 100644
+--- a/test/client_test.c
++++ b/test/client_test.c
+@@ -285,6 +285,120 @@ static void tab_views(void)
+     assert(fm.ntabs == 1 && !fm.error);
+ }
+ 
++static void inspect_selection(enum preview_state expected)
++{
++    assert(next_preview() == current());
++    preview_step();
++    assert(preview_busy() && preview_collect(1));
++    assert(current()->preview.state == expected);
++    redraw();
++}
++
++static void view_controls(void)
++{
++    /* RGBA PNG, 2x1: translucent violet, opaque black (not a color key). */
++    unsigned char image[] = {
++        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,1,8,6,0,0,0,
++        244,34,127,138,0,0,0,17,73,68,65,84,120,156,99,136,18,105,114,96,96,96,
++        248,15,0,8,176,2,48,37,194,72,61,0,0,0,0,73,69,78,68,174,66,96,130
++    };
++    assert(!mkdir("samples",0755) && !mkdir("samples/Album",0755));
++    assert(!glyph_file_write("samples/Sky.PNG",image,sizeof(image),0));
++    image[18] = image[22] = 8; /* 2050 × 2049: reject before allocating pixels. */
++    assert(!glyph_file_write("samples/huge.png",image,sizeof(image),0));
++    assert(!glyph_file_write("samples/large.bmp","x",1,0));
++    assert(!truncate("samples/large.bmp",PREVIEW_BYTES+1));
++    assert(!glyph_file_write("samples/broken.jpg","xyz",3,0));
++    assert(!glyph_file_write("samples/raw.bin","a\0b",3,0));
++    assert(!glyph_file_write("samples/A.txt","xyz",3,0));
++    assert(!glyph_file_write("samples/a.txt","xyz",3,0));
++    char text[PREVIEW_TEXT_BYTES+20];
++    memset(text,'w',sizeof(text));
++    memcpy(text,"Hello\tworld\r\n",13);
++    memcpy(text+PREVIEW_TEXT_BYTES-1,"é",2);
++    assert(!glyph_file_write("samples/notes.txt",text,sizeof(text),0));
++    assert(!symlink("notes.txt","samples/linked.txt"));
++    assert(!mkfifo("samples/pipe.txt",0600));
++
++    press(2); press('2');
++    char dir[GLYPH_PATH];
++    assert(!glyph_path_join(dir,fm.home,"samples") && navigate(dir,VISIT));
++    selected("Album");
++    assert(!strcmp(fm.results[1]->name,"A.txt") && !strcmp(fm.results[2]->name,"a.txt"));
++    type("/s r");
++    assert(!fm.count && !tab()->preview && tab()->sort == BY_NAME);
++    press(21); type("sky\t");
++    selected("Sky.PNG");
++    glyph_rect_t r = cell(0);
++    point(r.x+10,r.y+10,LUMEN_MOUSE_MOVE,0);
++    redraw();
++    assert(!preview_busy() && current()->preview.state == UNREAD);
++    point(r.x+11,r.y+11,LUMEN_MOUSE_MOVE,0);
++    assert(!fm.dirty && preview_timeout(-1) > 0);
++    preview_step(); /* sort while a thumbnail is in flight */
++    assert(preview_busy());
++    click(SORT);
++    assert(tab()->sort == BY_SIZE && tab()->descending && preview_collect(1));
++    selected("Sky.PNG");
++    preview_t *sky = &current()->preview;
++    assert(sky->tile.w == 2 && sky->tile.h == 1 && sky->tile.px[0] == 0x405a1482u);
++    assert(sky->tile.px[1] == 0xff000000u && preview_timeout(-1) == -1);
++    redraw();
++    assert(((uint32_t *)window.shared)[(r.y+30)*window.w+r.x+r.w/2+15] == 0);
++    click(PREVIEW);
++    inspect_selection(PICTURE);
++    assert(preview_detail(sky)->picture.px && !next_preview());
++    assert(item_at(list_right()+6,top()+25) < 0);
++    press(27); /* filter first */
++    assert(tab()->preview && !*tab()->query && !done);
++    assert(fm.results[0]->folder && !strcmp(fm.results[1]->name,"large.bmp"));
++    click(REVERSE);
++    assert(!tab()->descending && fm.results[0]->folder && !strcmp(fm.results[1]->name,"pipe.txt"));
++    press('s');
++    assert(tab()->sort == BY_TYPE && !strcmp(fm.results[1]->name,"raw.bin"));
++    assert(&current()->preview == sky && preview_detail(sky));
++    current()->modified = 1;
++    press('S'); press('R');
++    assert(tab()->sort == BY_DATE && !tab()->descending && fm.selected == 1);
++    for (int light=0; light<=1; ++light) {
++        glyph_theme_set_light(light);
++        resize(398,300); resize(640,480); resize(960,720);
++        press('1'); resize(398,300);
++        assert(item_at(list_right(),top()+5) < 0);
++        press('2');
++    }
++    select_name("large.bmp");
++    assert(current()->preview.state == TOO_LARGE && next_preview() != current());
++    select_name("pipe.txt");
++    assert(current()->preview.state == INFORMATION && next_preview() != current());
++    select_name("linked.txt"); inspect_selection(INFORMATION);
++    select_name("huge.png"); inspect_selection(TOO_LARGE);
++    select_name("broken.jpg"); inspect_selection(INFORMATION);
++    assert(next_preview() != current());
++    select_name("raw.bin"); inspect_selection(INFORMATION);
++    select_name("notes.txt"); inspect_selection(TEXT);
++    const char *snippet = preview_detail(&current()->preview)->text;
++    assert(!strncmp(snippet,"Hello world \n",13) && strlen(snippet) == PREVIEW_TEXT_BYTES-1);
++    /* A result from an old snapshot must not land in a reused slot. */
++    select_name("Sky.PNG"); preview_step();
++    assert(preview_busy());
++    press(12);
++    assert(!preview_collect(1));
++    selected("Sky.PNG");
++    assert(!preview_detail(&current()->preview) && !current()->preview.tile.px);
++    press('\t');
++    assert(!tab()->preview && tab()->sort == BY_NAME);
++    press('\t');
++    assert(tab()->preview && tab()->sort == BY_DATE && !tab()->descending);
++    selected("Sky.PNG");
++    press(27);
++    assert(!done && !tab()->preview);
++    press(' '); assert(tab()->preview);
++    press(23);
++    assert(fm.ntabs==1 && !tab()->preview && !strcmp(fm.cwd,fm.home));
++    puts("views: thumbnails, previews, invalidation, sorting and compact layout passed");
++}
++
+ static void scrolling(void)
+ {
+     for (int i=0; i<46; ++i) {
+@@ -362,6 +476,7 @@ int main(int argc,char **argv)
+     documents();
+     filtering();
+     tab_views();
++    view_controls();
+     scrolling();
+     free(window.shared);
+     free(window.backbuf);

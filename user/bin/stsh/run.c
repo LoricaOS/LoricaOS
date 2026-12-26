@@ -512,6 +512,15 @@ expand_word(const char *raw, struct fb *b)
     const char *p = raw;
     char val[LINE_SIZE];
 
+    /* Expand a leading, unquoted ~ as one path even if HOME has spaces. */
+    if (*p == '~' && (!p[1] || p[1] == '/')) {
+        const char *home = env_get("HOME");
+        if (home && *home) {
+            fb_emit_value(b, home, 0);
+            p++;
+        }
+    }
+
     while (*p) {
         char c = *p;
         if (c == '\'') {                       /* single quote: literal, no split */
@@ -633,13 +642,15 @@ find_in_path(const char *name, char *out, int outcap)
     return 0;
 }
 
+const char *const sh_builtins[] = {
+        "cd","exit","export","unset","set","read","shift",
+        "return","break","continue",":","true","false",".","source","exec","env",
+        "command","umask","type","caps","sandbox","grant","admin","deadmin","help",0 };
+
 static int
 is_builtin_name(const char *n)
 {
-    static const char *b[] = { "cd","exit","export","unset","set","read","shift",
-        "return","break","continue",":","true","false",".","source","exec","env",
-        "command","umask","type","caps","sandbox","grant","admin","deadmin","help",0 };
-    for (int i=0;b[i];i++) if(!strcmp(n,b[i])) return 1;
+    for (int i=0;sh_builtins[i];i++) if(!strcmp(n,sh_builtins[i])) return 1;
     return 0;
 }
 
@@ -742,11 +753,37 @@ shell_builtin(char **argv, int argc)
         g_last_exit=0; return 1;
     }
     if (!strcmp(c,"cd")) {
-        const char *path = argv[1] ? argv[1] : env_get("HOME"); if(!path)path="/";
-        if (chdir(path)!=0){ perror(path); g_last_exit=1; } else g_last_exit=0;
+        int arg = argc > 1 && !strcmp(argv[1], "--") ? 2 : 1;
+        int back = argc > arg && !strcmp(argv[arg], "-");
+        const char *var = back ? "OLDPWD" : "HOME";
+        const char *path = back || argc == arg ? env_get(var) : argv[arg];
+        char old[256], cwd[256];
+        g_last_exit = 1;
+        if (argc > arg + 1) {
+            fputs("cd: too many arguments\n", stderr);
+        } else if (!path || !*path) {
+            if (back || argc == arg) fprintf(stderr, "cd: %s not set\n", var);
+            else fputs("cd: empty directory name\n", stderr);
+        } else {
+            int have_old = getcwd(old, sizeof(old)) != NULL;
+            if (chdir(path) < 0) {
+                fprintf(stderr, "cd: %s: %s\n", path, strerror(errno));
+                return 1;
+            }
+            if (have_old) env_set("OLDPWD", old);
+            else env_unset("OLDPWD");
+            if (getcwd(cwd, sizeof(cwd))) {
+                env_set("PWD", cwd);
+                if (back) puts(cwd);
+                g_last_exit = 0;
+            } else {
+                env_unset("PWD");
+                perror("cd: getcwd");
+            }
+        }
         return 1;
     }
-    if (!strcmp(c,"exit")) { hist_save(); exit(argv[1]?atoi(argv[1]):g_last_exit); }
+    if (!strcmp(c,"exit")) exit(sh_exit_status(argv[1]?atoi(argv[1]):g_last_exit));
     if (!strcmp(c,".") || !strcmp(c,"source")) {
         if (argv[1]) run_script(argv[1], &argv[2], argc-2>0?argc-2:0);
         else { fprintf(stderr,"source: filename required\n"); g_last_exit=1; }
@@ -801,6 +838,9 @@ shell_builtin(char **argv, int argc)
     if (!strcmp(c,"env"))  { env_print_all(); g_last_exit=0; return 1; }
     if (!strcmp(c,"help")) {
         puts("stsh: POSIX-ish shell (if/for/while/case, functions, globbing)");
+        puts("cd [directory] goes home by default. cd - swaps directories.");
+        puts("Tab completes names. Ctrl-R searches history. Ctrl-G cancels search.");
+        puts("Ctrl-A/E move to start/end. Alt-B/F move by word. Ctrl-W erases a word.");
         puts("admin command [args...]: authenticate one allowlisted /bin command");
         puts("Commands do not inherit the shell's authentication or capabilities.");
         g_last_exit=0; return 1;
@@ -1404,7 +1444,8 @@ run_program(const char *text)
     tok_t *saveT=T; int saveNT=NT;
 
     int nt = tokenize(text, toks, MAX_TOKENS, arena, sizeof arena);
-    if (nt < 0) { fprintf(stderr,"stsh: program too large\n"); g_last_exit=2; }
+    if (nt == LEX_NEEDS_BODY) { fprintf(stderr,"stsh: incomplete heredoc\n"); g_last_exit=2; }
+    else if (nt < 0) { fprintf(stderr,"stsh: program too large\n"); g_last_exit=2; }
     else {
         T = toks; NT = nt;
         int i=0;
@@ -1443,36 +1484,35 @@ run_script(const char *path, char **argv_from, int argc_from)
 
 /*
  * sh_incomplete — interactive continuation check: return 1 if buf has an open
- * construct (unbalanced if/for/while/until/case, {, (, quote, or trailing \).
+ * construct (heredoc, if/for/while/until/case, quote, or trailing \).
  */
 int
 sh_incomplete(const char *buf)
 {
-    int depth=0; int sq=0,dq=0; const char *p=buf; char last=0;
-    while (*p) {
-        char c=*p;
-        if (sq){ if(c=='\'')sq=0; p++; continue; }
-        if (dq){ if(c=='"')dq=0; else if(c=='\\'&&p[1])p++; p++; continue; }
-        if (c=='\''){ sq=1; p++; continue; }
-        if (c=='"'){ dq=1; p++; continue; }
-        if (c=='\\' && p[1]=='\n'){ return 1; }
-        p++;
-    }
-    if (sq||dq) return 1;
-    /* trailing backslash */
-    { const char *e=buf+strlen(buf); if(e>buf && e[-1]=='\\') return 1; }
-    /* reserved-word depth (word-boundary scan) */
-    const char *q=buf;
-    while (*q) {
-        while (*q==' '||*q=='\t'||*q=='\n'||*q==';') q++;
-        if (!*q) break;
-        const char *s=q; while (*q && *q!=' '&&*q!='\t'&&*q!='\n'&&*q!=';') q++;
-        int len=(int)(q-s);
-        #define KW(w) (len==(int)strlen(w) && !strncmp(s,w,len))
-        if (KW("if")||KW("for")||KW("while")||KW("until")||KW("case")) depth++;
-        else if (KW("fi")||KW("done")||KW("esac")) { if(depth>0)depth--; }
-        #undef KW
-        (void)last;
+    /* Use exactly the execution lexer's delimiters, ordering and tab
+     * stripping. Quotes and keywords inside a literal body aren't syntax. */
+    tok_t tokens[MAX_TOKENS];
+    char arena[LEX_ARENA*4];
+    int n = tokenize(buf,tokens,MAX_TOKENS,arena,sizeof arena);
+    if (n < 0) return n == LEX_NEEDS_BODY;
+    int depth = 0;
+    for (int i=0; i<n; i++) {
+        if (tokens[i].type == T_DLESS) { i++; continue; }
+        if (tokens[i].type != T_WORD) continue;
+        const char *s = tokens[i].text;
+        char quote = 0;
+        for (const char *p=s; *p; p++) {
+            if (*p=='\\' && quote!='\'') {
+                if (!p[1] || (p[1]=='\n' && !p[2] && i==n-1)) return 1;
+                p++;
+            } else if (quote) {
+                if (*p==quote) quote=0;
+            } else if (*p=='\'' || *p=='"') quote=*p;
+        }
+        if (quote) return 1;
+        if (!strcmp(s,"if") || !strcmp(s,"for") || !strcmp(s,"while") ||
+            !strcmp(s,"until") || !strcmp(s,"case")) depth++;
+        else if (depth && (!strcmp(s,"fi") || !strcmp(s,"done") || !strcmp(s,"esac"))) depth--;
     }
     return depth>0;
 }

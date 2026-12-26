@@ -1,0 +1,1732 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -26,12 +26,30 @@
+ toolkit/include/glyph.h:
+ 	sh tools/fetch-glyph.sh $(GLYPH_VERSION) toolkit
+ 
+-component.elf: $(SRCS) toolkit/include/glyph.h
++component.elf: $(SRCS) $(wildcard src/*.h toolkit/include/*.h toolkit/lib/*.a) toolkit/include/glyph.h
+ 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -laudio -lauth -lglyph
+ 
+ package: component.elf
+ 	sh tools/pack.sh
+ 
++GLYPH_SRC ?= ../glyph
++TEST_FONT ?= ../lumen/assets/LoricaSans-Regular.ttf
++ifeq ($(shell uname -s),Darwin)
++TEST_LDFLAGS = -Wl,-dead_strip
++else
++TEST_LDFLAGS = -Wl,--gc-sections
++endif
++.PHONY: test
++test:
++	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
++	  g="$(GLYPH_SRC)/lib/glyph"; \
++	  $(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined \
++	    -ffunction-sections -fdata-sections -fno-sanitize-recover=all -Isrc -I"$$g" \
++	    tests/monitor.c src/monitor.c src/view.c "$$g/controls.c" "$$g/layout.c" \
++	    "$$g/draw.c" "$$g/font.c" "$$g/theme.c" "$$g/file_dialog.c" "$$g/document.c" \
++	    -lm $(TEST_LDFLAGS) -o "$$tmp/test"; \
++	  "$$tmp/test" "$(TEST_FONT)"
++
+ clean:
+ 	rm -f component.elf *.hpkg *.hpkg.sig
+ 	rm -rf toolkit
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -3,8 +3,8 @@
+ The system monitor for **LoricaOS**, a capability-based, no-ambient-authority
+ x86-64 operating system built on the from-scratch
+ [Aegis](https://github.com/LoricaOS/Aegis) kernel. sysmon is a live task and
+-resource monitor: a memory bar, an uptime/process-count line, and a sortable
+-process table with a kill action. It is a standalone client of the
++resource monitor with searchable process and service views, memory and task
++history, and uptime. It is a standalone client of the
+ [lumen](https://github.com/LoricaOS/lumen) compositor, distributed as a
+ [herald](https://github.com/LoricaOS/LoricaOS) system package and installed into
+ the `/apps` bundle tree.
+@@ -12,7 +12,7 @@
+ ## Where sysmon fits
+ 
+ LoricaOS is decomposed into independent repositories. sysmon is a leaf: a GUI
+-application that talks only to the compositor and reads `/proc`.
++application that reads `/proc` and the snapshot published by Vigil.
+ 
+ | Repo | Role |
+ |------|------|
+@@ -27,57 +27,49 @@
+ 
+ ## What it does
+ 
+-`main()` (`src/main.c`) connects to lumen, creates a window titled "System
+-Monitor", and runs a 1000 ms-timeout event loop that re-scans `/proc` each tick
+-(or on demand when input arrives). It requires **no new kernel support** — every
+-metric comes from reading `/proc`:
++The window adapts to the display, including compact and tiled layouts.
++Samples run on a monotonic one-second deadline. The two traces show up to
++60 actual samples, each scaled to its own observed peak. Pausing stops
++sampling; refresh reads current values without inserting a history point.
+ 
+-- **Memory bar.** `/proc/meminfo` `MemTotal` / `MemFree` drive a used-memory bar,
+-  colored green / yellow / red at 70% / 90%, labelled `used / total MB (pct%)`.
+-- **Uptime + count.** `CLOCK_MONOTONIC` is shown as `up Xh Ym Zs`, alongside the
+-  process count.
+-- **Process table.** `readdir("/proc")` collects the all-digit entries as pids,
+-  and each `/proc/<pid>/status` yields `Name` / `State` / `VmSize`. The table is
+-  sorted by `VmSize` descending (pid ascending on ties).
+-- **The size column** reports `VmSize` (the sum of VMA lengths, in kB), labelled
+-  `MEM(KB)`. Aegis procfs does not yet expose `VmRSS` — there is no resident-set
+-  accounting — so sysmon mirrors exactly what `ps` reads.
+-- **Input.** Arrow keys (raw or Lumen's synthetic `0xF1`/`0xF2`) move the
+-  selection, a left click selects a row, the wheel and a scrollbar scroll the
+-  list, and `k` sends `SIGTERM` to the selected pid. pid 0 and pid 1 (init) are
+-  guarded against signalling. The selected process is tracked by pid across a
+-  re-sort.
+-- **Window sizing.** 720×560, clamped to the framebuffer reported via `LUMEN_FB_W`
+-  / `LUMEN_FB_H`. The process table is capped at 256 entries (truncation is
+-  logged to stderr).
+-
+-## Status
+-
+-sysmon is **early-stage** and intentionally minimal: a roughly 1 Hz `/proc`
+-reader with a memory bar, a `VmSize`-sorted table, and a `SIGTERM` kill. It is
+-expected to grow — for example per-process CPU accounting, resident-set memory
+-once the kernel exposes `VmRSS`, richer system-wide metrics, and additional
+-signal/priority actions — as the kernel's introspection surface expands. The
+-current build is deliberately scoped to what `/proc` already provides, so it
+-needs no new kernel support to ship.
++- Memory used is `MemTotal - MemFree` from `/proc/meminfo`. The process
++  table labels `VmSize` as **virtual size**, not physical memory. Aegis
++  does not expose usable CPU utilization or resident memory counters here.
++- Processes shows up to 256 visible `/proc/<pid>/status` records. Sort by
++  name, PID, state or virtual size. A partial scan is marked explicitly.
++- Services shows the supervisor's `/run/vigil.status` snapshot, also used
++  by `vigictl status`. Failed, exhausted and retrying services come first.
++  Last failure is historical: a restarted service may be running again.
++  This view is read-only. An older Vigil without the snapshot shows
++  “Service status unavailable”, not a clean bill of health.
++- Use `1` / `2` for Processes / Services, `Ctrl+F` for search, arrows for
++  selection, Space to pause, `R` to refresh, `Ctrl+C` to copy details,
++  and Escape to cancel, clear a search or close. `K` asks before requesting
++  termination. The dialog defaults to Cancel. The app rechecks the PID,
++  name, parent and user before requesting SIGTERM; success is a request,
++  not proof of exit. It does not escalate to forced termination.
+ 
+ ## Capabilities
+ 
+ LoricaOS has **no ambient authority**: a process can do nothing except through
+ capabilities granted by kernel policy at exec time. sysmon's policy
+-(`pkg/etc/aegis/caps.d/sysmon`, installed to `/etc/aegis/caps.d/sysmon`) is the
+-baseline service profile:
++(`pkg/etc/aegis/caps.d/sysmon`, installed to `/etc/aegis/caps.d/sysmon`) is:
+ 
+ ```
+-service
++service PROC_READ
+ ```
+ 
+-It needs nothing beyond `service`: it reads `/proc` and connects to the
+-compositor over the Lumen socket. Sending `SIGTERM` to a selected process uses
+-the ordinary `kill` path within that profile. It holds no `AUTH`, `SETUID`,
+-`FB`, or network capability.
++The original baseline profile exposed only the monitor itself. `PROC_READ`
++permits inspection of other processes and also permits signaling on Aegis.
++The UI limits termination to same-user targets, excluding itself, its parent,
++PID 1 and direct children of PID 1. The package adds no power, networking or
++administrative capability.
+ 
+ ## Building
++
++For the v2 preview stage the matching development Glyph SDK under `toolkit/`
++first. The old published SDK lacks the new APIs. Run `make test` with sibling
++Glyph and Lumen sources (or set `GLYPH_SRC` and `TEST_FONT`) for host checks.
+ 
+ sysmon builds with a musl cross-compiler against the prebuilt glyph toolkit. The
+ `Makefile` fetches a pinned toolkit artifact, compiles `src/*.c` against it, and
+@@ -113,7 +105,7 @@
+ manifest                          id=lumen-sysmon, class=system, depends=lumen
+ apps/sysmon/sysmon                the system monitor binary (stripped)
+ apps/sysmon/app.ini               the Lumen app-bundle manifest (name=System Monitor, exec=sysmon)
+-etc/aegis/caps.d/sysmon           its capability policy (service)
++etc/aegis/caps.d/sysmon           its capability policy (service PROC_READ)
+ ```
+ 
+ ## Repository layout
+@@ -124,7 +116,9 @@
+ ├── VERSION           this component's version
+ ├── GLYPH_VERSION     pinned glyph toolkit artifact version
+ ├── src/
+-│   └── main.c        /proc scan, memory bar, process table, kill, event loop
++│   ├── main.c        input, selection, process actions and event loop
++│   ├── monitor.c     procfs and service sampling
++│   └── view.c        adaptive Glyph layout and traces
+ ├── pkg/              install-tree skeleton shipped verbatim
+ │   ├── apps/sysmon/app.ini      the /apps bundle manifest
+ │   └── etc/aegis/caps.d/sysmon  the capability policy
+diff --git a/pkg/etc/aegis/caps.d/sysmon b/pkg/etc/aegis/caps.d/sysmon
+--- a/pkg/etc/aegis/caps.d/sysmon
++++ b/pkg/etc/aegis/caps.d/sysmon
+@@ -1 +1 @@
+-service
++service PROC_READ
+diff --git a/src/app.h b/src/app.h
+new file mode 100644
+--- /dev/null
++++ b/src/app.h
+@@ -0,0 +1,27 @@
++#ifndef SYSMON_APP_H
++#define SYSMON_APP_H
++#include "monitor.h"
++#include <file_dialog.h>
++
++enum { WIDTH = 860, HEIGHT = 600 };
++enum { PROCESSES = 1, SERVICES, FIND, CLEAR, PAUSE, REFRESH, END, COPY, CLOSE,
++       NAME, PID, STATE, SIZE, PREVIOUS, NEXT, ROW = 32 };
++typedef struct {
++    monitor_t data;
++    lumen_window_t *win;
++    surface_t surface;
++    glyph_ui_t ui;
++    glyph_file_dialog_t dialog;
++    task_t target;
++    int page, sort, reverse, first, rows, selected, count, index[MAX_TASKS];
++    int dirty, done, paused, confirming;
++    char query[48], message[128];
++    long long until;
++} monitor_app_t;
++extern monitor_app_t app;
++static inline task_t *task(int i) { return &app.data.tasks[app.index[i]]; }
++static inline service_t *service(int i) { return &app.data.services[app.index[i]]; }
++int can_end(const task_t *t);
++void reveal(void);
++void render(void);
++#endif
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,604 +1,358 @@
+-/* user/bin/sysmon/main.c — Aegis System Monitor (external Lumen client)
+- *
+- * A standalone task/resource monitor speaking the Lumen external window
+- * protocol (same pattern as calculator / settings / terminal). It reads
+- * /proc directly — no new kernel support:
+- *
+- *   - /proc/meminfo            MemTotal / MemFree / MemAvailable  (a bar)
+- *   - CLOCK_MONOTONIC          uptime "up Xh Ym Zs"
+- *   - readdir("/proc")         the all-digit entries are pids
+- *   - /proc/<pid>/status       Name / State / VmSize  (the table)
+- *
+- * NOTE on the size column: Aegis procfs exposes VmSize (sum of VMA lengths
+- * in kB) but NOT VmRSS — there is no resident-set accounting yet. ps reads
+- * VmSize, so this tool mirrors that and labels the column MEM(KB). The list
+- * is sorted by VmSize descending (PID ascending on ties / no size).
+- *
+- * Refresh is ~1 Hz: lumen_wait_event with a 1000 ms timeout re-scans /proc
+- * on timeout; any input also forces a re-render. Selection moves with the
+- * arrow keys (raw or Lumen's synthetic 0xF1/0xF2), a left click selects a
+- * row, the wheel and scrollbar scroll the list, and 'k' sends SIGTERM to
+- * the selected pid (pid 0/1 are guarded).
+- */
+ #define _GNU_SOURCE
++#include "app.h"
++#include <apps.h>
++#include <font.h>
++#include <signal.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+-#include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+-#include <signal.h>
+-#include <stdint.h>
+-#include <ctype.h>
+-#include <dirent.h>
+-#include <time.h>
+-
+-#include <glyph.h>
+-#include <lumen_client.h>
+-#include "font.h"
+-
+-/* ── Layout ───────────────────────────────────────────────────────────── */
+-
+-#define WIN_W 720
+-#define WIN_H 560
+-
+-#define PAD        14
+-/* Window/base fill: the themed surface, so the app follows the light/dark
+- * switch instead of staying pinned to a private near-black that exists in
+- * neither palette. Selections stay opaque on glass. */
+-#define BG_COLOR   glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY)
+-
+-/* Memory bar */
+-#define BAR_X      PAD
+-#define BAR_Y      40
+-#define BAR_W      (WIN_W - 2 * PAD)
+-#define BAR_H      28
+-
+-/* Process table */
+-#define TBL_X      PAD
+-#define TBL_Y      150
+-#define TBL_W      (WIN_W - 2 * PAD)
+-#define ROW_H      22
+-#define HDR_H      24
+-#define SCROLLBAR_W 10
+-
+-/* Column x-offsets within the table (pixels from TBL_X) */
+-#define COL_PID    0
+-#define COL_NAME   70
+-#define COL_STATE  340
+-#define COL_MEM    430
+-
+-/* Synthetic / raw key codes */
+-#define KEY_ESC      '\x1b'
+-#define KEY_UP_SYN   0xF1
+-#define KEY_DOWN_SYN 0xF2
+-#define KEY_UP_RAW   0x11   /* fallback raw arrow codes some paths use */
+-#define KEY_DOWN_RAW 0x12
+-
+-#define MAX_PROCS 256
+-
+-/* ── Process record ───────────────────────────────────────────────────── */
+-
+-typedef struct {
+-    int  pid;
+-    char state;
+-    long vsz_kb;
+-    char name[48];
+-} proc_row_t;
+-
+-/* ── State ────────────────────────────────────────────────────────────── */
+-
+-typedef struct {
+-    int             lfd;
+-    lumen_window_t *lwin;
+-    surface_t       surf;
+-    int             fb_w, fb_h;
+-    int             dirty;
+-    int             done;
+-
+-    proc_row_t      procs[MAX_PROCS];
+-    int             nprocs;
+-    int             truncated;
+-
+-    long            mem_total_kb;
+-    long            mem_used_kb;
+-
+-    int             sel;        /* selected row index, -1 = none */
+-    int             scroll;     /* first visible row index */
+-    int             rows_vis;   /* rows that fit in the table viewport */
+-} sysmon_state_t;
+-
+-static sysmon_state_t g_st;
+-static volatile sig_atomic_t s_term;
+-static void sigterm_handler(int s) { (void)s; s_term = 1; }
+-
+-/* ── /proc parsing (mirrors ps/free) ──────────────────────────────────── */
+-
+-/* Find a "Key:\tvalue" field in an already-read status buffer. */
+-static const char *status_field(const char *buf, const char *key)
+-{
+-    const char *p = buf;
+-    size_t klen = strlen(key);
+-    while (p && *p) {
+-        if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
+-            p += klen + 1;
+-            while (*p == ' ' || *p == '\t') p++;
+-            return p;
+-        }
+-        p = strchr(p, '\n');
+-        if (p) p++;
+-    }
+-    return NULL;
+-}
+-
+-static int read_proc(int pid, proc_row_t *out)
+-{
+-    char path[64], buf[1024];
+-    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+-    FILE *f = fopen(path, "r");
+-    if (!f) return -1;
+-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+-    fclose(f);
+-    buf[n] = '\0';
+-
+-    memset(out, 0, sizeof(*out));
+-    out->pid = pid;
+-    out->state = '?';
+-
+-    const char *v;
+-    if ((v = status_field(buf, "Name"))) {
+-        size_t i = 0;
+-        while (v[i] && v[i] != '\n' && i < sizeof(out->name) - 1) {
+-            out->name[i] = v[i];
+-            i++;
+-        }
+-        out->name[i] = '\0';
+-    }
+-    if (!out->name[0])
+-        snprintf(out->name, sizeof(out->name), "?");
+-    if ((v = status_field(buf, "State")))  out->state  = *v;
+-    if ((v = status_field(buf, "VmSize"))) out->vsz_kb = atol(v);
+-    return 0;
+-}
+-
+-/* Sort by VmSize descending; PID ascending on ties (or when both zero). */
+-static int cmp_proc(const void *a, const void *b)
+-{
+-    const proc_row_t *pa = (const proc_row_t *)a;
+-    const proc_row_t *pb = (const proc_row_t *)b;
+-    if (pa->vsz_kb != pb->vsz_kb)
+-        return (pb->vsz_kb > pa->vsz_kb) ? 1 : -1;
+-    return pa->pid - pb->pid;
+-}
+-
+-static void scan_procs(void)
+-{
+-    int sel_pid = (g_st.sel >= 0 && g_st.sel < g_st.nprocs)
+-                  ? g_st.procs[g_st.sel].pid : -1;
+-
+-    g_st.nprocs = 0;
+-    g_st.truncated = 0;
+-
+-    DIR *d = opendir("/proc");
+-    if (d) {
+-        struct dirent *de;
+-        while ((de = readdir(d)) != NULL) {
+-            if (!isdigit((unsigned char)de->d_name[0]))
+-                continue;
+-            /* all-digit check */
+-            int ok = 1;
+-            for (const char *c = de->d_name; *c; c++) {
+-                if (!isdigit((unsigned char)*c)) { ok = 0; break; }
+-            }
+-            if (!ok) continue;
+-            int pid = atoi(de->d_name);
+-            if (pid <= 0) continue;
+-            if (g_st.nprocs >= MAX_PROCS) { g_st.truncated = 1; break; }
+-            if (read_proc(pid, &g_st.procs[g_st.nprocs]) == 0)
+-                g_st.nprocs++;
+-        }
+-        closedir(d);
+-    }
+-    if (g_st.truncated)
+-        dprintf(2, "[SYSMON] process table truncated at %d\n", MAX_PROCS);
+-
+-    qsort(g_st.procs, (size_t)g_st.nprocs, sizeof(proc_row_t), cmp_proc);
+-
+-    /* Keep the same process selected across a re-sort, if it survives. */
+-    g_st.sel = -1;
+-    if (sel_pid >= 0) {
+-        for (int i = 0; i < g_st.nprocs; i++) {
+-            if (g_st.procs[i].pid == sel_pid) { g_st.sel = i; break; }
+-        }
+-    }
+-}
+-
+-static void scan_meminfo(void)
+-{
+-    char buf[512];
+-    g_st.mem_total_kb = 0;
+-    g_st.mem_used_kb = 0;
+-
+-    FILE *f = fopen("/proc/meminfo", "r");
+-    if (!f) return;
+-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+-    fclose(f);
+-    buf[n] = '\0';
+-
+-    const char *p;
+-    long total = -1, freek = -1;
+-    if ((p = status_field(buf, "MemTotal"))) total = atol(p);
+-    if ((p = status_field(buf, "MemFree")))  freek = atol(p);
+-    if (total < 0) total = 0;
+-    if (freek < 0) freek = 0;
+-    g_st.mem_total_kb = total;
+-    g_st.mem_used_kb = (total > freek) ? (total - freek) : 0;
+-}
+-
+-/* ── Drawing ──────────────────────────────────────────────────────────── */
+-
+-static int text_w(const char *s)
+-{
+-    return glyph_text_width(s);
+-}
+-
+-static void clamp_scroll(void)
+-{
+-    int max_scroll = g_st.nprocs - g_st.rows_vis;
+-    if (max_scroll < 0) max_scroll = 0;
+-    if (g_st.scroll > max_scroll) g_st.scroll = max_scroll;
+-    if (g_st.scroll < 0) g_st.scroll = 0;
+-}
+-
+-/* Keep the selected row visible. */
+-static void scroll_to_sel(void)
+-{
+-    if (g_st.sel < 0) return;
+-    if (g_st.sel < g_st.scroll)
+-        g_st.scroll = g_st.sel;
+-    else if (g_st.sel >= g_st.scroll + g_st.rows_vis)
+-        g_st.scroll = g_st.sel - g_st.rows_vis + 1;
+-    clamp_scroll();
+-}
+-
+-static void render(void)
+-{
+-    if (!g_st.dirty) return;
+-    g_st.dirty = 0;
+-    surface_t *s = &g_st.surf;
+-
+-    draw_fill_rect(s, 0, 0, g_st.fb_w, g_st.fb_h, BG_COLOR);
+-
+-    /* ── Title ─────────────────────────────────────────────────────── */
+-    draw_text_ui(s, PAD, 10, "System Monitor", C_WIN);
+-
+-    /* ── Memory bar ────────────────────────────────────────────────── */
+-    char memlbl[96];
+-    long total_mb = g_st.mem_total_kb / 1024;
+-    long used_mb = g_st.mem_used_kb / 1024;
+-    int pct = (g_st.mem_total_kb > 0)
+-              ? (int)((g_st.mem_used_kb * 100) / g_st.mem_total_kb) : 0;
+-    snprintf(memlbl, sizeof(memlbl), "Memory: %ld / %ld MB (%d%%)",
+-             used_mb, total_mb, pct);
+-    draw_text_ui(s, BAR_X, BAR_Y - 20, memlbl, C_TEXT);
+-
+-    draw_fill_rect(s, BAR_X, BAR_Y, BAR_W, BAR_H, C_INPUT_BG);
+-    int fill = (g_st.mem_total_kb > 0)
+-               ? (int)(((long)BAR_W * g_st.mem_used_kb) / g_st.mem_total_kb)
+-               : 0;
+-    if (fill < 0) fill = 0;
+-    if (fill > BAR_W) fill = BAR_W;
+-    uint32_t bar_col = (pct >= 90) ? C_RED
+-                     : (pct >= 70) ? C_YELLOW : C_GREEN;
+-    if (fill > 0)
+-        draw_fill_rect(s, BAR_X, BAR_Y, fill, BAR_H, bar_col);
+-    draw_rect(s, BAR_X, BAR_Y, BAR_W, BAR_H, C_BORDER);
+-
+-    /* ── Uptime + process count ────────────────────────────────────── */
++
++monitor_app_t app;
++static volatile sig_atomic_t stopped;
++static void stop(int sig) { (void)sig; stopped = 1; }
++static glyph_ui_t *const ui = &app.ui;
++static monitor_t *const data = &app.data;
++
++static long long millis(void)
++{
+     struct timespec ts;
+-    long up = 0;
+-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+-        up = ts.tv_sec;
+-    long uh = up / 3600;
+-    long um = (up % 3600) / 60;
+-    long us = up % 60;
+-    char info[128];
+-    snprintf(info, sizeof(info), "up %ldh %ldm %lds      Processes: %d",
+-             uh, um, us, g_st.nprocs);
+-    draw_text_ui(s, PAD, BAR_Y + BAR_H + 14, info, glyph_glass_muted());
+-
+-    /* ── Process table header ──────────────────────────────────────── */
+-    int hx = TBL_X;
+-    int hy = TBL_Y;
+-    draw_fill_rect(s, TBL_X, hy, TBL_W, HDR_H, glyph_glass(C_WIN_BG, GLYPH_GLASS_CARD));
+-    draw_text_ui(s, hx + COL_PID,   hy + 3, "PID",     glyph_glass_muted());
+-    draw_text_ui(s, hx + COL_NAME,  hy + 3, "NAME",    glyph_glass_muted());
+-    draw_text_ui(s, hx + COL_STATE, hy + 3, "STATE",   glyph_glass_muted());
+-    draw_text_ui(s, hx + COL_MEM,   hy + 3, "MEM(KB)", glyph_glass_muted());
+-
+-    /* ── Rows ──────────────────────────────────────────────────────── */
+-    int list_y = TBL_Y + HDR_H;
+-    int list_h = g_st.fb_h - list_y - PAD;
+-    g_st.rows_vis = list_h / ROW_H;
+-    if (g_st.rows_vis < 1) g_st.rows_vis = 1;
+-    clamp_scroll();
+-
+-    int has_bar = (g_st.nprocs > g_st.rows_vis);
+-    int row_w = TBL_W - (has_bar ? SCROLLBAR_W + 2 : 0);
+-
+-    for (int i = 0; i < g_st.rows_vis; i++) {
+-        int idx = g_st.scroll + i;
+-        if (idx >= g_st.nprocs) break;
+-        proc_row_t *pr = &g_st.procs[idx];
+-        int ry = list_y + i * ROW_H;
+-
+-        uint32_t rowbg = (idx == g_st.sel) ? C_SEL_BG
+-                       : (idx & 1) ? glyph_glass(C_INPUT_BG, GLYPH_GLASS_BODY) : BG_COLOR;
+-        draw_fill_rect(s, TBL_X, ry, row_w, ROW_H, rowbg);
+-
+-        /* Selected row is accent-filled (C_SEL_BG); its text must use the
+-         * on-accent token to stay legible under a light accent. */
+-        uint32_t fg = (idx == g_st.sel) ? THEME_TEXT_ON_ACCENT : C_TEXT;
+-
+-        char cell[64];
+-        snprintf(cell, sizeof(cell), "%d", pr->pid);
+-        draw_text_ui(s, TBL_X + COL_PID, ry + 2, cell, fg);
+-
+-        /* Truncate the name to its column width. */
+-        char nm[48];
+-        snprintf(nm, sizeof(nm), "%s", pr->name);
+-        int maxnw = COL_STATE - COL_NAME - 6;
+-        while (nm[0] && text_w(nm) > maxnw)
+-            nm[strlen(nm) - 1] = '\0';
+-        draw_text_ui(s, TBL_X + COL_NAME, ry + 2, nm, fg);
+-
+-        snprintf(cell, sizeof(cell), "%c", pr->state);
+-        draw_text_ui(s, TBL_X + COL_STATE, ry + 2, cell, fg);
+-
+-        snprintf(cell, sizeof(cell), "%ld", pr->vsz_kb);
+-        draw_text_ui(s, TBL_X + COL_MEM, ry + 2, cell, fg);
+-    }
+-
+-    /* ── Scrollbar ─────────────────────────────────────────────────── */
+-    if (has_bar) {
+-        int track_x = TBL_X + TBL_W - SCROLLBAR_W;
+-        int track_y = list_y;
+-        int track_h = g_st.rows_vis * ROW_H;
+-        draw_fill_rect(s, track_x, track_y, SCROLLBAR_W, track_h, C_INPUT_BG);
+-
+-        int thumb_h = (track_h * g_st.rows_vis) / g_st.nprocs;
+-        if (thumb_h < 16) thumb_h = 16;
+-        if (thumb_h > track_h) thumb_h = track_h;
+-        int max_scroll = g_st.nprocs - g_st.rows_vis;
+-        int thumb_y = track_y;
+-        if (max_scroll > 0)
+-            thumb_y += ((track_h - thumb_h) * g_st.scroll) / max_scroll;
+-        draw_fill_rect(s, track_x, thumb_y, SCROLLBAR_W, thumb_h, C_ACCENT);
+-    }
+-
+-    /* ── Footer hint ───────────────────────────────────────────────── */
+-    char hint[96];
+-    snprintf(hint, sizeof(hint),
+-             "k: kill selected   ^/v: select   wheel: scroll   Esc: quit");
+-    draw_text_ui(s, PAD, g_st.fb_h - 18, hint, glyph_glass_muted());
+-
+-    lumen_window_present(g_st.lwin);
+-}
+-
+-/* ── Input handling ───────────────────────────────────────────────────── */
+-
+-static void select_delta(int d)
+-{
+-    if (g_st.nprocs == 0) { g_st.sel = -1; return; }
+-    if (g_st.sel < 0)
+-        g_st.sel = (d > 0) ? 0 : g_st.nprocs - 1;
+-    else
+-        g_st.sel += d;
+-    if (g_st.sel < 0) g_st.sel = 0;
+-    if (g_st.sel >= g_st.nprocs) g_st.sel = g_st.nprocs - 1;
+-    scroll_to_sel();
+-    g_st.dirty = 1;
+-}
+-
+-static void kill_selected(void)
+-{
+-    if (g_st.sel < 0 || g_st.sel >= g_st.nprocs) return;
+-    int pid = g_st.procs[g_st.sel].pid;
+-    if (pid <= 1) {               /* never signal pid 0 or init */
+-        dprintf(2, "[SYSMON] refusing to kill pid %d\n", pid);
+-        return;
+-    }
+-    if (kill(pid, SIGTERM) == 0)
+-        dprintf(2, "[SYSMON] sent SIGTERM to pid %d\n", pid);
+-    else
+-        dprintf(2, "[SYSMON] kill pid %d failed\n", pid);
+-    /* Re-scan immediately so the row reflects the change. */
+-    scan_procs();
+-    g_st.dirty = 1;
+-}
+-
+-static void handle_key(unsigned k)
+-{
+-    switch (k) {
+-    case KEY_ESC:
+-        g_st.done = 1;
++    clock_gettime(CLOCK_MONOTONIC,&ts);
++    return ts.tv_sec*1000LL + ts.tv_nsec/1000000;
++}
++
++static void notify(const char *text)
++{
++    snprintf(app.message,sizeof(app.message),"%s",text);
++    app.until = millis()+4000;
++    app.dirty = 1;
++}
++
++static int compare(const void *a, const void *b)
++{
++    const task_t *x=a, *y=b;
++    int order;
++    switch (app.sort) {
++    case NAME: order = strcasecmp(x->name,y->name); break;
++    case STATE: order = strcmp(x->state,y->state); break;
++    case PID: order = x->pid-y->pid; break;
++    default: order = (x->virtual_kib>y->virtual_kib)-(x->virtual_kib<y->virtual_kib);
++    }
++    if (!order) return x->pid-y->pid;
++    return app.reverse ? -order : order;
++}
++
++void reveal(void)
++{
++    if (app.selected < 0 || !app.rows) return;
++    if (app.selected < app.first) app.first = app.selected;
++    if (app.selected >= app.first+app.rows) app.first = app.selected-app.rows+1;
++}
++
++/* Selection follows identity, never the position occupied one tick ago. */
++static void reload(int poll, int record)
++{
++    int processes = app.page == PROCESSES;
++    task_t old = {0};
++    char old_name[64] = "";
++    if (app.selected >= 0) {
++        if (processes) old = *task(app.selected);
++        else strcpy(old_name,service(app.selected)->name);
++    }
++    int pressed = ui->pressed;
++    int idx = app.first+pressed-ROW;
++    task_t down = {0};
++    char down_name[64] = "";
++    if (pressed >= ROW && idx < app.count) {
++        if (processes) down = *task(idx);
++        else strcpy(down_name,service(idx)->name);
++    }
++    if (poll) sample(data,record);
++    if (processes && data->count > 1)
++        qsort(data->tasks,data->count,sizeof(task_t),compare);
++    int n = processes ? data->count : data->nservices;
++    app.selected = -1;
++    app.count = 0;
++    for (int i=0;i<n;i++) {
++        const char *name = processes ? data->tasks[i].name : data->services[i].name;
++        const char *state = processes ? data->tasks[i].state : data->services[i].state;
++        char pid[24];
++        snprintf(pid,sizeof(pid),"%d",processes ? data->tasks[i].pid : data->services[i].pid);
++        if (!glyph_name_matches(name,app.query) && !glyph_name_matches(state,app.query) &&
++            !glyph_name_matches(pid,app.query)) continue;
++        if (processes ? same_task(&old,&data->tasks[i]) : !strcmp(old_name,name))
++            app.selected = app.count;
++        app.index[app.count++] = i;
++    }
++    if (app.first >= app.count) app.first = 0;
++    reveal();
++    idx = app.first+pressed-ROW;
++    if (pressed >= ROW && (idx >= app.count ||
++        (processes ? !same_task(&down,task(idx)) : strcmp(down_name,service(idx)->name))))
++        ui->pressed = 0;
++    app.dirty = 1;
++}
++
++static void page(int id)
++{
++    app.page = id;
++    ui->pressed = ui->hover = ui->focus = 0;
++    app.selected = -1;
++    app.first = 0;
++    app.query[0] = app.message[0] = 0;
++    reload(0,0);
++    dprintf(2,"[SYSMON] %s rows=%d issues=%d\n",
++            id == SERVICES ? "services" : "processes",app.count,data->issues);
++}
++
++int can_end(const task_t *t)
++{
++    /* Leave PID 1's services and the current desktop session alone. */
++    return t->pid > 1 && t->parent > 1 && t->pid != getpid() && t->pid != getppid() &&
++           t->uid == (int)getuid() && strcmp(t->state,"Zombie");
++}
++
++static void end_task(void)
++{
++    if (app.page != PROCESSES || app.selected < 0 || !can_end(task(app.selected))) return;
++    app.target = *task(app.selected);
++    char text[128];
++    snprintf(text,sizeof(text),"%s  ·  PID %d",app.target.name,app.target.pid);
++    glyph_dialog_begin(&app.dialog,GLYPH_CONFIRM,"End process?","End Process","/",text);
++    strcpy(app.dialog.error,"Unsaved work may be lost.");
++    app.confirming = 1;
++    dprintf(2,"[SYSMON] confirming %s\n",text);
++}
++
++static void confirm(const lumen_event_t *ev)
++{
++    int choice = glyph_dialog_event(&app.dialog,ev);
++    app.dirty = 1;
++    if (choice == GLYPH_WAITING) return;
++    app.confirming = 0;
++    ui->pressed = ui->hover = 0;
++    if (choice == GLYPH_ACCEPTED) {
++        task_t now;
++        if (!read_task(app.target.pid,&now) || !same_task(&app.target,&now) || !can_end(&now))
++            notify("Process changed or exited. No signal sent.");
++        else if (kill(now.pid,SIGTERM)) notify("Termination request failed.");
++        else {
++            notify("Termination requested.");
++            dprintf(2,"[SYSMON] requested termination pid=%d\n",now.pid);
++        }
++        reload(1,0);
++    } else dprintf(2,"[SYSMON] cancelled\n");
++}
++
++static void copy_row(void)
++{
++    if (app.selected < 0) return;
++    char text[384];
++    if (app.page == SERVICES) {
++        const service_t *s = service(app.selected);
++        snprintf(text,sizeof(text),"%s: %s · PID %d · %d restarts · Last failure: %s",
++                 s->name,s->state,s->pid,s->restarts,*s->failure ? s->failure : "None recorded");
++    } else {
++        const task_t *t = task(app.selected);
++        snprintf(text,sizeof(text),"%s: %s · PID %d · Parent %d · UID %d",
++                 t->name,t->state,t->pid,t->parent,t->uid);
++        if (t->virtual_kib >= 0) {
++            size_t len = strlen(text);
++            snprintf(text+len,sizeof(text)-len," · Virtual: %lld KiB",t->virtual_kib);
++        }
++    }
++    if (lumen_copy(app.win,LUMEN_CLIP_TEXT,text)) notify("Copy failed.");
++    else {
++        notify("Details copied.");
++        dprintf(2,"[SYSMON] copied %s\n", app.page == SERVICES ? "service" : "process");
++    }
++}
++
++static void move(int by)
++{
++    if (!app.count) return;
++    int i = app.selected < 0 ? (by > 0 ? app.first : app.count-1) : app.selected+by;
++    app.selected = i < 0 ? 0 : i >= app.count ? app.count-1 : i;
++    reveal();
++    app.message[0] = 0;
++    ui->focus = ui->pressed = 0;
++    app.dirty = 1;
++}
++
++static void scroll(int by)
++{
++    int last = app.count-app.rows;
++    app.first += by;
++    if (app.first > last) app.first = last;
++    if (app.first < 0) app.first = 0;
++    if (app.selected < app.first || app.selected >= app.first+app.rows) app.selected = -1;
++    ui->pressed = 0;
++    app.dirty = 1;
++}
++
++static void activate(int id)
++{
++    app.dirty = 1;
++    app.message[0] = 0;
++    switch (id) {
++    case CLOSE: app.done = 1; break;
++    case PROCESSES: case SERVICES: page(id); break;
++    case FIND: ui->focus = FIND; break;
++    case CLEAR:
++        ui->focus = app.first = 0;
++        app.query[0] = 0;
++        reload(0,0);
+         break;
+-    case KEY_UP_SYN:
+-    case KEY_UP_RAW:
+-        select_delta(-1);
++    case PAUSE:
++        app.paused = !app.paused;
++        if (!app.paused) reload(1,0);
++        dprintf(2,"[SYSMON] %s\n",app.paused ? "paused" : "resumed");
+         break;
+-    case KEY_DOWN_SYN:
+-    case KEY_DOWN_RAW:
+-        select_delta(1);
+-        break;
+-    case 'k':
+-    case 'K':
+-        kill_selected();
++    case REFRESH: reload(1,0); notify("Updated."); break;
++    case PREVIOUS: case NEXT: scroll(id == NEXT ? app.rows : -app.rows); break;
++    case COPY: copy_row(); break;
++    case END: end_task(); break;
++    case NAME: case PID: case STATE: case SIZE:
++        if (app.page == PROCESSES) {
++            app.reverse = app.sort == id ? !app.reverse : id == SIZE;
++            app.sort = id;
++            app.first = 0;
++            reload(0,0);
++        }
+         break;
+     default:
+-        break;
+-    }
+-}
+-
+-/* Left click: select the row under (x,y); empty space clears selection. */
+-static void handle_click(int x, int y)
+-{
+-    int list_y = TBL_Y + HDR_H;
+-    if (x < TBL_X || x >= TBL_X + TBL_W) return;
+-    if (y < list_y) return;
+-    int row = (y - list_y) / ROW_H;
+-    int idx = g_st.scroll + row;
+-    if (row < 0 || row >= g_st.rows_vis || idx >= g_st.nprocs) return;
+-    g_st.sel = idx;
+-    g_st.dirty = 1;
+-}
+-
+-static void handle_wheel(int delta)
+-{
+-    /* scroll up moves toward earlier rows (delta > 0 = up) */
+-    g_st.scroll -= delta;
+-    clamp_scroll();
+-    g_st.dirty = 1;
+-}
+-
+-/* ── Top-bar menu ─────────────────────────────────────────────────────── */
+-
+-enum {
+-    CMD_CLOSE = 1,   /* File > Close    -> quit */
+-    CMD_REFRESH,     /* View > Refresh  -> re-scan /proc + meminfo */
+-    CMD_KILL,        /* Process > End Process -> SIGTERM selected pid */
+-};
+-
+-static void publish_menu(void)
++        if (id >= ROW && app.first+id-ROW < app.count) {
++            app.selected = app.first+id-ROW;
++            ui->focus = 0;
++        }
++    }
++}
++
++static void key(unsigned k)
++{
++    ui->hover = ui->pressed = 0;
++    app.dirty = 1;
++    if (k == 27) { activate(*app.query || ui->focus == FIND ? CLEAR : CLOSE); return; }
++    if (k == 6 || (k == '/' && ui->focus != FIND)) { activate(FIND); return; }
++    if (k == 0xf1 || k == 0xf2) { move(k == 0xf1 ? -1 : 1); return; }
++    if (k == '\t') { glyph_ui_cycle(ui,1); return; }
++    if (ui->focus == FIND) {
++        size_t n = strlen(app.query);
++        if (k == '\n' || k == '\r') {
++            ui->focus = 0;
++            app.selected = -1;
++            move(1);
++            dprintf(2,"[SYSMON] matches=%d\n",app.count);
++            return;
++        }
++        if (k == 21) app.query[0] = 0;
++        else if ((k == 8 || k == 127) && n) app.query[n-1] = 0;
++        else if (k >= 32 && k < 127 && n+1 < sizeof(app.query)) {
++            app.query[n] = (char)k;
++            app.query[n+1] = 0;
++        }
++        app.first = 0;
++        app.selected = -1;
++        reload(0,0);
++        return;
++    }
++    if (k == '\r' || k == '\n') activate(ui->focus);
++    else if (k == '1' || k == 0xf4) activate(PROCESSES);
++    else if (k == '2' || k == 0xf3) activate(SERVICES);
++    else if (k == ' ') activate(PAUSE);
++    else if (k == 'r') activate(REFRESH);
++    else if (k == 3) activate(COPY);
++    else if (k == 'k' || k == 'K') activate(END);
++}
++
++static void pointer(const lumen_event_t *ev)
++{
++    if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) { scroll(-ev->mouse.scroll); return; }
++    int hover = ui->hover, press = ui->pressed;
++    int id = glyph_ui_pointer(ui,ev->mouse.x,ev->mouse.y,ev->mouse.evtype,ev->mouse.buttons);
++    if (hover != ui->hover || press != ui->pressed) app.dirty = 1;
++    if (id) { ui->focus = 0; activate(id); }
++}
++
++static void menu(void)
+ {
+     lumen_set_menu_t m;
+-    glyph_menu_reset(&m, g_st.lwin->id);
+-    int file = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, file, "Close", CMD_CLOSE);
+-    int view = glyph_menu_add_col(&m, "View");
+-    glyph_menu_add_item(&m, view, "Refresh", CMD_REFRESH);
+-    int proc = glyph_menu_add_col(&m, "Process");
+-    glyph_menu_add_item(&m, proc, "End Process", CMD_KILL);
+-    lumen_window_set_menu(g_st.lwin, &m);
+-}
+-
+-static void menu_invoke(uint32_t cmd)
+-{
+-    switch (cmd) {
+-    case CMD_CLOSE:
+-        g_st.done = 1;
+-        break;
+-    case CMD_REFRESH:
+-        scan_meminfo();
+-        scan_procs();
+-        g_st.dirty = 1;
+-        break;
+-    case CMD_KILL:
+-        kill_selected();
+-        break;
+-    default:
+-        break;
+-    }
+-}
+-
+-/* ── Main ─────────────────────────────────────────────────────────────── */
+-
+-int main(int argc, char **argv)
+-{
+-    (void)argc; (void)argv;
+-
+-    /* Window size clamped to the framebuffer (Lumen exports LUMEN_FB_*). */
+-    int win_w = WIN_W, win_h = WIN_H;
+-    const char *efw = getenv("LUMEN_FB_W");
+-    const char *efh = getenv("LUMEN_FB_H");
+-    if (efw) { int v = atoi(efw); if (v > 0 && win_w > v) win_w = v; }
+-    if (efh) { int v = atoi(efh); if (v > 0 && win_h > v) win_h = v; }
+-
+-    g_st.lfd = lumen_connect_retry();
+-    if (g_st.lfd < 0) {
+-        dprintf(2, "[SYSMON] lumen_connect failed\n");
+-        return 1;
+-    }
+-
+-    g_st.lwin = lumen_window_create_ex(g_st.lfd, "System Monitor", win_w, win_h,
+-                                       LUMEN_WIN_FLAG_RESIZABLE | LUMEN_WIN_FLAG_GLASS);
+-    if (!g_st.lwin) {
+-        dprintf(2, "[SYSMON] window_create failed\n");
+-        close(g_st.lfd);
+-        return 1;
+-    }
+-    g_st.fb_w = g_st.lwin->w;
+-    g_st.fb_h = g_st.lwin->h;
+-    g_st.surf = (surface_t){
+-        .buf = (uint32_t *)g_st.lwin->backbuf,
+-        .w = g_st.fb_w, .h = g_st.fb_h, .pitch = g_st.lwin->stride,
+-    };
+-
++    glyph_menu_reset(&m,app.win->id);
++    int file = glyph_menu_add_col(&m,"File");
++    glyph_menu_add_item(&m,file,"Copy details   Ctrl+C",COPY);
++    glyph_menu_add_item(&m,file,"Close",CLOSE);
++    int view = glyph_menu_add_col(&m,"View");
++    glyph_menu_add_item(&m,view,"Processes   1",PROCESSES);
++    glyph_menu_add_item(&m,view,"Services   2",SERVICES);
++    glyph_menu_add_item(&m,view,"Find   Ctrl+F",FIND);
++    glyph_menu_add_item(&m,view,"Pause / Resume   Space",PAUSE);
++    glyph_menu_add_item(&m,view,"Refresh   R",REFRESH);
++    int proc = glyph_menu_add_col(&m,"Process");
++    glyph_menu_add_item(&m,proc,"End process…   K",END);
++    lumen_window_set_menu(app.win,&m);
++}
++
++static void geometry(void)
++{
++    lumen_window_t *w = app.win;
++    app.surface = (surface_t){w->backbuf,w->w,w->h,w->stride};
++    ui->hover = ui->pressed = 0;
++    app.dirty = 1;
++}
++
++int main(void)
++{
++    int fd = lumen_connect_retry();
++    if (fd < 0) return 1;
++    app.win = lumen_window_create_ex(fd,"System Monitor",WIDTH,HEIGHT,
++        LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS | LUMEN_WIN_FLAG_RESIZABLE);
++    if (!app.win) { close(fd); return 1; }
++    signal(SIGTERM,stop);
++    signal(SIGPIPE,SIG_IGN);
+     font_init();
+-    publish_menu();
+-
+-    struct sigaction sa;
+-    memset(&sa, 0, sizeof(sa));
+-    sa.sa_handler = sigterm_handler;
+-    sigaction(SIGTERM, &sa, NULL);
+-
+-    g_st.sel = -1;
+-    g_st.scroll = 0;
+-    scan_meminfo();
+-    scan_procs();
+-
+-    dprintf(2, "[SYSMON] connected procs=%d\n", g_st.nprocs);
+-
+-    g_st.dirty = 1;
++    geometry();
++    menu();
++    app.page = PROCESSES;
++    app.selected = -1;
++    app.sort = SIZE;
++    app.reverse = 1;
++    reload(1,1);
++    if (data->issues) page(SERVICES);
+     render();
+-
+-    while (!s_term && !g_st.done) {
++    dprintf(2,"[SYSMON] connected %dx%d tasks=%d services=%d issues=%d\n",
++            app.surface.w,app.surface.h,data->count,data->nservices,data->issues);
++    long long next = millis()+1000;
++    while (!stopped && !app.done) {
+         lumen_event_t ev;
+-        int r = lumen_wait_event(g_st.lfd, &ev, 1000);
+-        if (r < 0) break;
+-
+-        if (r == 0) {
+-            /* ~1 Hz refresh tick. */
+-            scan_meminfo();
+-            scan_procs();
+-            g_st.dirty = 1;
+-        } else if (r == 1) {
+-            if (ev.type == LUMEN_EV_THEME) {
+-                glyph_theme_load();
+-                g_st.dirty = 1;
++        long long wait = next-millis();
++        int rc = lumen_wait_event(fd,&ev,wait > 0 ? (int)wait : 0);
++        if (rc < 0) break;
++        if (rc > 0) {
++            if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
++            if (ev.type == LUMEN_EV_THEME) { glyph_theme_load(); app.dirty = 1; }
++            if (ev.type == LUMEN_EV_FOCUS) {
++                ui->pressed = ui->hover = 0;
++                app.dialog.ui.pressed = app.dialog.ui.hover = 0;
++                app.dirty = 1;
+             }
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST)
+-                break;
+-            if (ev.type == LUMEN_EV_KEY && ev.key.pressed)
+-                handle_key(ev.key.keycode);
+-            if (ev.type == LUMEN_EV_MENU_INVOKE)
+-                menu_invoke(ev.menu.command);
+-            if (ev.type == LUMEN_EV_RESIZED) {
+-                /* Compositor maximized/snapped us: fetch the new buffer and
+-                 * rebuild the draw surface to point at it, then repaint. */
+-                if (lumen_window_apply_resize(g_st.lwin, ev.resized.new_w,
+-                                              ev.resized.new_h) == 0) {
+-                    g_st.fb_w = g_st.lwin->w;
+-                    g_st.fb_h = g_st.lwin->h;
+-                    g_st.surf = (surface_t){
+-                        .buf = (uint32_t *)g_st.lwin->backbuf,
+-                        .w = g_st.fb_w, .h = g_st.fb_h,
+-                        .pitch = g_st.lwin->stride,
+-                    };
+-                    g_st.dirty = 1;
+-                }
+-            }
+-            if (ev.type == LUMEN_EV_MOUSE) {
+-                if (ev.mouse.evtype == LUMEN_MOUSE_WHEEL)
+-                    handle_wheel(ev.mouse.scroll);
+-                else if (ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
+-                         (ev.mouse.buttons & 1))
+-                    handle_click(ev.mouse.x, ev.mouse.y);
+-            }
+-        }
+-        render();
+-    }
+-
+-    lumen_window_destroy(g_st.lwin);
+-    close(g_st.lfd);
+-    dprintf(2, "[SYSMON] exit\n");
++            if (ev.type == LUMEN_EV_RESIZED &&
++                !lumen_window_apply_resize(app.win,ev.resized.new_w,ev.resized.new_h)) geometry();
++            if (app.confirming) {
++                if (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY) confirm(&ev);
++            } else if (ev.type == LUMEN_EV_MENU_INVOKE) activate(ev.menu.command);
++            else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) key(ev.key.keycode);
++            else if (ev.type == LUMEN_EV_MOUSE) pointer(&ev);
++        }
++        if (millis() >= next) {
++            if (!app.paused && !app.confirming) reload(1,1);
++            if (app.message[0] && millis() >= app.until) { app.message[0] = 0; app.dirty = 1; }
++            next = millis()+1000;
++        }
++        if (app.dirty && !app.done) render();
++    }
++    lumen_window_destroy(app.win);
++    close(fd);
++    dprintf(2,"[SYSMON] exit\n");
+     return 0;
+ }
+diff --git a/src/monitor.c b/src/monitor.c
+new file mode 100644
+--- /dev/null
++++ b/src/monitor.c
+@@ -0,0 +1,180 @@
++/* Measurements only: VmSize is virtual address space. Aegis does not
++ * expose CPU time, a usable idle counter, or resident memory per task. */
++#include "monitor.h"
++#include <dirent.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static long long number(const char *s)
++{
++    if (!s || *s < '0' || *s > '9') return -1;
++    char *end;
++    errno = 0;
++    long long n = strtoll(s,&end,10);
++    if (errno || (*end && strcmp(end," kB"))) return -1;
++    return n;
++}
++
++static int integer(const char *s)
++{
++    long long n = number(s);
++    return n > INT_MAX ? -1 : (int)n;
++}
++
++static int read_text(const char *path, char *buf, size_t cap)
++{
++    FILE *f = fopen(path,"r");
++    if (!f) return 0;
++    size_t n = fread(buf,1,cap-1,f);
++    int ok = n && !ferror(f) && n < cap-1;
++    fclose(f);
++    buf[n] = 0;
++    return ok;
++}
++
++static const char *value(const char *line)
++{
++    const char *v = strchr(line,':');
++    return v ? v+1+strspn(v+1," \t") : "";
++}
++
++int parse_task(char *buf, task_t *t)
++{
++    *t = (task_t){.uid=-1,.parent=-1,.virtual_kib=-1};
++    char *save;
++    for (char *s=strtok_r(buf,"\n",&save);s;s=strtok_r(NULL,"\n",&save)) {
++        const char *v = value(s);
++        if (!strncmp(s,"Name:",5)) snprintf(t->name,sizeof(t->name),"%s",v);
++        else if (!strncmp(s,"Pid:",4)) t->pid = integer(v);
++        else if (!strncmp(s,"PPid:",5)) t->parent = integer(v);
++        else if (!strncmp(s,"Uid:",4)) t->uid = integer(v);
++        else if (!strncmp(s,"VmSize:",7)) t->virtual_kib = number(v);
++        else if (!strncmp(s,"State:",6))
++            strcpy(t->state,*v == 'R' ? "Running" : *v == 'S' ? "Sleeping" :
++                   *v == 'Z' ? "Zombie" : *v == 'T' ? "Stopped" : "Unknown");
++    }
++    return t->pid > 0 && *t->name && *t->state;
++}
++
++int same_task(const task_t *a, const task_t *b)
++{
++    return a->pid == b->pid && a->parent == b->parent && a->uid == b->uid &&
++           !strcmp(a->name,b->name);
++}
++
++int read_task(int pid, task_t *out)
++{
++    char path[64], buf[1024];
++    snprintf(path,sizeof(path),"/proc/%d/status",pid);
++    return read_text(path,buf,sizeof(buf)) && parse_task(buf,out) && out->pid == pid;
++}
++
++static void tasks(monitor_t *m)
++{
++    DIR *d = opendir("/proc");
++    m->partial = 0;
++    m->count = 0;
++    if (!d) { m->count = -1; return; }
++    for (;;) {
++        errno = 0;
++        struct dirent *entry = readdir(d);
++        if (!entry) { if (errno) m->partial = 1; break; }
++        int pid = integer(entry->d_name);
++        if (pid < 1) continue;
++        if (m->count == MAX_TASKS) { m->partial = 1; break; }
++        if (read_task(pid,&m->tasks[m->count])) ++m->count;
++        else m->partial = 1; /* e.g. exited during enumeration */
++    }
++    closedir(d);
++}
++
++static void memory(monitor_t *m)
++{
++    char buf[1024], *save;
++    long long total = -1, available = -1;
++    m->total = m->used = -1;
++    if (!read_text("/proc/meminfo",buf,sizeof(buf))) return;
++    for (char *s=strtok_r(buf,"\n",&save);s;s=strtok_r(NULL,"\n",&save)) {
++        if (!strncmp(s,"MemTotal:",9)) total = number(value(s));
++        if (!strncmp(s,"MemFree:",8)) available = number(value(s));
++    }
++    if (total <= 0 || available < 0 || available > total) return;
++    m->total = total;
++    m->used = total-available;
++}
++
++int parse_service(char *line, service_t *s)
++{
++    /* /run/vigil.status is published by PID 1, one complete row per service. */
++    char *fields[5];
++    for (int i=0;i<5;i++) {
++        fields[i] = strsep(&line,i == 4 ? "\n" : "\t");
++        if (!fields[i] || !*fields[i]) return 0;
++    }
++    if (!line || *line || strchr(fields[4],'\t') || strlen(fields[0]) >= sizeof(s->name) ||
++        strlen(fields[1]) >= sizeof(s->state) || strlen(fields[4]) >= sizeof(s->failure)) return 0;
++    s->pid = integer(fields[2]);
++    s->restarts = integer(fields[3]);
++    if (s->pid < 0 || s->restarts < 0) return 0;
++    strcpy(s->name,fields[0]);
++    strcpy(s->state,fields[1]);
++    strcpy(s->failure,!strcmp(fields[4],"-") ? "" : fields[4]);
++    return 1;
++}
++
++int service_issue(const service_t *s)
++{
++    return !strcmp(s->state,"Failed") || !strcmp(s->state,"Exhausted") ||
++           !strcmp(s->state,"Retrying");
++}
++
++static int by_issue(const void *a, const void *b)
++{
++    const service_t *x=a, *y=b;
++    int diff = service_issue(y)-service_issue(x);
++    return diff ? diff : strcmp(x->name,y->name);
++}
++
++static void services(monitor_t *m)
++{
++    FILE *f = fopen("/run/vigil.status","r");
++    m->issues = 0;
++    m->nservices = -1;
++    if (!f) return;
++    int n = 0;
++    char line[256];
++    while (fgets(line,sizeof(line),f)) {
++        if (n == MAX_SERVICES || !parse_service(line,&m->services[n])) {
++            fclose(f);
++            return;
++        }
++        ++n;
++    }
++    if (!ferror(f)) m->nservices = n;
++    fclose(f);
++    if (m->nservices < 0) return;
++    qsort(m->services,n,sizeof(service_t),by_issue);
++    for (int i=0;i<n;i++) m->issues += service_issue(&m->services[i]);
++}
++
++void sample(monitor_t *m, int record)
++{
++    char uptime[96];
++    m->uptime = -1;
++    if (read_text("/proc/uptime",uptime,sizeof(uptime))) {
++        uptime[strcspn(uptime,". \n")] = 0;
++        m->uptime = number(uptime);
++    }
++    memory(m);
++    tasks(m);
++    services(m);
++    if (!record) return;
++    if (m->samples == HISTORY) {
++        memmove(m->history,m->history+1,(HISTORY-1)*sizeof(sample_t));
++        --m->samples;
++    }
++    m->history[m->samples++] = (sample_t){m->used,m->count};
++}
+diff --git a/src/monitor.h b/src/monitor.h
+new file mode 100644
+--- /dev/null
++++ b/src/monitor.h
+@@ -0,0 +1,34 @@
++#ifndef MONITOR_H
++#define MONITOR_H
++#include <stdint.h>
++
++enum { MAX_TASKS = 256, MAX_SERVICES = 32, HISTORY = 60 };
++typedef struct {
++    char name[64], state[16];
++    int pid, parent, uid;
++    long long virtual_kib;
++} task_t;
++typedef struct {
++    char name[64], state[16], failure[80];
++    int pid, restarts;
++} service_t;
++typedef struct {
++    long long used;
++    int tasks;
++} sample_t;
++typedef struct {
++    task_t tasks[MAX_TASKS];
++    service_t services[MAX_SERVICES];
++    int count, partial, nservices, issues;
++    long long total, used, uptime;
++    sample_t history[HISTORY];
++    int samples;
++} monitor_t;
++
++int parse_task(char *buf, task_t *out);
++int parse_service(char *line, service_t *out);
++int service_issue(const service_t *service);
++int read_task(int pid, task_t *out);
++int same_task(const task_t *a, const task_t *b);
++void sample(monitor_t *m, int record);
++#endif
+diff --git a/src/view.c b/src/view.c
+new file mode 100644
+--- /dev/null
++++ b/src/view.c
+@@ -0,0 +1,250 @@
++#include "app.h"
++#include <stdio.h>
++#include <string.h>
++
++static glyph_ui_t *const ui = &app.ui;
++static monitor_t *const data = &app.data;
++static glyph_colors_t p;
++
++static glyph_rect_t rect(int x,int y,int w,int h) { return (glyph_rect_t){x,y,w,h}; }
++static void text(glyph_rect_t r, int size, const char *s, uint32_t color)
++{
++    glyph_ui_text(ui,r,size,GLYPH_LEFT,s,color);
++}
++static void right(glyph_rect_t r, int size, const char *s, uint32_t color)
++{
++    glyph_ui_text(ui,r,size,GLYPH_RIGHT,s,color);
++}
++static void card(glyph_rect_t r)
++{
++    glyph_ui_box(ui,r,14,p.raised);
++    glyph_ui_outline(ui,r,14,1,p.line);
++}
++static void button(int id, glyph_rect_t r, const char *label, enum glyph_symbol icon,
++                   enum glyph_role role, int disabled)
++{
++    glyph_ui_button(ui,id,r,role,disabled ? GLYPH_DISABLED : 0,label,16,icon);
++}
++
++/* Keep a fixed time direction. Missing measurements break the line;
++ * never seed the trace with fake zeroes before the first sample. */
++static void trace(glyph_rect_t r, int ram, uint32_t ink)
++{
++    glyph_rect_t a = glyph_pixels(ui,r);
++    int last_x = 0, last_y = 0, valid = 0;
++    long long peak = 1;
++    for (int i=0;i<data->samples;i++) {
++        long long n = ram ? data->history[i].used : data->history[i].tasks;
++        if (n > peak) peak = n;
++    }
++    glyph_ui_box(ui,rect(r.x,r.y+r.h-1,r.w,1),0,p.line);
++    for (int i=0;i<data->samples;i++) {
++        const sample_t *s = &data->history[i];
++        long long value = ram ? s->used : s->tasks;
++        if (value < 0) { valid = 0; continue; }
++        int x = data->samples == 1 ? a.x+a.w-1 : a.x+i*(a.w-1)/(data->samples-1);
++        int y = a.y+a.h-1-(int)((double)value/peak*(a.h-3));
++        if (valid) {
++            draw_line(ui->surface,last_x,last_y,x,y,ink);
++            draw_line(ui->surface,last_x,last_y+1,x,y+1,ink);
++        }
++        last_x = x;
++        last_y = y;
++        valid = 1;
++    }
++    if (valid) draw_circle_filled(ui->surface,last_x,last_y,glyph_px(ui,3),ink);
++}
++
++static void summary(int h)
++{
++    int compact = h < 110, y = compact ? 10 : 18;
++    int gap = 12, w = (ui->width-40-2*gap)/3;
++    int big = compact ? 22 : 27, offset = compact ? 28 : 37;
++    int running = 0;
++    for (int i=0;i<data->nservices;i++) running += !strcmp(data->services[i].state,"Running");
++    for (int i=0;i<3;i++) {
++        int x = 20+i*(w+gap);
++        uint32_t accent = i == 0 ? p.accent : i == 1 ?
++            (glyph_theme_light() ? 0x096b6b : 0x57dfc5) : data->issues ? p.error : p.accent;
++        card(rect(x,y,w,h));
++        char value[56] = "Unavailable", detail[64] = "";
++        if (i == 0 && data->total > 0) {
++            snprintf(value,sizeof(value),"%lld MiB",data->used/1024);
++            snprintf(detail,sizeof(detail),"of %lld MiB",data->total/1024);
++        } else if (i == 1 && data->count >= 0) {
++            snprintf(value,sizeof(value),"%d%s",data->count,data->partial ? "+" : "");
++            int ready = 0;
++            for (int j=0;j<data->count;j++) ready += !strcmp(data->tasks[j].state,"Running");
++            snprintf(detail,sizeof(detail),"%d running",ready);
++        } else if (i == 2 && data->nservices >= 0) {
++            snprintf(value,sizeof(value),"%d running",running);
++            if (data->issues) snprintf(detail,sizeof(detail),"%d issue%s",data->issues,data->issues==1?"":"s");
++        }
++        const char *labels[] = {"Memory used","Visible tasks","Services"};
++        text(rect(x+16,y+6,w-32,24),16,labels[i],p.muted);
++        if (i < 2) {
++            char history[32];
++            snprintf(history,sizeof(history),"%d sample%s",data->samples,data->samples==1?"":"s");
++            right(rect(x+w-113,y+6,97,24),14,history,p.faint);
++        }
++        int width = glyph_ui_width(ui,big,value);
++        text(rect(x+16,y+offset,w-32,32),big,value,accent);
++        right(rect(x+width+24,y+offset+4,w-width-40,26),15,detail,p.muted);
++        if (i < 2) {
++            trace(rect(x+17,y+offset+37,w-34,h-offset-49),!i,accent);
++        } else {
++            int ty = y+h-36;
++            char time[64] = "Uptime unavailable";
++            if (data->uptime >= 0)
++                snprintf(time,sizeof(time),"Up %lldh %02lldm %02llds",
++                         data->uptime/3600,data->uptime/60%60,data->uptime%60);
++            glyph_ui_symbol(ui,rect(x+16,ty,17,26),GLYPH_CLOCK,p.muted);
++            text(rect(x+41,ty,w-52,26),16,time,p.muted);
++        }
++    }
++}
++
++static void toolbar(int y)
++{
++    char label[40] = "Services";
++    if (data->issues) snprintf(label,sizeof(label),"Services · %d",data->issues);
++    for (int i=0;i<2;i++) {
++        int id = i ? SERVICES : PROCESSES;
++        glyph_ui_button(ui,id,rect(20+133*i,y,128,38),app.page == id ? GLYPH_PRIMARY : GLYPH_SUBTLE,
++                        0,i ? label : "Processes",16,GLYPH_NONE);
++    }
++    int edge = ui->width-20;
++    int clear = *app.query ? 36 : 0;
++    glyph_ui_field(ui,FIND,rect(296,y,edge-488-clear,38),0,app.query,
++                   app.page == SERVICES ? "Find a service" : "Name, state or PID",GLYPH_SEARCH);
++    if (clear) button(CLEAR,rect(edge-226,y,32,38),"",GLYPH_CLOSE,GLYPH_SUBTLE,0);
++    button(PAUSE,rect(edge-180,y,122,38),app.paused ? "Resume" : "Pause",
++           GLYPH_NONE,app.paused ? GLYPH_TINTED : GLYPH_NEUTRAL,0);
++    button(REFRESH,rect(edge-46,y,46,38),"",GLYPH_REFRESH,GLYPH_NEUTRAL,0);
++}
++
++static void column(int id, glyph_rect_t r, const char *label, int align)
++{
++    char title[48];
++    int sorted = app.page == PROCESSES && id == app.sort;
++    snprintf(title,sizeof(title),"%s%s",label,sorted ? (app.reverse ? " ↓" : " ↑") : "");
++    if (id && app.page == PROCESSES) {
++        glyph_ui_add(ui,id,r,0);
++        if (ui->focus == id || ui->hover == id) glyph_ui_box(ui,r,7,p.tint);
++    }
++    glyph_ui_text(ui,r,15,align,title,sorted ? p.accent : p.muted);
++}
++
++static void table(int y, int bottom, int compact)
++{
++    int services = app.page == SERVICES;
++    int w = ui->width, step = compact ? 32 : 37, header = compact ? 34 : 40;
++    int name_w = w-630, pid = 46+name_w, state = pid+90, size = state+144;
++    int slots = (bottom-y-header-5)/step;
++    app.rows = slots < 1 ? 1 : slots > 24 ? 24 : slots;
++    if (app.first+app.rows > app.count)
++        app.first = app.count > app.rows ? app.count-app.rows : 0;
++    reveal();
++    card(rect(20,y,w-40,bottom-y));
++    column(NAME,rect(38,y+3,name_w,header-6),services ? "Service" : "Process",GLYPH_LEFT);
++    column(PID,rect(pid,y+3,78,header-6),"PID",GLYPH_LEFT);
++    column(STATE,rect(state,y+3,130,header-6),"State",GLYPH_LEFT);
++    if (services) {
++        column(0,rect(size,y+3,80,header-6),"Restarts",GLYPH_LEFT);
++        column(0,rect(size+84,y+3,w-size-122,header-6),"Last failure",GLYPH_LEFT);
++    } else {
++        column(0,rect(size,y+3,100,header-6),"Parent",GLYPH_LEFT);
++        column(0,rect(size+116,y+3,60,header-6),"UID",GLYPH_LEFT);
++        column(SIZE,rect(size+180,y+3,w-size-218,header-6),"Virtual size",GLYPH_RIGHT);
++    }
++    y += header;
++    glyph_ui_box(ui,rect(36,y,w-72,1),0,p.line);
++    if (!app.count) {
++        int n = services ? data->nservices : data->count;
++        const char *reason = n < 0 ? (services ? "Service status unavailable" : "Process list unavailable") :
++                             *app.query ? "No matching results" : services ? "No services reported" : "No visible tasks";
++        glyph_ui_text(ui,rect(32,y,w-64,bottom-y),20,GLYPH_CENTER,reason,p.muted);
++    }
++    for (int i=0;i<app.rows && app.first+i<app.count;i++) {
++        int idx = app.first+i, id = ROW+i;
++        const service_t *s = services ? service(idx) : NULL;
++        const task_t *t = services ? NULL : task(idx);
++        const char *name = s ? s->name : t->name;
++        const char *status = s ? s->state : t->state;
++        int process = s ? s->pid : t->pid;
++        int issue = s ? service_issue(s) : !strcmp(status,"Zombie");
++        int selected = app.selected == idx;
++        glyph_rect_t r = rect(28,y+2,w-56,step-2);
++        glyph_ui_add(ui,id,r,0);
++        if (selected || ui->hover == id || ui->focus == id)
++            glyph_ui_box(ui,r,8,selected ? p.tint : p.recessed);
++        if (selected) glyph_ui_box(ui,rect(28,y+8,3,step-14),1,p.accent);
++        if (ui->focus == id) glyph_ui_outline(ui,r,8,1,p.accent);
++        uint32_t c = issue ? p.error : !strcmp(status,"Running") ?
++                     (glyph_theme_light() ? 0x086757 : 0x68e5c3) : p.muted;
++        text(rect(38,y,name_w,step),17,name,selected ? p.accent : p.ink);
++        char buf[48] = "—";
++        if (process > 0) snprintf(buf,sizeof(buf),"%d",process);
++        text(rect(pid,y,78,step),16,buf,p.muted);
++        glyph_ui_box(ui,rect(state,y+step/2-3,7,7),4,c);
++        text(rect(state+15,y,125,step),16,status,c);
++        if (s) {
++            snprintf(buf,sizeof(buf),"%d",s->restarts);
++            text(rect(size,y,80,step),16,buf,p.ink);
++            text(rect(size+84,y,w-size-122,step),16,*s->failure ? s->failure : "—",issue ? p.error : p.muted);
++        } else {
++            snprintf(buf,sizeof(buf),"%d",t->parent);
++            text(rect(size,y,98,step),16,t->parent >= 0 ? buf : "—",p.muted);
++            snprintf(buf,sizeof(buf),"%d",t->uid);
++            text(rect(size+116,y,68,step),16,t->uid >= 0 ? buf : "—",p.muted);
++            if (t->virtual_kib < 0) strcpy(buf,"—");
++            else if (t->virtual_kib < 1024) snprintf(buf,sizeof(buf),"%lld KiB",t->virtual_kib);
++            else snprintf(buf,sizeof(buf),"%.1f MiB",t->virtual_kib/1024.);
++            right(rect(size+180,y,w-size-218,step),16,buf,p.ink);
++        }
++        y += step;
++    }
++}
++
++static void footer(int y)
++{
++    char range[48];
++    int w = ui->width, last = app.first+app.rows;
++    int services = app.page == SERVICES;
++    if (app.count) snprintf(range,sizeof(range),"%d–%d of %d",app.first+1,
++                            last < app.count ? last : app.count,app.count);
++    else strcpy(range,"0 results");
++    text(rect(22,y,116,36),15,range,p.muted);
++    button(PREVIOUS,rect(141,y,36,36),"",GLYPH_BACK,GLYPH_SUBTLE,app.first == 0);
++    button(NEXT,rect(185,y,36,36),"",GLYPH_NEXT,GLYPH_SUBTLE,last >= app.count);
++    const char *hint = services ? "Last failure is retained after recovery." :
++                       data->partial ? "Partial process list" : "Virtual size is not physical RAM.";
++    if (!services && app.selected >= 0 && !can_end(task(app.selected))) hint = "Process cannot be ended here.";
++    if (services && app.selected >= 0 && *service(app.selected)->failure)
++        hint = service(app.selected)->failure;
++    if (app.paused) hint = "Paused · R to refresh once";
++    int edge = services ? w-164 : w-320;
++    text(rect(239,y,edge-249,36),15,*app.message ? app.message : hint,p.muted);
++    button(COPY,rect(edge,y,144,36),"Copy details",GLYPH_NONE,GLYPH_TINTED,app.selected<0);
++    if (!services) button(END,rect(w-164,y,144,36),"End process…",GLYPH_NONE,GLYPH_DANGER,
++                          app.selected<0 || !can_end(task(app.selected)));
++}
++
++void render(void)
++{
++    int logical = app.surface.w < WIDTH ? app.surface.w : WIDTH;
++    if (logical < 748) logical = 748;
++    glyph_ui_begin_glass(ui,&app.surface,logical);
++    p = ui->colors;
++    int h = ui->height;
++    int compact = h < 530;
++    int top = compact ? 115 : 161;
++    draw_fill_rect(&app.surface,0,0,app.surface.w,app.surface.h,p.canvas);
++    summary(compact ? 94 : 125);
++    toolbar(top);
++    table(top+50,h-(compact ? 58 : 70),compact);
++    footer(h-(compact ? 47 : 53));
++    if (app.confirming) glyph_dialog_draw(&app.dialog,&app.surface);
++    lumen_window_present(app.win);
++    app.dirty = 0;
++}
+diff --git a/tests/monitor.c b/tests/monitor.c
+new file mode 100644
+--- /dev/null
++++ b/tests/monitor.c
+@@ -0,0 +1,94 @@
++/* Host test: no signals, compositor or host /proc reads. */
++#include <assert.h>
++#define main monitor_main
++#include "../src/main.c"
++#undef main
++
++void lumen_window_present(lumen_window_t *win) { (void)win; }
++int lumen_copy(lumen_window_t *win, unsigned kind, const char *text)
++{
++    (void)win;
++    assert(kind == LUMEN_CLIP_TEXT && strstr(text,"status 127"));
++    return 0;
++}
++
++static void layout(int w, int h)
++{
++    int stride = w+8;
++    uint32_t *pixels = calloc((size_t)(h+2)*stride,sizeof(*pixels));
++    assert(pixels);
++    app.surface = (surface_t){pixels+stride+4,w,h,stride};
++    for (int tab=PROCESSES;tab<=SERVICES;tab++) {
++        page(tab);
++        render();
++        for (int i=0;i<ui->count;i++) {
++            glyph_rect_t r = ui->order[i].pixels;
++            assert(r.x >= 0 && r.y >= 0 && r.x+r.w <= w && r.y+r.h <= h);
++            assert(glyph_ui_hit(ui,r.x+r.w/2,r.y+r.h/2) == ui->order[i].id);
++        }
++        for (int i=0;i<(h+2)*stride;i++) {
++            int x = i%stride;
++            if (i<stride || i>=(h+1)*stride || x<4 || x>=w+4) assert(!pixels[i]);
++        }
++    }
++    free(pixels);
++}
++
++int main(int argc, char **argv)
++{
++    assert(argc == 2);
++    g_font_ui = font_load(argv[1]);
++    assert(g_font_ui);
++    char raw[] = "Name:\teditor\nPid:\t91\nPPid:\t5\nState:\tS (sleeping)\nUid:\t9\nVmSize:\t8208 kB\n";
++    task_t t;
++    assert(parse_task(raw,&t) && t.pid == 91 && t.uid == 9 && t.parent == 5);
++    assert(!strcmp(t.state,"Sleeping") && t.virtual_kib == 8208);
++    task_t changed = t;
++    changed.parent++;
++    assert(!same_task(&t,&changed));
++    t.parent = 1;
++    assert(!can_end(&t));
++    char bad[] = "Name: incomplete\n";
++    assert(!parse_task(bad,&t));
++    char fail[] = "monitor-check\tFailed\t0\t0\texited with status 127\n";
++    char running[] = "dock\tRunning\t19\t2\texited with status 127\n";
++    char short_row[] = "incomplete\tRunning\t3";
++    assert(!parse_service(short_row,&data->services[0]));
++    assert(parse_service(fail,&data->services[0]) && service_issue(&data->services[0]));
++    assert(parse_service(running,&data->services[1]) && !service_issue(&data->services[1]));
++    assert(data->services[1].restarts == 2);
++    data->nservices = 2;
++    data->issues = 1;
++    data->count = 20;
++    data->total = 1000000;
++    data->used = 456700;
++    data->samples = HISTORY;
++    for (int i=0;i<HISTORY;i++) data->history[i] = (sample_t){400000+i*900,13+i%5};
++    for (int i=0;i<data->count;i++) {
++        task_t *row = &data->tasks[i];
++        row->pid = 20+i;
++        row->virtual_kib = i*1024;
++        snprintf(row->name,sizeof(row->name),"test%d",i);
++        strcpy(row->state,"Running");
++    }
++    app.sort = SIZE;
++    layout(860,600);
++    layout(798,438);
++    glyph_theme_set_light(1);
++    layout(1290,900);
++    layout(638,638);
++    layout(398,438);
++    page(PROCESSES);
++    move(1);
++    int pid = task(app.selected)->pid;
++    activate(SIZE);
++    assert(task(app.selected)->pid == pid);
++    strcpy(app.query,"test19");
++    reload(0,0);
++    assert(app.selected == -1 && app.count == 1);
++    page(SERVICES);
++    move(1);
++    copy_row();
++    assert(!strcmp(app.message,"Details copied."));
++    puts("Monitor: PASS (procfs, services, sort, filter, copy, scaled and tiled layout)");
++}

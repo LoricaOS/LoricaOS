@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <termios.h>
 #include <errno.h>
+#include "../../lib/console_session.h"
 
 /* Small fallback shell for images without stsh. Deliberately no quoting,
  * expansion, compound commands, or shell state bootstrap. */
@@ -237,6 +238,7 @@ main(int argc, char **argv, char **envp)
         memset(&sa,0,sizeof sa); sa.sa_handler=SIG_IGN;
         sigaction(SIGTTOU,&sa,NULL);
     }
+    if (console_session_ready(argc, argv) < 0) return 1;
     puts("[SHELL] LoricaOS shell ready");
     int status=0;
     for (;;) {

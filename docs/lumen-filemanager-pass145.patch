@@ -1,0 +1,1630 @@
+diff --git a/Makefile b/Makefile
+index cccbf05..7212a7f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -46,10 +46,15 @@ clean:
+ 
+ GLYPH_SRC ?= ../glyph
+ HOSTCC ?= cc
++CHECK_FLAGS = -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all
++# Glyph's diagnostic writes intentionally ignore their result on the host.
+ .PHONY: check
+ check:
+ 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+ 	g="$(GLYPH_SRC)/lib/glyph"; \
+-	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+-	    -I"$$g" test/tree_test.c src/tree.c "$$g/document.c" -lm -o "$$tmp/check"; \
+-	cd "$$tmp" && ./check
++	$(HOSTCC) $(CHECK_FLAGS) -I"$$g" test/tree_test.c src/tree.c "$$g/document.c" -lm -o "$$tmp/check"; \
++	$(HOSTCC) $(CHECK_FLAGS) -Wno-unused-result -I"$$g" -c "$$g/lumen_client.c" -o "$$tmp/lumen.o"; \
++	$(HOSTCC) $(CHECK_FLAGS) -I"$$g" test/client_test.c src/tree.c "$$g/document.c" "$$g/file_dialog.c" \
++	    "$$g/launch.c" "$$tmp/lumen.o" "$$g/controls.c" "$$g/layout.c" "$$g/draw.c" \
++	    "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/client"; \
++	cd "$$tmp" && ./check && ./client "$(abspath $(TEST_FONT))"
+diff --git a/README.md b/README.md
+index 2aba0f2..6210e0c 100644
+--- a/README.md
++++ b/README.md
+@@ -4,8 +4,8 @@ The graphical file manager for **LoricaOS**, a capability-based,
+ no-ambient-authority operating system built on the from-scratch
+ [Aegis](https://github.com/LoricaOS/Aegis) kernel.
+ 
+-lumen-filemanager is a traditional file manager — a column list view with
+-navigation history, file operations, drag-and-drop, and "open with" dispatch.
++lumen-filemanager is a tabbed file manager with list and grid views, folder
++filtering, navigation history, drag-and-drop and "open with" dispatch.
+ It is an external client of the [lumen](https://github.com/LoricaOS/lumen)
+ compositor (the same window-protocol pattern as the terminal and editor),
+ distributed as a [herald](https://github.com/LoricaOS/LoricaOS) package and
+@@ -35,6 +35,19 @@ first, PID 1 adopts its surviving children.
+ Ctrl+L refreshes. A period toggles hidden items. The sidebar collapses on
+ narrow windows. The list shows at most 512 entries and marks partial results.
+ 
++Ctrl+F, `/` or the search field filters the current listing by name as you
++type (case-insensitive ASCII substring, no recursion). Ctrl+U clears the
++input. Arrows select a match, Enter opens it, and Tab returns to browsing
++without losing the filter. Esc clears the filter before it closes Files.
++Changing folders clears the filter; switching away and back does not.
++
++Use `1` for list and `2` for grid. In grid, arrows move between tiles;
++`[` and `]` go back and forward in either view. Ctrl+B duplicates the
++current tab, Tab cycles and Ctrl+W closes a tab when there is more than
++one. Up to four tabs keep separate history, view, hidden-file setting,
++filter, selection and scroll position. A folder's context menu also offers
++Open in New Tab. Each tab refreshes from disk when activated.
++
+ Ctrl+R renames; Ctrl+D deletes with confirmation. Ctrl+C/X/V use the
+ session clipboard. Pasting into the source directory offers Copy As.
+ Dragging to a folder moves the item; dropping onto Editor opens it.
+@@ -45,7 +58,9 @@ Without an override, MP4, MOV, M4V, MKV, AVI, WebM and M2TS open in Video.
+ This development branch includes recursive copy, move and delete. The
+ published 1.2.0 archive does not support copying folders. Tree operations
+ reject merges and are not transactions: failures can leave partial trees.
+-Use `make check GLYPH_SRC=../glyph` for the host tree tests.
++Use `make check GLYPH_SRC=../glyph` for the host tree and client tests.
++Pass `TEST_FONT=../lumen/assets/LoricaSans-Regular.ttf` to exercise the
++desktop typeface instead of the bitmap fallback.
+ 
+ ## Capabilities
+ 
+diff --git a/src/main.c b/src/main.c
+index 1bdc0e2..793dfd7 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -20,15 +20,23 @@
+ #include "tree.h"
+ 
+ #define SYS_SPAWN 514
+-enum { MAX_ENTRIES = 512, HISTORY = 32, ROW = 38, TOP = 94, FOOT = 36 };
++enum { MAX_ENTRIES = 512, HISTORY = 32, MAX_TABS = 4, TAB_HEIGHT = 40,
++       ROW = 38, TILE = 102, TOP = 94, FOOT = 36 };
+ enum action {
+     FOLDER = 1, DOCUMENT, RENAME, REMOVE, COPY, CUT, PASTE, CLOSE,
+     BACK, FORWARD, UP, HOME, ROOT, TERMINAL, REFRESH, HIDDEN, OPEN,
+     CHOOSE, OPEN_WITH, DEFAULT, EDITOR, IMAGE, AUDIO, VIDEO, REPLACE, DUPLICATE,
+-    VOLUMES, DISKS,
+-    BREAD = 64
++    VOLUMES, DISKS, FIND, CLEAR, LIST, GRID, NEW_TAB, NEXT_TAB, CLOSE_TAB, OPEN_TAB,
++    BREAD = 64, TAB = 80
+ };
+ typedef struct { char name[GLYPH_PATH]; off_t bytes; int folder, volume; } entry_t;
++/* Only the active tab owns a directory snapshot. Re-read on activation;
++ * don't keep a second copy of a directory (or a stale mount) alive. */
++typedef struct {
++    char history[HISTORY][GLYPH_PATH], query[GLYPH_PATH], selection[GLYPH_PATH];
++    int pos, len, hidden, grid, first, follow_selection;
++} tab_t;
++enum route { VISIT, TRAVERSE, RESCAN };
+ typedef struct { int cmd; const char *label; } item_t;
+ static const item_t file[] = {
+     {FOLDER,"New Folder…"}, {DOCUMENT,"New Document…"}, {CHOOSE,"Open…"},
+@@ -37,7 +45,10 @@ static const item_t file[] = {
+ static const item_t edit[] = {{COPY,"Copy"}, {CUT,"Cut"}, {PASTE,"Paste"}};
+ static const item_t go[] = {{BACK,"Back"}, {FORWARD,"Forward"}, {UP,"Up"}, {HOME,"Home"},
+                             {VOLUMES,"Volumes"}, {DISKS,"Disk Utility"}};
+-static const item_t view[] = {{REFRESH,"Refresh"}, {HIDDEN,"Show Hidden"}};
++static const item_t view[] = {{REFRESH,"Refresh"}, {HIDDEN,"Show Hidden"}, {FIND,"Filter Folder   Ctrl+F"},
++                              {LIST,"List   1"}, {GRID,"Grid   2"}};
++static const item_t tabs[] = {{NEW_TAB,"New Tab   Ctrl+B"}, {NEXT_TAB,"Next Tab   Tab"},
++                              {CLOSE_TAB,"Close Tab   Ctrl+W"}};
+ static const char *opener[] = {
+     [EDITOR] = "/apps/editor/editor", [IMAGE] = "/apps/imageviewer/imageviewer",
+     [AUDIO] = "/apps/tunes/tunes", [VIDEO] = "/apps/video/video",
+@@ -50,12 +61,13 @@ static struct {
+     surface_t surface;
+     glyph_ui_t ui;
+     glyph_file_dialog_t dialog;
+-    int modal, dirty, error, hidden, limited;
++    int modal, dirty, error, limited;
+     char cwd[GLYPH_PATH], home[GLYPH_PATH], message[192];
+-    char history[HISTORY][GLYPH_PATH], source[GLYPH_PATH], target[GLYPH_PATH];
+-    int history_pos, history_len;
+-    entry_t entries[MAX_ENTRIES];
+-    int count, selected, first, press, px, py, last, drop, hover, scroll, offset;
++    char source[GLYPH_PATH], target[GLYPH_PATH], paste_dir[GLYPH_PATH];
++    tab_t tabs[MAX_TABS];
++    int active, ntabs;
++    entry_t entries[MAX_ENTRIES], *results[MAX_ENTRIES];
++    int total, count, selected, press, px, py, last, drop, hover, scroll, offset;
+     long last_click;
+     item_t menu[10];
+     int nmenu, mx, my, highlight, remember;
+@@ -64,12 +76,25 @@ static struct {
+ } fm;
+ static volatile sig_atomic_t done;
+ static void stop(int sig) { (void)sig; done = 1; }
++static tab_t *tab(void) { return &fm.tabs[fm.active]; }
+ static int side(void) { return fm.win->w >= 590 ? 154 : 0; }
++static int strip(void) { return fm.ntabs > 1 ? TAB_HEIGHT : 0; }
++static int top(void) { return TOP+strip(); }
++static int pitch(void) { return tab()->grid ? TILE : ROW; }
++static int columns(void)
++{
++    int n = (fm.win->w-side()-22)/112;
++    return tab()->grid && n > 1 ? n : 1;
++}
++/* Scrolling is always in complete rows. Selection, hover and drag indices
++ * are always in results, never in the backing directory. */
+ static int visible(void)
+ {
+-    int n = (fm.win->h-TOP-FOOT)/ROW;
++    int n = (fm.win->h-top()-FOOT)/pitch();
+     return n > 0 ? n : 1;
+ }
++static int rows(void) { return (fm.count+columns()-1)/columns(); }
++static int limit(void) { return rows() > visible() ? rows()-visible() : 0; }
+ static void message(const char *s, int error)
+ {
+     snprintf(fm.message,sizeof(fm.message),"%s",s);
+@@ -84,32 +109,86 @@ static void failed(int rc)
+ }
+ static entry_t *current(void)
+ {
+-    return fm.selected >= 0 && fm.selected < fm.count ? &fm.entries[fm.selected] : NULL;
++    return fm.selected >= 0 && fm.selected < fm.count ? fm.results[fm.selected] : NULL;
+ }
+ static int compare(const void *a, const void *b)
+ {
+     const entry_t *x = a, *y = b;
+     return x->folder != y->folder ? y->folder-x->folder : strcasecmp(x->name,y->name);
+ }
++static void reset_pointer(void)
++{
++    fm.hover = fm.press = fm.last = fm.drop = -1;
++    fm.nmenu = fm.scroll = fm.ui.pressed = fm.ui.hover = 0;
++    fm.dirty = 1;
++}
+ static void scroll(int first)
+ {
+-    int last = fm.count-visible();
+-    if (first > last) first = last;
+-    fm.first = first < 0 ? 0 : first;
++    if (first > limit()) first = limit();
++    tab()->first = first < 0 ? 0 : first;
++    fm.hover = fm.last = -1;
+     fm.dirty = 1;
+ }
+-static void select_row(int n)
++static void reveal(void)
++{
++    if (!current()) return;
++    int row = fm.selected/columns();
++    if (row < tab()->first) scroll(row);
++    if (row >= tab()->first+visible()) scroll(row-visible()+1);
++}
++/* A tile resize or the first tab strip may cost a row while we're away.
++ * Keep the selection visible unless the user scrolled away from it. */
++static void save_view(void)
++{
++    int row = fm.selected/columns();
++    tab()->follow_selection = current() && row >= tab()->first && row < tab()->first+visible();
++}
++static void select_item(int n)
+ {
++    if (n < 0) n = 0;
+     if (n >= fm.count) n = fm.count-1;
+-    fm.selected = n < 0 ? 0 : n;
+-    if (n < fm.first) scroll(n);
+-    if (n >= fm.first+visible()) scroll(n-visible()+1);
++    fm.selected = n;
++    strcpy(tab()->selection,current() ? current()->name : "");
++    reveal();
+     fm.dirty = 1;
+ }
++static void move_vertical(int delta)
++{
++    if (!current()) { select_item(0); return; }
++    int row = fm.selected/columns()+delta;
++    if (row >= 0 && row < rows()) select_item(fm.selected+delta*columns());
++    else reveal();
++}
+ static void select_name(const char *name)
+ {
+     for (int i=0; i<fm.count; ++i)
+-        if (!strcmp(fm.entries[i].name,name)) { select_row(i); return; }
++        if (!strcmp(fm.results[i]->name,name)) { select_item(i); return; }
++}
++
++/* Match complete leaf names in the already sorted snapshot, with no I/O on
++ * keystrokes. Rebuild every pointer after a read or a change of query. */
++static void filter(int editing)
++{
++    tab_t *t = tab();
++    reset_pointer();
++    fm.count = 0;
++    fm.selected = -1;
++    for (int i=0; i<fm.total; ++i) {
++        entry_t *e = &fm.entries[i];
++        if (*t->query && !strcasestr(e->name,t->query)) continue;
++        if (!strcmp(e->name,t->selection)) fm.selected = fm.count;
++        fm.results[fm.count++] = e;
++    }
++    scroll(t->first);
++    if (fm.selected < 0) select_item(0);
++    else if (editing) reveal();
++}
++
++static void reflow(void)
++{
++    reset_pointer();
++    scroll(tab()->first);
++    reveal();
+ }
+ 
+ /* This is a virtual list. Never offer the empty directories left on
+@@ -130,7 +209,7 @@ static int volume_mode(const char *path)
+     return result;
+ }
+ 
+-static int navigate(const char *path, int record)
++static int navigate(const char *path, enum route route)
+ {
+     if (!path || !*path || strlen(path) >= GLYPH_PATH) { failed(-ENAMETOOLONG); return 0; }
+     char dir[GLYPH_PATH];
+@@ -143,17 +222,20 @@ static int navigate(const char *path, int record)
+     }
+     DIR *d = opendir(dir);
+     if (!d && !(volumes && errno==ENOENT)) { failed(-errno); return 0; }
++    tab_t *t = tab();
++    if (route != RESCAN) {
++        t->query[0] = t->selection[0] = 0;
++        fm.ui.focus = t->first = 0;
++    }
+     strcpy(fm.cwd,dir);
+-    fm.count = fm.selected = fm.first = fm.limited = 0;
+-    fm.hover = fm.press = fm.last = fm.drop = -1;
+-    fm.nmenu = 0;
++    fm.total = fm.limited = 0;
+     while (d) {
+         errno = 0;
+         struct dirent *de = readdir(d);
+         if (!de) { if (errno) fm.limited = 1; break; }
+         if (!strcmp(de->d_name,".") || !strcmp(de->d_name,"..")) continue;
+-        if (!fm.hidden && *de->d_name == '.') continue;
+-        if (fm.count == MAX_ENTRIES) { fm.limited = 1; break; }
++        if (!t->hidden && *de->d_name == '.') continue;
++        if (fm.total == MAX_ENTRIES) { fm.limited = 1; break; }
+         char full[GLYPH_PATH];
+         struct stat st;
+         if (glyph_path_join(full,dir,de->d_name)) { fm.limited=1; continue; }
+@@ -163,38 +245,90 @@ static int navigate(const char *path, int record)
+             fm.limited = 1;
+             continue;
+         }
+-        entry_t *e = &fm.entries[fm.count++];
++        entry_t *e = &fm.entries[fm.total++];
+         strcpy(e->name,de->d_name);
+         e->volume = mode;
+         e->folder = S_ISDIR(st.st_mode);
+         e->bytes = st.st_size;
+     }
+     if (d) closedir(d);
+-    qsort(fm.entries,fm.count,sizeof(entry_t),compare);
+-    if (record && (!fm.history_len || strcmp(fm.history[fm.history_pos],dir))) {
+-        if (fm.history_len && fm.history_pos+1 == HISTORY) {
+-            memmove(fm.history,fm.history+1,sizeof(fm.history[0])*(HISTORY-1));
+-            --fm.history_pos;
++    qsort(fm.entries,fm.total,sizeof(entry_t),compare);
++    filter(0);
++    if (route == VISIT && (!t->len || strcmp(t->history[t->pos],dir))) {
++        if (t->pos+1 == HISTORY) {
++            memmove(t->history,t->history+1,sizeof(t->history[0])*(HISTORY-1));
++            --t->pos;
+         }
+-        if (fm.history_len) ++fm.history_pos;
+-        strcpy(fm.history[fm.history_pos],dir);
+-        fm.history_len = fm.history_pos+1;
++        if (t->len) ++t->pos;
++        strcpy(t->history[t->pos],dir);
++        t->len = t->pos+1;
+     }
+     message(fm.limited ? "Partial list · Some items could not be shown" : "",fm.limited);
+-    if (!fm.limited && volumes) message(fm.count ? "Select a volume to browse" : "Mount a disk in Disk Utility",0);
++    if (!fm.limited && volumes) message(fm.total ? "Select a volume to browse" : "Mount a disk in Disk Utility",0);
+     if (!fm.limited && mounted) message(mounted==1 ? "Read-only volume" : "Writable volume",0);
+     if (volumes || mounted)
+-        dprintf(2,"[FILES] volumes cwd=%s count=%d mode=%d\n",dir,fm.count,mounted);
++        dprintf(2,"[FILES] volumes cwd=%s count=%d mode=%d\n",dir,fm.total,mounted);
+     return 1;
+ }
+ 
+ static void refresh(const char *name)
+ {
+-    char keep[GLYPH_PATH] = "";
+-    if (name) strcpy(keep,name);
+-    else if (current()) strcpy(keep,current()->name);
+-    if (!strncmp(fm.cwd,"/mnt/",5) && !volume_mode(fm.cwd)) { navigate("/mnt",0); return; }
+-    if (navigate(fm.cwd,0)) select_name(keep);
++    if (!strncmp(fm.cwd,"/mnt/",5) && !volume_mode(fm.cwd)) { navigate("/mnt",VISIT); return; }
++    if (!navigate(fm.cwd,RESCAN) || !name || !*name) return;
++    /* Reveal the actual result of a create, paste or rename even if the
++     * old filter would hide it. A passive refresh never clears the filter. */
++    if (*tab()->query && !strcasestr(name,tab()->query)) {
++        tab()->query[0] = 0;
++        filter(1);
++    }
++    select_name(name);
++}
++
++static int activate(int index)
++{
++    int old = fm.active;
++    save_view();
++    fm.active = index;
++    const char *path = tab()->history[tab()->pos];
++    if (!navigate(path,RESCAN)) {
++        /* A folder may have been moved or unmounted in another tab. */
++        const char *fallback = path_within(path,"/mnt") ? "/mnt" : fm.home;
++        if (!navigate(fallback,VISIT) && !navigate("/",VISIT)) {
++            fm.active = old;
++            return 0;
++        }
++        message("Previous folder unavailable",1);
++    }
++    fm.ui.focus = 0;
++    if (tab()->follow_selection) reveal();
++    return 1;
++}
++
++static void new_tab(const char *folder)
++{
++    if (fm.ntabs == MAX_TABS) { message("Close a tab first · Ctrl+W",0); return; }
++    int old = fm.active;
++    save_view();
++    fm.tabs[fm.ntabs] = *tab();
++    fm.active = fm.ntabs++;
++    if (!navigate(folder ? folder : fm.cwd,folder ? VISIT : RESCAN)) {
++        --fm.ntabs;
++        fm.active = old;
++    } else {
++        fm.ui.focus = 0;
++        if (tab()->follow_selection) reveal();
++    }
++}
++
++static void close_tab(void)
++{
++    if (fm.ntabs == 1) return;
++    int old = fm.active;
++    if (!activate(old ? old-1 : 1)) return;
++    --fm.ntabs;
++    memmove(&fm.tabs[old],&fm.tabs[old+1],(fm.ntabs-old)*sizeof(tab_t));
++    if (fm.active > old) --fm.active;
++    scroll(tab()->first);
+ }
+ 
+ /* Retain the existing .openwith format. Ignore unknown programs and never
+@@ -264,22 +398,26 @@ static void reap_openers(void)
+     }
+ }
+ 
++/* Pictograms describe the file, not a user's Open With override. */
++static int file_type(const char *ext)
++{
++    if (!strcasecmp(ext,"png") || !strcasecmp(ext,"jpg") ||
++        !strcasecmp(ext,"jpeg") || !strcasecmp(ext,"bmp")) return IMAGE;
++    if (!strcasecmp(ext,"mp3") || !strcasecmp(ext,"wav")) return AUDIO;
++    if (!strcasecmp(ext,"mp4") || !strcasecmp(ext,"mov") ||
++        !strcasecmp(ext,"m4v") || !strcasecmp(ext,"mkv") ||
++        !strcasecmp(ext,"avi") || !strcasecmp(ext,"webm") ||
++        !strcasecmp(ext,"m2ts")) return VIDEO;
++    return EDITOR;
++}
++
+ static int launch(const char *path, int id)
+ {
+     const char *ext = extension(path);
+     if (!id) {
+         id = association(ext,0);
+         if (id < 0) return id;
+-        if (!id) {
+-            if (!strcasecmp(ext,"png") || !strcasecmp(ext,"jpg") ||
+-                !strcasecmp(ext,"jpeg") || !strcasecmp(ext,"bmp")) id = IMAGE;
+-            else if (!strcasecmp(ext,"mp3") || !strcasecmp(ext,"wav")) id = AUDIO;
+-            else if (!strcasecmp(ext,"mp4") || !strcasecmp(ext,"mov") ||
+-                     !strcasecmp(ext,"m4v") || !strcasecmp(ext,"mkv") ||
+-                     !strcasecmp(ext,"avi") || !strcasecmp(ext,"webm") ||
+-                     !strcasecmp(ext,"m2ts")) id = VIDEO;
+-            else id = EDITOR;
+-        }
++        if (!id) id = file_type(ext);
+     }
+     extern char **environ;
+     /* Each fixed opener is /apps/<bundle>/<bundle>. Never use a title,
+@@ -302,8 +440,8 @@ static void begin(int cmd, enum glyph_dialog_kind kind, const char *title,
+                   const char *action, const char *value)
+ {
+     fm.modal = cmd;
+-    fm.nmenu = fm.scroll = 0;
+-    fm.press = fm.last = -1;
++    fm.ui.focus = 0;
++    reset_pointer();
+     glyph_dialog_begin(&fm.dialog,kind,title,action,fm.cwd,value);
+     fm.dirty = 1;
+ }
+@@ -349,7 +487,7 @@ static void transfer(const char *source, const char *dir, int cut)
+     rc = cut ? move_tree(source,to) : copy_tree(source,to,0);
+     if (rc) { failed(rc); return; }
+     dprintf(2,"[FILES] op=%s from=%s to=%s\n",cut?"move":"copy",source,to);
+-    refresh(glyph_leaf(to));
++    refresh(!strcmp(dir,fm.cwd) ? glyph_leaf(to) : NULL);
+     message(cut ? "Moved" : "Copied",0);
+ }
+ 
+@@ -393,16 +531,18 @@ static void confirm(void)
+     }
+     if (rc) { failed(rc); return; }
+     fm.modal = 0;
+-    refresh(glyph_leaf(to));
++    refresh(*to ? glyph_leaf(to) : NULL);
+ }
+ 
+ static void context(int x,int y,int with)
+ {
+     fm.nmenu = 0;
++    fm.ui.focus = 0;
++    fm.press = fm.last = -1;
+     entry_t *e = current();
+ #define ADD(cmd,name) fm.menu[fm.nmenu++] = (item_t){cmd,name}
+     if (with && e) {
+-        if (*extension(e->name)) { ADD(DEFAULT,fm.remember?"✓  Set as default":"Set as default"); }
++        if (*extension(e->name)) { ADD(DEFAULT,"Set as default"); }
+         ADD(EDITOR,"Text Editor");
+         ADD(IMAGE,"Images");
+         ADD(AUDIO,"Tunes");
+@@ -418,6 +558,7 @@ static void context(int x,int y,int with)
+             ADD(FOLDER,"New Folder…"); ADD(DOCUMENT,"New Document…");
+         }
+         ADD(PASTE,"Paste"); ADD(TERMINAL,"Open Terminal Here");
++        if (e && e->folder) { ADD(OPEN_TAB,"Open in New Tab"); }
+     }
+ #undef ADD
+     int height = fm.nmenu*32+12;
+@@ -432,7 +573,12 @@ static void action(int cmd)
+     fm.nmenu = 0;
+     fm.dirty = 1;
+     entry_t *e = current();
+-    if (cmd==VOLUMES) { navigate("/mnt",1); return; }
++    tab_t *t = tab();
++    if (cmd >= TAB && cmd < TAB+fm.ntabs) {
++        if (cmd-TAB != fm.active) activate(cmd-TAB);
++        return;
++    }
++    if (cmd==VOLUMES) { navigate("/mnt",VISIT); return; }
+     if (cmd==DISKS) { lumen_invoke(fm.win->fd,"disk-utility"); return; }
+     if ((cmd==REMOVE || cmd==RENAME || cmd==CUT || cmd==PASTE || cmd==DOCUMENT || cmd==FOLDER) &&
+         (!strcmp(fm.cwd,"/mnt") || (!strncmp(fm.cwd,"/mnt/",5) && volume_mode(fm.cwd)!=2))) {
+@@ -450,12 +596,25 @@ static void action(int cmd)
+     case CHOOSE: begin(cmd,GLYPH_OPEN,"Open with default app","Open",""); break;
+     case TERMINAL: rc = launch(fm.cwd,TERMINAL); break;
+     case REFRESH: refresh(NULL); break;
+-    case HIDDEN: fm.hidden ^= 1; refresh(NULL); break;
++    case HIDDEN: t->hidden ^= 1; refresh(NULL); break;
++    case FIND: fm.ui.focus = FIND; break;
++    case CLEAR:
++        fm.ui.focus = 0;
++        t->query[0] = 0;
++        filter(1);
++        break;
++    case LIST: case GRID:
++        t->grid = cmd == GRID;
++        reflow();
++        break;
++    case NEW_TAB: new_tab(NULL); break;
++    case NEXT_TAB: if (fm.ntabs > 1) activate((fm.active+1)%fm.ntabs); break;
++    case CLOSE_TAB: close_tab(); break;
+     case CLOSE: done = 1; break;
+     case BACK: case FORWARD: {
+-        int pos = fm.history_pos+(cmd == BACK ? -1 : 1);
+-        if (pos >= 0 && pos < fm.history_len && navigate(fm.history[pos],0))
+-            fm.history_pos = pos;
++        int pos = t->pos+(cmd == BACK ? -1 : 1);
++        if (pos >= 0 && pos < t->len && navigate(t->history[pos],TRAVERSE))
++            t->pos = pos;
+         break;
+     }
+     case UP: {
+@@ -463,20 +622,28 @@ static void action(int cmd)
+         strcpy(dir,fm.cwd);
+         strcpy(child,glyph_leaf(dir));
+         glyph_parent(dir);
+-        if (*child && navigate(dir,1)) select_name(child);
++        if (*child && navigate(dir,VISIT)) select_name(child);
+         break;
+     }
+-    case HOME: navigate(fm.home,1); break;
+-    case ROOT: navigate("/",1); break;
+-    case PASTE: rc = lumen_paste(fm.win); break;
++    case HOME: navigate(fm.home,VISIT); break;
++    case ROOT: navigate("/",VISIT); break;
++    case PASTE:
++        /* A clipboard reply has no request ID. Keep one outstanding and
++         * never redirect a delayed move into a newly active folder. */
++        if (!*fm.paste_dir) {
++            rc = lumen_paste(fm.win);
++            if (!rc) strcpy(fm.paste_dir,fm.cwd);
++        }
++        break;
+     default:
+-        if (cmd >= BREAD && cmd < BREAD+fm.ncrumbs) { navigate(fm.crumbs[cmd-BREAD],1); break; }
++        if (cmd >= BREAD && cmd < BREAD+fm.ncrumbs) { navigate(fm.crumbs[cmd-BREAD],VISIT); break; }
+         if (!e) { message("Select an item first",1); break; }
+         switch (cmd) {
+         case OPEN:
+-            if (e->folder) navigate(full,1);
++            if (e->folder) navigate(full,VISIT);
+             else rc = launch(full,0);
+             break;
++        case OPEN_TAB: if (e->folder) new_tab(full); break;
+         case OPEN_WITH: context(fm.mx,fm.my,1); break;
+         case DEFAULT: fm.remember ^= 1; context(fm.mx,fm.my,1); break;
+         case EDITOR: case IMAGE: case AUDIO: case VIDEO:
+@@ -510,12 +677,37 @@ static void key(int k)
+         fm.dirty = 1;
+         return;
+     }
++    tab_t *t = tab();
++    if (fm.ui.focus == FIND) {
++        size_t n = strlen(t->query);
++        if (k == '\t') { fm.ui.focus = 0; fm.dirty = 1; return; }
++        if (k == 21 || k == 8 || k == 127 || (k >= 32 && k < 127)) {
++            if (k == 21) t->query[0] = 0;
++            else if (k == 8 || k == 127) {
++                if (n) t->query[n-1] = 0;
++            } else if (n+1 < sizeof(t->query)) {
++                t->query[n] = k;
++                t->query[n+1] = 0;
++            }
++            filter(1);
++            return;
++        }
++    }
+     switch (k) {
+-    case 27: action(CLOSE); break;
+-    case 0xf1: select_row(fm.selected-1); break;
+-    case 0xf2: select_row(fm.selected+1); break;
+-    case 0xf3: case '\r': case '\n': action(OPEN); break;
+-    case 0xf4: action(BACK); break;
++    case 27: action(fm.ui.focus == FIND || *t->query ? CLEAR : CLOSE); break;
++    case 6: case '/': action(FIND); break;
++    case 2: action(NEW_TAB); break;
++    case 23: action(CLOSE_TAB); break;
++    case '\t': action(NEXT_TAB); break;
++    case '1': action(LIST); break;
++    case '2': action(GRID); break;
++    case '[': action(BACK); break;
++    case ']': action(FORWARD); break;
++    case 0xf1: move_vertical(-1); break;
++    case 0xf2: move_vertical(1); break;
++    case 0xf3: if (t->grid) select_item(fm.selected+1); else action(OPEN); break;
++    case 0xf4: if (t->grid) select_item(fm.selected-1); else action(BACK); break;
++    case '\r': case '\n': if (current()) action(OPEN); break;
+     case 8: case 127: action(UP); break;
+     case 'v': case 'V': action(VOLUMES); break;
+     case 'g': case 'G': action(DISKS); break;
+@@ -534,11 +726,24 @@ static void key(int k)
+     }
+ }
+ 
+-static int row_at(int x,int y)
++static glyph_rect_t cell(int n)
++{
++    int cols = columns(), col = n%cols, width = fm.win->w-side()-22;
++    int start = col*width/cols, end = (col+1)*width/cols;
++    int gap = tab()->grid ? 2 : 0;
++    return (glyph_rect_t){side()+8+start+gap,top()+(n/cols-tab()->first)*pitch()+2,
++                          end-start-2*gap,pitch()-4};
++}
++
++static int item_at(int x,int y)
+ {
+-    if (x < side() || x >= fm.win->w-12 || y < TOP || y >= TOP+visible()*ROW) return -1;
+-    int row = fm.first+(y-TOP)/ROW;
+-    return row < fm.count ? row : -1;
++    if (y < top() || y >= top()+visible()*pitch()) return -1;
++    int cols = columns(), base = (tab()->first+(y-top())/pitch())*cols;
++    for (int n=base; n<base+cols && n<fm.count; ++n) {
++        glyph_rect_t r = cell(n);
++        if (x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h) return n;
++    }
++    return -1;
+ }
+ 
+ static int menu_at(int x,int y)
+@@ -550,13 +755,13 @@ static int menu_at(int x,int y)
+ 
+ static int thumb(void)
+ {
+-    int h = visible()*ROW*visible()/fm.count;
++    int h = visible()*pitch()*visible()/rows();
+     return h < 24 ? 24 : h;
+ }
+ 
+ static void mouse(const lumen_event_t *ev)
+ {
+-    int x = ev->mouse.x, y = ev->mouse.y, row = row_at(x,y);
++    int x = ev->mouse.x, y = ev->mouse.y, row = item_at(x,y);
+     int down = ev->mouse.evtype == LUMEN_MOUSE_DOWN;
+     if (fm.nmenu) {
+         fm.highlight = menu_at(x,y);
+@@ -572,21 +777,27 @@ static void mouse(const lumen_event_t *ev)
+     int id = glyph_ui_pointer(u,x,y,ev->mouse.evtype,ev->mouse.buttons);
+     if (hover != u->hover || pressed != u->pressed || row != fm.hover) fm.dirty = 1;
+     fm.hover = row;
++    if (down && u->focus == FIND && u->hover != FIND && u->hover != CLEAR) {
++        u->focus = 0;
++        fm.dirty = 1;
++    }
+     if (ev->mouse.evtype == LUMEN_MOUSE_UP) {
+         fm.press = -1;
+         fm.scroll = 0;
+         if (id) action(id);
+     } else if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
+-        scroll(fm.first+(ev->mouse.scroll > 0 ? -3 : 3));
++        int distance = tab()->grid ? 1 : 3;
++        scroll(tab()->first+(ev->mouse.scroll > 0 ? -distance : distance));
+     } else if (down && (ev->mouse.buttons & 2)) {
+-        fm.selected = row;
++        if (row >= 0) select_item(row);
++        else { fm.selected = -1; tab()->selection[0] = 0; }
+         context(x,y,0);
+     } else if (down && (ev->mouse.buttons & 1)) {
+         if (row >= 0) {
+             struct timespec time;
+             clock_gettime(CLOCK_MONOTONIC,&time);
+             long now = time.tv_sec*1000+time.tv_nsec/1000000;
+-            select_row(row);
++            select_item(row);
+             if (fm.last == row && now-fm.last_click < g_glyph_theme.double_click_ms) {
+                 fm.last = -1;
+                 action(OPEN);
+@@ -595,41 +806,42 @@ static void mouse(const lumen_event_t *ev)
+             fm.press = fm.last = row;
+             fm.px = x; fm.py = y;
+             fm.last_click = now;
+-        } else if (x >= fm.win->w-12 && fm.count > visible() && y >= TOP) {
++        } else if (x >= fm.win->w-12 && limit() && y >= top() && y < top()+visible()*pitch()) {
+             fm.scroll = 1;
+             fm.offset = thumb()/2;
+         }
+     } else if (ev->mouse.evtype == LUMEN_MOUSE_MOVE && (ev->mouse.buttons&1) &&
+                fm.press >= 0 && abs(x-fm.px)+abs(y-fm.py)>6) {
+         char path[GLYPH_PATH];
+-        entry_t *e = &fm.entries[fm.press];
++        entry_t *e = fm.results[fm.press];
+         int rc = glyph_path_join(path,fm.cwd,e->name);
+         if (!rc) rc = lumen_drag_start(fm.win,LUMEN_DND_MOVE,e->name,path);
+         if (rc) failed(rc);
+         else dprintf(2,"[FILES] drag_start path=%s\n",path);
+         fm.press = fm.last = -1;
+     }
+-    if (fm.scroll && fm.count > visible())
+-        scroll((y-TOP-fm.offset)*(fm.count-visible())/(visible()*ROW-thumb()));
++    if (fm.scroll && limit())
++        scroll((y-top()-fm.offset)*limit()/(visible()*pitch()-thumb()));
+ }
+ 
+ static void drop(const lumen_event_t *ev)
+ {
+     int x = ev->type == LUMEN_EV_DROP ? ev->drop.x : ev->drag.x;
+     int y = ev->type == LUMEN_EV_DROP ? ev->drop.y : ev->drag.y;
+-    int row = row_at(x,y);
++    int row = item_at(x,y);
+     int id = glyph_ui_hit(&fm.ui,x,y);
+     char dir[GLYPH_PATH];
+     strcpy(dir,fm.cwd);
+     fm.drop = -1;
+-    if (row >= 0 && fm.entries[row].folder) {
+-        if (glyph_path_join(dir,fm.cwd,fm.entries[row].name)) return;
++    fm.dirty = 1;
++    if (y < strip()) return; /* never move into a background tab */
++    if (row >= 0 && fm.results[row]->folder) {
++        if (glyph_path_join(dir,fm.cwd,fm.results[row]->name)) return;
+         fm.drop = row;
+     } else if (id == UP) glyph_parent(dir);
+     else if (id == HOME) strcpy(dir,fm.home);
+     else if (id == ROOT) strcpy(dir,"/");
+     else if (id >= BREAD && id < BREAD+fm.ncrumbs) strcpy(dir,fm.crumbs[id-BREAD]);
+-    fm.dirty = 1;
+     if (ev->type == LUMEN_EV_DROP) {
+         fm.drop = -1;
+         transfer(ev->drop.path,dir,ev->drop.op == LUMEN_DND_MOVE);
+@@ -641,118 +853,321 @@ static void button(int id, int x, int y, int w, const char *label, int icon, int
+     glyph_ui_button(&fm.ui,id,(glyph_rect_t){x,y,w,34},role,disabled?GLYPH_DISABLED:0,label,16,icon);
+ }
+ 
++/* Opaque pigment only; glass surfaces stay in Glyph's material pipeline. */
++static uint32_t halfway(uint32_t a, uint32_t b)
++{
++    return (a&b) + (((a^b)&0xfefefe)>>1);
++}
++
++static void chevron(int x, int y)
++{
++    for (int i=-4; i<=4; ++i) {
++        int dx = x+2-abs(i);
++        draw_blend_rect(&fm.surface,dx-1,y+i,3,1,fm.ui.colors.faint,70);
++        draw_px(&fm.surface,dx,y+i,fm.ui.colors.faint);
++    }
++}
++
++/* A 28-unit master, drawn at native resolution in the list and at 2x on
++ * tiles. Cut paper, a turned corner and a lit front lip share the accent. */
++static void pictogram(int kind, int x, int y, int k)
++{
++    surface_t *s = &fm.surface;
++    glyph_colors_t p = fm.ui.colors;
++    uint32_t pearl = glyph_theme_light() ? p.on_accent : p.ink;
++    uint32_t ink = glyph_theme_light() ? p.ink : p.on_accent;
++    uint32_t deep = halfway(p.accent,ink), ice = halfway(p.accent,pearl);
++    uint32_t paper = halfway(ice,pearl);
++#define BOX(a,b,w,h,r,c) draw_rounded_rect(s,x+(a)*k,y+(b)*k,(w)*k,(h)*k,(r)*k,c)
++    if (kind == FOLDER) {
++        uint32_t flap = glyph_theme_light() ? halfway(ice,p.accent) : p.accent;
++        BOX(2,4,12,8,3,deep);
++        BOX(2,7,24,17,3,deep);
++        BOX(4,8,20,12,2,ice);
++        BOX(5,9,18,11,1,pearl);
++        BOX(1,11,26,14,3,halfway(flap,deep));
++        BOX(1,11,26,13,3,flap);
++        BOX(1,11,26,6,3,ice);
++        draw_gradient_v(s,x+k,y+14*k,26*k,7*k,ice,flap);
++        BOX(4,11,20,1,0,paper);
++    } else if (kind == VOLUMES) {
++        BOX(3,4,22,20,4,deep);
++        BOX(4,5,20,15,3,ice);
++        BOX(5,6,18,11,2,paper);
++        BOX(3,16,22,8,3,deep);
++        BOX(6,19,10,1,0,ice);
++        BOX(19,19,3,2,1,pearl);
++    } else {
++        BOX(5,2,13,20,3,deep);
++        BOX(5,8,18,18,3,deep);
++        BOX(6,3,12,19,2,pearl);
++        BOX(6,9,16,16,2,pearl);
++        BOX(6,6,11,11,0,pearl);
++        BOX(14,2,3,1,0,deep);
++        BOX(14,3,3,8,0,pearl);
++        for (int i=0; i<6*k; ++i) {
++            draw_fill_rect(s,x+17*k,y+2*k+i,i+1,1,deep);
++            if (i>=k) draw_fill_rect(s,x+17*k,y+2*k+i,i+1-k,1,ice);
++        }
++        BOX(17,8,6,2,0,deep);
++        BOX(17,8,5,1,0,ice);
++        BOX(17,9,5,1,0,paper);
++        if (kind == AUDIO) {
++            static const int bars[] = {4,8,12,6,9};
++            for (int i=0; i<5; ++i) BOX(7+3*i,16-bars[i]/2,2,bars[i],1,i==2?deep:p.accent);
++        } else if (kind == VIDEO) {
++            BOX(7,11,14,11,2,deep);
++            for (int i=0; i<6*k; ++i)
++                draw_fill_rect(s,x+12*k+i,y+13*k+i/2,1,7*k-i,pearl);
++        } else if (kind == IMAGE) {
++            BOX(7,11,14,11,1,ice);
++            draw_circle_filled(s,x+17*k,y+14*k,2*k,pearl);
++            for (int i=0; i<7*k; ++i)
++                draw_fill_rect(s,x+11*k-i/2,y+15*k+i,k+i,1,deep);
++            for (int i=0; i<5*k; ++i)
++                draw_fill_rect(s,x+16*k-i,y+17*k+i,k+i*2,1,p.accent);
++        } else {
++            BOX(9,8,5,2,1,p.accent);
++            BOX(9,13,10,1,0,deep);
++            BOX(9,16,10,1,0,deep);
++            BOX(9,19,7,1,0,deep);
++        }
++    }
++#undef BOX
++}
++
+ static void sidebar(int id, int y, const char *label, int icon, int active)
+ {
+     glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
+     glyph_rect_t row = {10,y,side()-20,36};
+-    glyph_ui_add(u,id,row,0);
++    glyph_widget_state_t state = glyph_ui_add(u,id,row,0);
+     if (active || u->hover == id)
+-        glyph_ui_box(u,row,9,active ? u->colors.tint : u->colors.raised);
+-    uint32_t ink = active ? u->colors.accent : u->colors.ink;
+-    glyph_ui_symbol(u,(glyph_rect_t){21,y+8,20,20},icon,ink);
+-    glyph_ui_text(u,(glyph_rect_t){51,y,side()-64,36},16,GLYPH_LEFT,label,ink);
++        glyph_ui_box(u,row,10,active ? p.tint : p.raised);
++    if (state == GLYPH_WS_PRESSED) glyph_ui_outline(u,row,10,1,p.accent);
++    if (active) glyph_ui_box(u,(glyph_rect_t){13,y+10,3,16},1,p.accent);
++    glyph_ui_symbol(u,(glyph_rect_t){22,y+8,20,20},icon,active ? p.accent : p.muted);
++    glyph_ui_text(u,(glyph_rect_t){51,y,side()-64,36},16,GLYPH_LEFT,label,active ? p.accent : p.ink);
+ }
+ 
+-static void paint(void)
++static void places(void)
+ {
+-    if (!fm.dirty || done) return;
+-    fm.dirty = 0;
+-    int w = fm.win->w, h = fm.win->h, left = side();
+-    fm.surface = (surface_t){fm.win->backbuf,w,h,fm.win->stride};
+-    surface_t *s = &fm.surface;
+     glyph_ui_t *u = &fm.ui;
+-    glyph_ui_begin_glass(u,s,w);
+     glyph_colors_t p = u->colors;
+-    draw_fill_rect(s,0,0,w,h,p.canvas);
+-    if (left) {
+-        draw_fill_rect(s,0,0,left,h,p.rail);
+-        draw_fill_rect(s,left-1,0,1,h,p.line);
+-        glyph_ui_text(u,(glyph_rect_t){20,14,120,32},23,GLYPH_LEFT,"Places",p.ink);
+-        int home = strcmp(fm.home,"/") && path_within(fm.cwd,fm.home);
+-        sidebar(HOME,62,"Home",GLYPH_HOME,home);
+-        int media = path_within(fm.cwd,"/mnt");
+-        sidebar(ROOT,102,"System",GLYPH_DISK,!home && !media);
+-        sidebar(VOLUMES,142,"Volumes",GLYPH_DISK,media);
+-        sidebar(DISKS,182,"Disk Utility",GLYPH_GRID,0);
+-        draw_fill_rect(s,18,232,left-36,1,p.line);
+-        if (h > 282) sidebar(TERMINAL,244,"Terminal",GLYPH_TERMINAL,0);
+-        if (h > 322) sidebar(REFRESH,284,"Refresh",GLYPH_REFRESH,0);
+-        if (h > 385) sidebar(HIDDEN,h-54,"Hidden files",GLYPH_EYE,fm.hidden);
+-    }
+-    int x = left+12;
+-    button(BACK,x,12,34,"",GLYPH_BACK,GLYPH_SUBTLE,fm.history_pos <= 0);
+-    button(FORWARD,x+36,12,34,"",GLYPH_NEXT,GLYPH_SUBTLE,fm.history_pos+1>=fm.history_len);
+-    button(UP,x+74,12,44,"Up",GLYPH_NONE,GLYPH_NEUTRAL,!strcmp(fm.cwd,"/"));
+-    int volumes = !strcmp(fm.cwd,"/mnt");
+-    if (volumes) button(DISKS,w-142,12,126,"Manage disks",GLYPH_NONE,GLYPH_PRIMARY,0);
+-    else {
+-        button(DOCUMENT,w-142,12,126,"New document",GLYPH_NONE,GLYPH_PRIMARY,0);
+-        if (w-left > 398) button(FOLDER,w-254,12,104,"New folder",GLYPH_NONE,GLYPH_NEUTRAL,0);
++    int h = u->height, left = side();
++    draw_fill_rect(u->surface,0,0,left,h,p.rail);
++    draw_fill_rect(u->surface,left-1,0,1,h,p.line);
++    glyph_ui_text(u,(glyph_rect_t){22,12,114,26},14,GLYPH_LEFT,"PLACES",p.muted);
++    int home = strcmp(fm.home,"/") && path_within(fm.cwd,fm.home);
++    int media = path_within(fm.cwd,"/mnt");
++    sidebar(HOME,44,"Home",GLYPH_HOME,home);
++    sidebar(ROOT,84,"System",GLYPH_DISPLAY,!home && !media);
++    sidebar(VOLUMES,124,"Volumes",GLYPH_DISK,media);
++    draw_fill_rect(u->surface,20,173,left-40,1,p.line);
++    glyph_ui_text(u,(glyph_rect_t){22,182,114,26},14,GLYPH_LEFT,"TOOLS",p.muted);
++    sidebar(TERMINAL,212,"Terminal",GLYPH_TERMINAL,0);
++    sidebar(DISKS,252,"Disk Utility",GLYPH_GRID,0);
++    if (h >= 338) sidebar(REFRESH,292,"Refresh",GLYPH_REFRESH,0);
++    if (h >= 390) sidebar(HIDDEN,h-52,"Hidden files",GLYPH_EYE,tab()->hidden);
++}
++
++static const char *title(const char *path)
++{
++    if (!strcmp(path,"/mnt")) return "Volumes";
++    if (!strcmp(path,"/")) return "System";
++    return !strcmp(path,fm.home) ? "Home" : glyph_leaf(path);
++}
++
++static void tab_strip(void)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
++    /* Give every label equal space, reserving one close affordance. */
++    glyph_rect_t bar = { side()+12,7,u->width-side()-24-28,30 };
++    for (int i=0; i<fm.ntabs; ++i) {
++        glyph_rect_t r = glyph_grid_cell(bar,fm.ntabs,1,4,i,0);
++        int active = i == fm.active;
++        if (i > fm.active) r.x += 28;
++        if (active) r.w += 28;
++        glyph_rect_t label = r;
++        if (active) {
++            glyph_ui_box(u,r,9,p.tint);
++            glyph_rect_t close = glyph_cut_right(&label,28,0);
++            glyph_ui_add(u,CLOSE_TAB,close,0);
++            if (u->hover == CLOSE_TAB) glyph_ui_box(u,glyph_inset(close,3),6,p.raised);
++            glyph_ui_symbol(u,glyph_inset(close,5),GLYPH_CLOSE,p.accent);
++        } else if (u->hover == TAB+i) glyph_ui_box(u,r,9,p.raised);
++        glyph_ui_add(u,TAB+i,label,0);
++        tab_t *t = &fm.tabs[i];
++        glyph_ui_text(u,glyph_inset4(label,0,4,0,8),16,GLYPH_LEFT,
++                      title(t->history[t->pos]),active ? p.accent : p.muted);
++    }
++}
++
++static void toolbar(void)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
++    tab_t *t = tab();
++    int x = side()+12, y = strip()+10, right = u->width-12;
++    button(BACK,x,y,34,"",GLYPH_BACK,GLYPH_SUBTLE,t->pos <= 0);
++    button(FORWARD,x+36,y,34,"",GLYPH_NEXT,GLYPH_SUBTLE,t->pos+1>=t->len);
++    button(UP,x+74,y,38,"Up",GLYPH_NONE,GLYPH_NEUTRAL,!strcmp(fm.cwd,"/"));
++    int new_w = right-x >= 420 ? 58 : 34;
++    right -= new_w;
++    button(NEW_TAB,right,y,new_w,new_w > 34 ? "+ Tab" : "+",GLYPH_NONE,GLYPH_NEUTRAL,fm.ntabs==MAX_TABS);
++    right -= 82;
++    glyph_ui_box(u,(glyph_rect_t){right,y,74,34},10,p.recessed);
++    glyph_ui_button(u,LIST,(glyph_rect_t){right+2,y+2,35,30},GLYPH_SEGMENT,
++                    t->grid ? 0 : GLYPH_SELECTED,"",16,GLYPH_NONE);
++    for (int i=0; i<3; ++i) {
++        uint32_t ink = t->grid ? p.muted : p.accent;
++        glyph_ui_box(u,(glyph_rect_t){right+11,y+10+i*6,2,2},1,ink);
++        glyph_ui_box(u,(glyph_rect_t){right+16,y+10+i*6,12,2},1,ink);
++    }
++    glyph_ui_button(u,GRID,(glyph_rect_t){right+37,y+2,35,30},GLYPH_SEGMENT,
++                    t->grid ? GLYPH_SELECTED : 0,"",16,GLYPH_NONE);
++    glyph_ui_symbol(u,(glyph_rect_t){right+44,y+6,22,22},GLYPH_GRID,t->grid ? p.accent : p.muted);
++    glyph_rect_t field = {x+122,y,right-x-132,34};
++    if (*t->query || u->focus == FIND) {
++        glyph_rect_t clear = glyph_cut_right(&field,28,4);
++        glyph_ui_add(u,CLEAR,clear,0);
++        if (u->hover == CLEAR) glyph_ui_box(u,clear,9,p.tint);
++        glyph_ui_symbol(u,glyph_inset(clear,4),GLYPH_CLOSE,u->hover == CLEAR ? p.accent : p.muted);
++    }
++    glyph_ui_field(u,FIND,field,0,t->query,"Filter",GLYPH_SEARCH);
++    if (field.w >= 160 && !*t->query && u->focus != FIND) {
++        glyph_rect_t shortcut = {field.x+field.w-58,y+6,50,22};
++        glyph_ui_outline(u,shortcut,6,1,p.line);
++        glyph_ui_text(u,shortcut,14,GLYPH_CENTER,"Ctrl+F",p.muted);
+     }
++}
++
++static void location(int volumes)
++{
++    glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
++    int x = side()+10, y = strip()+52, right = u->width-12;
++    if (volumes) {
++        right -= 128;
++        button(DISKS,right,y,128,"Manage disks",GLYPH_NONE,GLYPH_PRIMARY,0);
++    } else {
++        int small = u->width-side() < 460;
++        int doc = small ? 94 : 126, folder = small ? 84 : 102;
++        right -= doc;
++        button(DOCUMENT,right,y,doc,small?"+ File":"New document",GLYPH_NONE,GLYPH_PRIMARY,0);
++        right -= folder+8;
++        button(FOLDER,right,y,folder,small?"+ Folder":"New folder",GLYPH_NONE,GLYPH_NEUTRAL,0);
++    }
++    right -= 8;
+     char path[GLYPH_PATH];
+     strcpy(path,fm.cwd);
+-    int avail = w-left-106, used = 0;
++    int used = 0;
+     fm.ncrumbs = 0;
+     while (fm.ncrumbs < 4) {
+-        const char *text = !strcmp(path,fm.home) ? "Home" :
+-                           !strcmp(path,"/") ? "System" : glyph_leaf(path);
+-        int cw = glyph_ui_width(u,16,text)+26;
+-        if (fm.ncrumbs && used+cw > avail) break;
++        int cw = glyph_ui_width(u,fm.ncrumbs ? 16 : 22,title(path))+(fm.ncrumbs ? 26 : 14);
++        if (fm.ncrumbs && used+cw > right-x) break;
+         strcpy(fm.crumbs[fm.ncrumbs++],path);
+         if (!strcmp(path,"/") || !strcmp(path,fm.home) || !strcmp(path,".")) break;
+         used += cw;
+         glyph_parent(path);
+     }
+     for (int i=fm.ncrumbs-1; i>=0; --i) {
+-        const char *dir = fm.crumbs[i];
+-        const char *label = !strcmp(dir,fm.home) ? "Home" : !strcmp(dir,"/") ? "System" : glyph_leaf(dir);
+-        int width = glyph_ui_width(u,16,label)+16;
+-        if (width > w-92-x) width = w-92-x;
+-        glyph_rect_t r = {x,54,width,32};
++        const char *label = title(fm.crumbs[i]);
++        int width = glyph_ui_width(u,i ? 16 : 22,label)+14;
++        if (width > right-x) width = right-x;
++        glyph_rect_t r = {x,y,width,34};
+         if (i) {
+             glyph_ui_add(u,BREAD+i,r,0);
+             if (u->hover == BREAD+i) glyph_ui_box(u,r,7,p.tint);
+-            glyph_ui_text(u,(glyph_rect_t){x+width,54,10,32},18,GLYPH_CENTER,"/",p.faint);
++            chevron(x+width+6,y+17);
+         }
+-        glyph_ui_text(u,r,16,GLYPH_CENTER,label,i?p.muted:p.ink);
+-        x += width+10;
++        glyph_ui_text(u,r,i ? 16 : 22,GLYPH_CENTER,label,i?p.muted:p.ink);
++        x += width+12;
+     }
+-    glyph_ui_text(u,(glyph_rect_t){w-90,54,62,32},15,GLYPH_RIGHT,volumes?"Access":"Size",p.muted);
+-    draw_fill_rect(s,left,TOP-1,w-left,1,p.line);
+-    if (!fm.count) {
+-        int y = TOP+(h-TOP-FOOT)/2;
+-        glyph_file_symbol(u,(left+w)/2-11,y-48,1,p.accent);
+-        glyph_ui_text(u,(glyph_rect_t){left,y-13,w-left,28},20,GLYPH_CENTER,volumes?"No mounted volumes":"No visible items",p.ink);
+-        glyph_ui_text(u,(glyph_rect_t){left,y+16,w-left,24},15,GLYPH_CENTER,volumes?"Choose Manage disks to mount a drive":"Ctrl+E creates a document here",p.muted);
+-    }
+-    for (int i=0; i<visible() && fm.first+i<fm.count; ++i) {
+-        int n = fm.first+i, y = TOP+ROW*i;
+-        entry_t *e = &fm.entries[n];
+-        glyph_rect_t r = {left+8,y+2,w-left-22,ROW-4};
+-        if (n == fm.selected || n == fm.hover)
+-            glyph_ui_box(u,r,9,n == fm.selected ? p.tint : p.raised);
+-        if (n == fm.drop) glyph_ui_outline(u,r,9,2,p.accent);
+-        glyph_file_symbol(u,left+20,y+8,e->folder,e->folder?p.accent:p.muted);
+-        glyph_ui_text(u,(glyph_rect_t){left+54,y,w-left-158,ROW},17,GLYPH_LEFT,e->name,p.ink);
+-        if (e->volume) glyph_ui_text(u,(glyph_rect_t){w-148,y,120,ROW},15,GLYPH_RIGHT,
+-                                     e->volume==1?"Read only":"Read and write",p.muted);
+-        if (!e->folder) {
+-            char size[32];
+-            if (e->bytes < 1024) snprintf(size,sizeof(size),"%ld B",(long)e->bytes);
+-            else snprintf(size,sizeof(size),"%ld KiB",(long)((e->bytes+1023)/1024));
+-            glyph_ui_text(u,(glyph_rect_t){w-100,y,74,ROW},15,GLYPH_RIGHT,size,p.muted);
++}
++
++static void draw_item(int n)
++{
++    entry_t *e = fm.results[n];
++    glyph_ui_t *u = &fm.ui;
++    glyph_colors_t p = u->colors;
++    glyph_rect_t r = cell(n);
++    int selected = n == fm.selected, grid = tab()->grid;
++    if (selected || n == fm.hover) {
++        glyph_ui_box(u,r,10,selected ? p.tint : p.raised);
++        if (selected) {
++            glyph_ui_outline(u,r,10,1,grid && u->focus != FIND ? p.accent : p.line);
++            if (!grid) glyph_ui_box(u,(glyph_rect_t){r.x+4,r.y+8,3,18},1,p.accent);
+         }
+     }
+-    if (fm.count > visible()) {
+-        int y = TOP+fm.first*(visible()*ROW-thumb())/(fm.count-visible());
++    if (n == fm.press) draw_blend_rounded_rect(u->surface,r.x,r.y,r.w,r.h,10,p.accent,28);
++    if (n == fm.drop) glyph_ui_outline(u,r,10,2,p.accent);
++    int kind = e->volume ? VOLUMES : e->folder ? FOLDER : file_type(extension(e->name));
++    char size[32];
++    const char *detail = e->volume ? (e->volume==1 ? "Read only" : "Read and write") : "Folder";
++    if (!e->folder) {
++        if (e->bytes < 1024) snprintf(size,sizeof(size),"%ld B",(long)e->bytes);
++        else snprintf(size,sizeof(size),"%ld KiB",(long)((e->bytes-1)/1024+1));
++        detail = size;
++    }
++    if (grid) {
++        pictogram(kind,r.x+r.w/2-28,r.y+2,2);
++        glyph_ui_text(u,(glyph_rect_t){r.x+6,r.y+57,r.w-12,20},16,GLYPH_CENTER,e->name,p.ink);
++        glyph_ui_text(u,(glyph_rect_t){r.x+5,r.y+76,r.w-10,18},14,GLYPH_CENTER,detail,p.muted);
++    } else {
++        int meta = e->volume ? 116 : e->folder ? 22 : 94;
++        pictogram(kind,r.x+13,r.y+3,1);
++        glyph_ui_text(u,glyph_inset4(r,0,meta+22,0,52),17,GLYPH_LEFT,e->name,p.ink);
++        if (kind == FOLDER) chevron(r.x+r.w-19,r.y+r.h/2);
++        else glyph_ui_text(u,(glyph_rect_t){r.x+r.w-14-meta,r.y,meta,r.h},15,GLYPH_RIGHT,detail,p.muted);
++    }
++}
++
++static void paint(void)
++{
++    if (!fm.dirty || done) return;
++    fm.dirty = 0;
++    int w = fm.win->w, h = fm.win->h, left = side();
++    fm.surface = (surface_t){fm.win->backbuf,w,h,fm.win->stride};
++    surface_t *s = &fm.surface;
++    glyph_ui_t *u = &fm.ui;
++    glyph_ui_begin_glass(u,s,w);
++    glyph_colors_t p = u->colors;
++    draw_fill_rect(s,0,0,w,h,p.canvas);
++    if (left) places();
++    if (strip()) tab_strip();
++    toolbar();
++    int volumes = !strcmp(fm.cwd,"/mnt"), filtered = !!*tab()->query;
++    location(volumes);
++    draw_fill_rect(s,left,top()-1,w-left,1,p.line);
++    if (!fm.count) {
++        int y = top()+(h-top()-FOOT)/2, x = (left+w)/2;
++        if (filtered) glyph_ui_symbol(u,(glyph_rect_t){x-22,y-50,44,44},GLYPH_SEARCH,p.accent);
++        else pictogram(volumes ? VOLUMES : FOLDER,x-28,y-57,2);
++        glyph_ui_text(u,(glyph_rect_t){left,y,w-left,28},21,GLYPH_CENTER,
++                      filtered?"No matches":volumes?"No mounted volumes":"No visible items",p.ink);
++        glyph_ui_text(u,(glyph_rect_t){left,y+28,w-left,24},16,GLYPH_CENTER,
++                      filtered?"Try a shorter name or press Esc to clear":
++                      volumes?"Choose Manage disks to mount a drive":"Ctrl+E creates a document here",p.muted);
++    }
++    int first = tab()->first*columns();
++    for (int i=first; i<fm.count && i<first+visible()*columns(); ++i) draw_item(i);
++    if (limit()) {
++        int y = top()+tab()->first*(visible()*pitch()-thumb())/limit();
+         glyph_ui_box(u,(glyph_rect_t){w-9,y,5,thumb()},2,p.faint);
+     }
+     draw_fill_rect(s,left,h-FOOT,w-left,1,p.line);
+     char count[36];
+-    snprintf(count,sizeof(count),"%d item%s",fm.count,fm.count==1?"":"s");
+-    glyph_ui_text(u,(glyph_rect_t){left+18,h-FOOT,w-left-120,FOOT},15,GLYPH_LEFT,
+-        *fm.message ? fm.message : "Ctrl+T opens Terminal here",fm.error?p.error:p.muted);
+-    glyph_ui_text(u,(glyph_rect_t){w-92,h-FOOT,70,FOOT},15,GLYPH_RIGHT,count,p.muted);
++    if (filtered) snprintf(count,sizeof(count),"%d of %d%s",fm.count,fm.total,fm.limited?"+":"");
++    else snprintf(count,sizeof(count),"%d%s item%s",fm.total,fm.limited?"+":"",fm.total==1?"":"s");
++    const char *hint = u->focus == FIND && !fm.count ? "Backspace to edit · Ctrl+U to clear" :
++                       u->focus == FIND ? "Enter to open · Tab to browse · Esc to clear" :
++                       filtered ? "Ctrl+F to edit · Esc to clear" :
++                       tab()->grid && current() ? current()->name : "Ctrl+T opens Terminal here";
++    glyph_ui_text(u,(glyph_rect_t){left+18,h-FOOT,w-left-122,FOOT},15,GLYPH_LEFT,
++                  *fm.message ? fm.message : hint,fm.error?p.error:p.muted);
++    glyph_ui_text(u,(glyph_rect_t){w-96,h-FOOT,78,FOOT},15,GLYPH_RIGHT,count,filtered?p.accent:p.muted);
+     if (fm.nmenu) {
+         glyph_rect_t r = {fm.mx,fm.my,194,fm.nmenu*32+12};
+         glyph_ui_box(u,r,13,p.raised);
+@@ -762,6 +1177,8 @@ static void paint(void)
+             if (fm.highlight == i) glyph_ui_box(u,line,8,p.tint);
+             glyph_ui_text(u,glyph_inset4(line,0,8,0,10),16,GLYPH_LEFT,fm.menu[i].label,
+                           fm.menu[i].cmd == REMOVE?p.error:p.ink);
++            if (fm.remember && fm.menu[i].cmd == DEFAULT)
++                glyph_ui_symbol(u,(glyph_rect_t){line.x+152,line.y+6,20,20},GLYPH_CHECK,p.accent);
+         }
+     }
+     if (fm.modal) glyph_dialog_draw(&fm.dialog,s);
+@@ -777,11 +1194,50 @@ static void publish(void)
+     for (size_t i=0; i<sizeof(items)/sizeof(*items); ++i) \
+         glyph_menu_add_item(&menu,col,items[i].label,items[i].cmd); \
+ } while (0)
+-    GROUP("File",file); GROUP("Edit",edit); GROUP("Go",go); GROUP("View",view);
++    GROUP("File",file); GROUP("Edit",edit); GROUP("Go",go); GROUP("View",view); GROUP("Tabs",tabs);
+ #undef GROUP
+     lumen_window_set_menu(fm.win,&menu);
+ }
+ 
++static void handle(const lumen_event_t *ev)
++{
++    /* Lumen may discard paste requests when we lose focus. */
++    if (ev->type == LUMEN_EV_FOCUS && !ev->focus.focused) fm.paste_dir[0] = 0;
++    if (ev->type == LUMEN_EV_PASTE) {
++        int same_dir = !strcmp(fm.paste_dir,fm.cwd);
++        fm.paste_dir[0] = 0;
++        if (fm.modal) return;
++        if (!same_dir) { message("Folder changed · Paste cancelled",0); return; }
++    }
++    if (ev->type == LUMEN_EV_THEME) {
++        glyph_theme_load();
++        fm.dirty = 1;
++    } else if (ev->type == LUMEN_EV_RESIZED) {
++        if (!lumen_window_apply_resize(fm.win,ev->resized.new_w,ev->resized.new_h)) reflow();
++    } else if (fm.modal) {
++        if (ev->type == LUMEN_EV_MOUSE || ev->type == LUMEN_EV_KEY) {
++            int rc = glyph_dialog_event(&fm.dialog,ev);
++            fm.dirty = 1;
++            if (rc == GLYPH_CANCELLED) { fm.modal = 0; dprintf(2,"[FILES] cancelled\n"); }
++            if (rc == GLYPH_ACCEPTED) confirm();
++        }
++    } else if (ev->type == LUMEN_EV_MENU_INVOKE) action(ev->menu.command);
++    else if (ev->type == LUMEN_EV_KEY && ev->key.pressed) key(ev->key.keycode);
++    else if (ev->type == LUMEN_EV_MOUSE) mouse(ev);
++    else if (ev->type == LUMEN_EV_FOCUS && ev->focus.focused && fm.press < 0) {
++        refresh(NULL);
++    } else if (ev->type == LUMEN_EV_PASTE) {
++        if (!ev->clip.kind) message("Copy a file or folder first",1);
++        else {
++            int cut = ev->clip.kind == LUMEN_CLIP_CUT;
++            transfer(ev->clip.data,fm.cwd,cut);
++            if (cut && !fm.error && access(ev->clip.data,F_OK) && errno == ENOENT)
++                lumen_copy(fm.win,LUMEN_CLIP_TEXT,"");
++        }
++    } else if (ev->type == LUMEN_EV_DRAG_LEAVE) { fm.drop = -1; fm.dirty = 1; }
++    else if (ev->type == LUMEN_EV_DRAG_OVER || ev->type == LUMEN_EV_DROP) drop(ev);
++}
++
+ int main(int argc,char **argv)
+ {
+     const char *home = getenv("HOME");
+@@ -800,8 +1256,9 @@ int main(int argc,char **argv)
+         if (strlen(path) >= sizeof(start) || chdir(path) || !getcwd(start,sizeof(start))) return 1;
+         path = start;
+     }
+-    if (!navigate(path,1)) {
+-        if (!navigate("/",1)) return 1;
++    fm.ntabs = 1;
++    if (!navigate(path,VISIT)) {
++        if (!navigate("/",VISIT)) return 1;
+         message("Could not open the requested folder",1);
+     }
+     paint();
+@@ -810,43 +1267,8 @@ int main(int argc,char **argv)
+         lumen_event_t ev;
+         int n = lumen_wait_event(fd,&ev,pending_children ? 250 : -1);
+         reap_openers();
+-        if (n < 0) break;
+-        if (!n) { if (fm.dirty) paint(); continue; }
+-        if (ev.type == LUMEN_EV_THEME) {
+-            glyph_theme_load();
+-            fm.dirty = 1;
+-        }
+-        if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+-        if (ev.type == LUMEN_EV_RESIZED) {
+-            if (!lumen_window_apply_resize(fm.win,ev.resized.new_w,ev.resized.new_h)) {
+-                fm.nmenu = fm.scroll = 0;
+-                fm.press = -1;
+-                scroll(fm.first);
+-                select_row(fm.selected);
+-            }
+-        } else if (fm.modal) {
+-            if (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY) {
+-                int rc = glyph_dialog_event(&fm.dialog,&ev);
+-                fm.dirty = 1;
+-                if (rc == GLYPH_CANCELLED) { fm.modal = 0; dprintf(2,"[FILES] cancelled\n"); }
+-                if (rc == GLYPH_ACCEPTED) confirm();
+-            }
+-        } else if (ev.type == LUMEN_EV_MENU_INVOKE) action(ev.menu.command);
+-        else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) key(ev.key.keycode);
+-        else if (ev.type == LUMEN_EV_MOUSE) mouse(&ev);
+-        else if (ev.type == LUMEN_EV_FOCUS && ev.focus.focused && fm.press < 0) {
+-            refresh(NULL);
+-        }
+-        else if (ev.type == LUMEN_EV_PASTE) {
+-            if (!ev.clip.kind) message("Copy a file or folder first",1);
+-            else {
+-                int cut = ev.clip.kind == LUMEN_CLIP_CUT;
+-                transfer(ev.clip.data,fm.cwd,cut);
+-                if (cut && !fm.error && access(ev.clip.data,F_OK) && errno == ENOENT)
+-                    lumen_copy(fm.win,LUMEN_CLIP_TEXT,"");
+-            }
+-        } else if (ev.type == LUMEN_EV_DRAG_LEAVE) { fm.drop = -1; fm.dirty = 1; }
+-        else if (ev.type == LUMEN_EV_DRAG_OVER || ev.type == LUMEN_EV_DROP) drop(&ev);
++        if (n < 0 || (n && ev.type == LUMEN_EV_CLOSE_REQUEST)) break;
++        if (n) handle(&ev);
+         paint();
+     }
+     reap_openers();
+diff --git a/test/client_test.c b/test/client_test.c
+new file mode 100644
+index 0000000..32173be
+--- /dev/null
++++ b/test/client_test.c
+@@ -0,0 +1,372 @@
++/* make check: drive the real client, chooser, renderer and Lumen frames
++ * without a desktop. Substitute only guest spawn and resize allocation. */
++#define _GNU_SOURCE
++#include <assert.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++static long spawn(int, const char *, char **, char **, int, int);
++#define syscall spawn
++#define lumen_window_apply_resize allocate_window
++#define main files_main
++#include "../src/main.c"
++#undef main
++#undef lumen_window_apply_resize
++#undef syscall
++
++static lumen_window_t window;
++static int peer;
++static char opened[GLYPH_PATH], program[GLYPH_PATH];
++
++static long spawn(int call, const char *app, char **args, char **env, int count, int flags)
++{
++    static int pid = 100;
++    assert(call == SYS_SPAWN && env && count == 2 && !flags && !args[2]);
++    assert(!strcmp(app,args[0]));
++    strcpy(program,app);
++    strcpy(opened,args[1]);
++    return ++pid;
++}
++
++int allocate_window(lumen_window_t *w, int width, int height)
++{
++    free(w->shared);
++    free(w->backbuf);
++    w->w = w->stride = width;
++    w->h = height;
++    w->backbuf = calloc(width*height,sizeof(uint32_t));
++    w->shared = calloc(width*height,sizeof(uint32_t));
++    assert(w->backbuf && w->shared);
++    return 0;
++}
++
++static void frame(unsigned op, void *payload, size_t len)
++{
++    lumen_msg_hdr_t h;
++    assert(recv(peer,&h,sizeof(h),MSG_DONTWAIT) == sizeof(h));
++    assert(h.op == op && h.len == len);
++    assert(recv(peer,payload,len,MSG_DONTWAIT) == (ssize_t)len);
++}
++
++static void redraw(void)
++{
++    fm.dirty = 1;
++    paint();
++    lumen_damage_t dmg;
++    frame(LUMEN_OP_DAMAGE,&dmg,sizeof(dmg));
++    assert(dmg.window_id == window.id);
++    for (int i=0; i<fm.ui.count; ++i) {
++        glyph_rect_t r = fm.ui.order[i].pixels;
++        assert(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0);
++        assert(r.x+r.w <= window.w && r.y+r.h <= window.h);
++        for (int j=0; j<i; ++j) {
++            glyph_rect_t b = fm.ui.order[j].pixels;
++            assert(r.x+r.w <= b.x || r.y+r.h <= b.y || b.x+b.w <= r.x || b.y+b.h <= r.y);
++        }
++    }
++    assert(top()+pitch()*visible() <= window.h-FOOT);
++    for (int i=tab()->first*columns(); i<fm.count && i<(tab()->first+visible())*columns(); ++i) {
++        glyph_rect_t r = cell(i);
++        assert(item_at(r.x+r.w/2,r.y+r.h/2) == i);
++    }
++}
++
++static void resize(int w, int h)
++{
++    handle(&(lumen_event_t){.type=LUMEN_EV_RESIZED,.resized={w,h}});
++    redraw();
++}
++static void press(int k)
++{
++    handle(&(lumen_event_t){.type=LUMEN_EV_KEY,.key={.pressed=1,.keycode=k}});
++}
++static void type(const char *text)
++{
++    while (*text) press(*text++);
++}
++static void point(int x,int y,int event,int buttons)
++{
++    handle(&(lumen_event_t){.type=LUMEN_EV_MOUSE,.mouse={x,y,buttons,event,0}});
++}
++static void click(int id)
++{
++    redraw();
++    for (int i=0; i<fm.ui.count; ++i) {
++        if (fm.ui.order[i].id != id) continue;
++        glyph_rect_t r = fm.ui.order[i].pixels;
++        int x = r.x+r.w/2, y = r.y+r.h/2;
++        point(x,y,LUMEN_MOUSE_DOWN,1);
++        redraw();
++        point(x,y,LUMEN_MOUSE_UP,0);
++        return;
++    }
++    assert(!"missing control");
++}
++static void focus(void)
++{
++    handle(&(lumen_event_t){.type=LUMEN_EV_FOCUS,.focus={1}});
++}
++static void selected(const char *name)
++{
++    assert(current() && !strcmp(current()->name,name));
++}
++static void drag(int x, int y, const char *file)
++{
++    point(x,y,LUMEN_MOUSE_DOWN,1);
++    point(x+62,y+4,LUMEN_MOUSE_MOVE,1);
++    lumen_drag_start_t d;
++    frame(LUMEN_OP_DRAG_START,&d,sizeof(d));
++    assert(d.op == LUMEN_DND_MOVE && !strcmp(d.path,file));
++    point(x+62,y+4,LUMEN_MOUSE_UP,0);
++}
++static void paste(lumen_clip_t clip)
++{
++    press(22);
++    uint32_t id;
++    frame(LUMEN_OP_PASTE,&id,sizeof(id));
++    assert(id == window.id);
++    handle(&(lumen_event_t){.type=LUMEN_EV_PASTE,.clip=clip});
++}
++
++static void documents(void)
++{
++    publish();
++    lumen_set_menu_t menu;
++    frame(LUMEN_OP_SET_MENU,&menu,sizeof(menu));
++    assert(!strcmp(menu.cols[0].title,"File") && menu.cols[0].items[0].command == FOLDER);
++    handle(&(lumen_event_t){.type=LUMEN_EV_MENU_INVOKE,.menu={FOLDER}});
++    type("journal\n");
++    selected("journal");
++    press('\n');
++    press(5);
++    type("notes.txt\n");
++    char note[GLYPH_PATH];
++    assert(!glyph_path_join(note,fm.cwd,"notes.txt"));
++    assert(!strcmp(program,opener[EDITOR]) && !strcmp(opened,note));
++    focus();
++    selected("notes.txt");
++    press(3);
++    lumen_clip_t clip;
++    frame(LUMEN_OP_COPY,&clip,sizeof(clip));
++    assert(clip.kind == LUMEN_CLIP_FILE && !strcmp(clip.data,note));
++    paste(clip);
++    assert(fm.modal == DUPLICATE);
++    press(21); type("draft.txt\n");
++    selected("draft.txt");
++    press(18); press(21); type("review.txt\n");
++    selected("review.txt");
++    press(20);
++    assert(!strcmp(program,opener[TERMINAL]) && !strcmp(opened,fm.cwd));
++    focus();
++    press(14); type("archive\n");
++    selected("archive");
++    press('\n');
++    paste(clip);
++    selected("notes.txt");
++    paste(clip);
++    assert(fm.modal == REPLACE);
++    press('\n');
++    assert(!fm.modal);
++    press(8);
++    selected("archive");
++    resize(638,638);
++    /* 1280x800 left tile: client origin (1,65), document_guest.py. */
++    drag(278-1,217-65,note);
++    press('M');
++    assert(fm.menu[0].cmd == OPEN && fm.menu[1].cmd == OPEN_WITH);
++    press(0xf2); press(0xf2); press('\n');
++    assert(fm.nmenu && fm.menu[0].cmd == DEFAULT);
++    press(27);
++    assert(!fm.nmenu && !done);
++    press(8);
++}
++
++static void filtering(void)
++{
++    press(6);
++    type("mvg.12");
++    assert(fm.ui.focus == FIND && !strcmp(tab()->query,"mvg.12") && !fm.count);
++    assert(!fm.nmenu && !tab()->hidden && !tab()->grid && !current());
++    press('\n'); press(4);
++    assert(!fm.modal && !done);
++    press(21); type("oTEs.tXx"); press(127);
++    selected("Notes.txt");
++    /* No per-keystroke re-scan. Focus refresh and Ctrl+L preserve the
++     * filter and selected path, even as other results come and go. */
++    assert(!glyph_file_write("More notes.txt","!",1,0));
++    press('t');
++    assert(fm.count == 1);
++    focus();
++    assert(fm.count == 2 && fm.ui.focus == FIND);
++    selected("Notes.txt");
++    press(12); press(0xf1);
++    selected("More notes.txt");
++    press('\t'); press('m');
++    assert(fm.nmenu && !fm.ui.focus);
++    press(27); press(3);
++    lumen_clip_t clip;
++    frame(LUMEN_OP_COPY,&clip,sizeof(clip));
++    assert(!strcmp(glyph_leaf(clip.data),"More notes.txt"));
++    press(18); press(21); type("renamed.txt\n");
++    selected("renamed.txt");
++    assert(!*tab()->query && !access("renamed.txt",F_OK) && !access("Notes.txt",F_OK));
++    click(FIND); type("notes");
++    assert(fm.count == 1);
++    click(CLEAR);
++    assert(!*tab()->query && !fm.ui.focus && fm.total == fm.count);
++    selected("Notes.txt");
++    press('.'); type("/notes");
++    assert(fm.count == 2);
++    press(27);
++    assert(!done && !*tab()->query && !fm.ui.focus);
++    press('.');
++    type("/.pnG\n");
++    assert(!strcmp(program,opener[IMAGE]) && !strcmp(glyph_leaf(opened),"Vista.PNG"));
++    press(27);
++}
++
++static void tab_views(void)
++{
++    resize(398,300);
++    click(GRID);
++    assert(tab()->grid && !side() && columns() == 3);
++    type("/jects\t");
++    selected("Projects");
++    glyph_rect_t r = cell(0);
++    lumen_event_t ev = {.type=LUMEN_EV_DROP,.drop={.x=r.x+12,.y=r.y+12,.op=LUMEN_DND_COPY}};
++    assert(!glyph_path_join(ev.drop.path,fm.cwd,"Notes.txt"));
++    handle(&ev);
++    assert(!access("Projects/Notes.txt",F_OK));
++    selected("Projects");
++    press('m'); press(0xf1); press('\n');
++    assert(fm.ntabs == 2 && fm.active == 1 && !strcmp(glyph_leaf(fm.cwd),"Projects"));
++    assert(!*tab()->query && tab()->grid);
++    click(LIST);
++    press('.');
++    press('['); assert(!strcmp(fm.cwd,fm.home));
++    press(']'); selected("Notes.txt");
++    press('\t');
++    assert(!fm.active && !tab()->hidden && tab()->grid && !strcmp(tab()->query,"jects"));
++    selected("Projects");
++    /* The clipboard response can arrive after a tab switch. A delayed
++     * Ctrl+V must not move the file into a different folder. */
++    lumen_clip_t clip = {.kind=LUMEN_CLIP_CUT};
++    assert(!glyph_path_join(clip.data,fm.cwd,"renamed.txt"));
++    press(22);
++    uint32_t id;
++    frame(LUMEN_OP_PASTE,&id,sizeof(id));
++    click(TAB+1);
++    assert(!tab()->grid && tab()->hidden && !strcmp(glyph_leaf(fm.cwd),"Projects"));
++    handle(&(lumen_event_t){.type=LUMEN_EV_PASTE,.clip=clip});
++    assert(!access("renamed.txt",F_OK) && access("Projects/renamed.txt",F_OK));
++    clip.kind = LUMEN_CLIP_FILE;
++    paste(clip);
++    selected("renamed.txt");
++    click(NEW_TAB); press(2); press(2);
++    assert(fm.ntabs == MAX_TABS && fm.active == MAX_TABS-1);
++    press(8); press('2'); press(6);
++    redraw();
++    press(27); press(23);
++    assert(fm.ntabs == 3 && !strcmp(glyph_leaf(fm.cwd),"Projects"));
++    click(TAB); click(CLOSE_TAB);
++    assert(fm.ntabs == 2 && !fm.active && !tab()->grid);
++    press(23);
++    assert(fm.ntabs == 1 && !strip());
++    press(8); press('.');
++
++    /* A tab isn't a cache of file handles. Lose the folder while away. */
++    press(14); type("temporary\n\n");
++    assert(!strcmp(glyph_leaf(fm.cwd),"temporary"));
++    press(2); press(8);
++    assert(!rmdir("temporary"));
++    press('\t');
++    assert(!strcmp(fm.cwd,fm.home) && fm.error);
++    press(23);
++    assert(fm.ntabs == 1 && !fm.error);
++}
++
++static void scrolling(void)
++{
++    for (int i=0; i<46; ++i) {
++        char leaf[32];
++        snprintf(leaf,sizeof(leaf),"record-%02d.txt",i);
++        assert(!glyph_file_write(leaf,"",0,0));
++    }
++    focus();
++    press('2'); type("/record\t");
++    assert(fm.count == 46);
++    for (int i=0; i<15; ++i) press(0xf2);
++    selected("record-45.txt");
++    assert(tab()->first == limit());
++    handle(&(lumen_event_t){.type=LUMEN_EV_MOUSE,.mouse={.evtype=LUMEN_MOUSE_WHEEL,.scroll=1}});
++    assert(tab()->first == limit()-1);
++    focus();
++    assert(tab()->first == limit()-1);
++    press(2); press('\t');
++    assert(!fm.active && tab()->first == limit()-1);
++    press('\t'); press(23);
++    press(0xf2);
++    assert(tab()->first == limit());
++    redraw();
++    assert(item_at(cell(45).x+5,cell(45).y+6) == 45);
++    assert(item_at(cell(46).x+5,cell(46).y+6) < 0);
++    press(0xf4); press(0xf3);
++    selected("record-45.txt");
++    press(2); press(27); press('1'); press('\t');
++    assert(tab()->grid && fm.count == 46 && tab()->first == limit());
++    selected("record-45.txt");
++    for (int light=0; light<=1; ++light) {
++        glyph_theme_set_light(light);
++        resize(398,300);
++        resize(638,638);
++        resize(640,480);
++        resize(960,720);
++        selected("record-45.txt");
++        assert(tab()->first == limit());
++    }
++    glyph_rect_t r = cell(45);
++    char path[GLYPH_PATH];
++    assert(!glyph_path_join(path,fm.cwd,"record-45.txt"));
++    drag(r.x+20,r.y+30,path);
++    point(r.x+10,r.y+10,LUMEN_MOUSE_DOWN,1);
++    press(6); press('z');
++    assert(!fm.count && fm.press < 0 && fm.last < 0 && !tab()->first);
++    press(27); press(27);
++    assert(done);
++}
++
++int main(int argc,char **argv)
++{
++    if (argc>1 && *argv[1]) {
++        g_font_ui = font_load(argv[1]);
++        assert(g_font_ui);
++    }
++    char root[] = "client.XXXXXX";
++    assert(mkdtemp(root) && !chdir(root) && getcwd(fm.home,sizeof(fm.home)));
++    assert(!mkdir("Projects",0755));
++    const char *files[] = {"Notes.txt",".Notes.txt","Vista.PNG","Track.wav","Preview.mp4"};
++    for (size_t i=0; i<sizeof(files)/sizeof(*files); ++i)
++        assert(!glyph_file_write(files[i],"abc",3,0));
++    int pair[2];
++    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
++    window.id = 5;
++    window.fd = pair[0];
++    peer = pair[1];
++    fm.win = &window;
++    fm.ntabs = 1;
++    allocate_window(&window,640,480);
++    assert(navigate(fm.home,VISIT));
++    redraw();
++    assert(((uint32_t *)window.shared)[320] == fm.ui.colors.canvas);
++    assert(((uint32_t *)window.shared)[24*640+4] == fm.ui.colors.rail);
++    documents();
++    filtering();
++    tab_views();
++    scrolling();
++    free(window.shared);
++    free(window.backbuf);
++    close(peer);
++    close(window.fd);
++    puts("client_test: document, filter, tab, grid, resize and drag checks passed");
++    return 0;
++}

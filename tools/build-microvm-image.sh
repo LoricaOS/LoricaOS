@@ -24,21 +24,24 @@ OUT="build/microvm"
 BUNDLE="build/loricaos-microvm-${VERSION}.tar.gz"
 
 echo "[microvm] LoricaOS $VERSION on Aegis microvm kernel v$MVK_VERSION"
-rm -rf "$OUT"; mkdir -p "$OUT"
-
-# 1. microVM kernel (PVH, no ACPI/PCI, virtio-mmio) — from the Aegis release.
+# CI can reuse the exact module extracted from the server ISO.
+if [[ $# == 0 ]]; then
+    "${MAKE:-make}" build/rootfs-server.img >/dev/null
+    set -- build/rootfs-server.img
+elif [[ $# != 1 || ! -f $1 ]]; then
+    echo "usage: $0 [server-rootfs.img]" >&2
+    exit 2
+fi
+mkdir -p "$OUT"
 bash tools/fetch-kernel.sh "$MVK_VERSION" "$OUT/aegis-microvm.elf" microvm
-
-# 2. server rootfs — reuse the raw ext2 the ISO build already produces.
-echo "[microvm] building server rootfs (raw ext2)"
-make build/rootfs-server.img >/dev/null
-cp build/rootfs-server.img "$OUT/rootfs.ext2"
+# A disk, unlike a RAM module, cannot rely on the loader to supply trailing zeroes.
+python3 tools/build-install-media.py --expand "$1" "$OUT/rootfs.ext2"
+e2fsck -fn "$OUT/rootfs.ext2"
 ROOTMB=$(( ( $(stat -c%s "$OUT/rootfs.ext2") + 1048575 ) / 1048576 ))
 echo "[microvm] rootfs.ext2: ${ROOTMB} MiB"
 
 # 3. Firecracker config. Paths are relative — run firecracker from the extracted
-#    dir. Block + serial only; networking is opt-in (see README) so the bundle
-#    boots with zero host setup (LoricaOS's dhcp just exits when there's no NIC).
+#    dir. Block, entropy and serial only; networking is opt-in.
 cat > "$OUT/vm.json" <<JSON
 {
   "boot-source": {
@@ -53,6 +56,7 @@ cat > "$OUT/vm.json" <<JSON
       "is_read_only": false
     }
   ],
+  "entropy": {},
   "machine-config": { "vcpu_count": 1, "mem_size_mib": 512 }
 }
 JSON
@@ -64,7 +68,9 @@ cat > "$OUT/README.md" <<'MD'
 A LoricaOS **server** image that boots straight into a microVM — no bootloader,
 no BIOS/UEFI, no PCI. The Aegis "microvm" kernel does PVH direct boot, discovers
 its disk + NIC over **virtio-mmio**, and mounts the ext2 rootfs off a virtio-blk
-device. Boots to a console `login:` in well under a second.
+device. This is not a Linux Subsystem for Aegis (LSA) distribution.
+Use a fresh writable copy of the disk for each VM. The test image logs in
+with `live` / `live`; keep it isolated. Changes persist in that disk.
 
 ## Contents
 
@@ -76,19 +82,19 @@ device. Boots to a console `login:` in well under a second.
 
 ## Firecracker
 
-Needs `/dev/kvm`. From the extracted directory:
+Needs `/dev/kvm` and a Firecracker version with an entropy device. From
+the extracted directory:
 
 ```
 firecracker --no-api --config-file vm.json
 ```
 
-The guest serial is on the firecracker process stdio. `poweroff` inside the
-guest cleanly stops the microVM (the no-ACPI kernel triggers a triple fault the
-VMM honors); the orchestrator can also stop it via the Firecracker API.
+The guest serial is on the Firecracker process stdio. Sync the filesystem
+before stopping the VM. The preview has been tested on QEMU, not KVM.
 
 ### Networking (optional)
 
-The default `vm.json` has no NIC (dhcp exits cleanly without one). To add one,
+The default `vm.json` has no NIC. To add one,
 create a host tap and a `network-interfaces` entry:
 
 ```
@@ -105,17 +111,22 @@ then add to `vm.json`:
 
 ```
 cloud-hypervisor --kernel aegis-microvm.elf --cmdline "boot=text console=ttyS0" \
-  --disk path=rootfs.ext2 --serial tty --console off --cpus boot=1 --memory size=512M
+  --disk path=rootfs.ext2 --rng src=/dev/urandom \
+  --serial tty --console off --cpus boot=1 --memory size=512M
 ```
 
 ## QEMU microvm (no KVM needed — software emulation)
+
+Do not omit the entropy source: the default emulated CPU alone may not
+seed the random pool, and Aegis will refuse to start init.
 
 ```
 qemu-system-x86_64 -machine microvm -global virtio-mmio.force-legacy=false \
   -kernel aegis-microvm.elf -append "boot=text console=ttyS0" \
   -drive id=root,file=rootfs.ext2,format=raw,if=none \
   -device virtio-blk-device,drive=root \
-  -nodefaults -serial stdio -no-reboot -m 512M
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-device,rng=rng0 \
+  -nodefaults -display none -serial stdio -no-reboot -m 512M
 ```
 MD
 

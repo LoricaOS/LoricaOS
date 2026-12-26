@@ -1,0 +1,1910 @@
+diff --git a/Makefile b/Makefile
+index 001eb59..a77014f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -51,5 +51,5 @@ check:
+ 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+ 	g="$(GLYPH_SRC)/lib/glyph"; \
+ 	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+-	    -I"$$g" test/model.c "$$g/draft.c" "$$g/recovery.c" "$$g/document.c" "$$g/file_dialog.c" "$$g/lumen_client.c" "$$g/draw.c" "$$g/layout.c" "$$g/controls.c" "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/check"; \
+-	"$$tmp/check" "$$tmp"
++	    -I"$$g" -DGLYPH_CLAIM_DIR='"."' test/model.c "$$g/recovery.c" "$$g/document.c" "$$g/file_dialog.c" "$$g/lumen_client.c" "$$g/draw.c" "$$g/layout.c" "$$g/controls.c" "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/check"; \
++	"$$tmp/check" "$$tmp" "$(TEST_FONT)"
+diff --git a/README.md b/README.md
+index 154a3b3..d287774 100644
+--- a/README.md
++++ b/README.md
+@@ -25,20 +25,40 @@ the graphical stack:
+ 
+ ## What it does
+ 
+-One document per window, `argv[1]` or `$HOME/untitled.txt` by default.
+-Ctrl+N starts a blank document, Ctrl+O opens, Ctrl+S saves, Ctrl+G saves
+-as, and Ctrl+W or Escape requests close. The chooser accepts absolute paths
+-or leaf names in the displayed directory. Ctrl+U clears its field.
+-
+-Use Ctrl+A, mouse selection and Ctrl+C/X/V, or drop a file from Files.
+-Opening another file, closing or requesting sign-out while editing asks
+-whether to save, discard or cancel. Normal saves compare the on-disk file
+-to the loaded bytes first; resolve conflicts with Save As. Save failures
+-keep the buffer marked modified.
++Editor starts with `argv[1]` or `$HOME/untitled.txt`. Keep up to **eight
++documents per window**, each with its own selection, scroll position,
++undo history, saved bytes, Find/Replace panel and draft. A dot marks edits.
++
++| Action | Keyboard | Pointer |
++| --- | --- | --- |
++| New blank tab | Ctrl+N | + New (or +) |
++| Open in a tab | Ctrl+O | Open, or drop from Files |
++| Next / previous tab | Ctrl+T / Ctrl+U | Click a tab, scroll the tab strip, or use the arrows when tabs overflow |
++| Save / Save As | Ctrl+S / Ctrl+G | Save / Editor → Save As |
++| Close current tab | Ctrl+W | × on the selected tab |
++| Quit the window | Ctrl+Q or Escape while editing | Editor → Quit or window close |
++
++Opening a file that's already here selects its tab **without reloading**.
++Even a blank tab can have redo history or a checkpoint; opening something
++else never replaces it. At the limit, close a tab first. The chooser
++accepts absolute paths or leaf names in the displayed directory. Ctrl+U
++clears the current field instead of changing tabs inside Find or a chooser.
++
++Use Ctrl+A, mouse selection and Ctrl+C/X/V. Normal saves compare the
++on-disk file to the loaded bytes first; resolve conflicts with Save As.
++Save As cannot overwrite a file open in a different tab. A failed save
++leaves the edits intact.
++
++Closing the last tab exits. Quit, window close and session review visit
++**every modified tab**, including those in the background. Enter cancels
++and leaves the reviewed tab selected; Left → Enter saves, Tab → Enter
++discards. Saves take effect immediately, but no edits or checkpoints are
++discarded until the entire review is confirmed. Escape dismisses a dialog
++or the Find panel before it can quit.
+ 
+ **Undo** (Ctrl+Z) and **Redo** (Ctrl+Y) cover typing, deletion, cut, paste
+-and replacement. Each window keeps at most 256 operations and 2 MiB of
+-history text. New edits after undo drop the redo branch. Save keeps the
++and replacement. Each tab keeps at most 256 operations and 2 MiB of
++history text, allocated as needed. New edits after undo drop the redo branch. Save keeps the
+ history; returning to exactly the last loaded or saved bytes clears the
+ modified flag. Opening a different document or restoring a draft starts a
+ new history.
+@@ -57,21 +77,26 @@ UTF-8 bytes; use Ctrl+U to clear, Ctrl+A to select the field, Ctrl+V to
+ paste, or click to place the caret. Undo and redo always act on the document.
+ 
+ **Keep Draft** (Ctrl+D) checkpoints unsaved text privately without saving
+-the document. **Keep and Close** (Ctrl+K) closes only after that succeeds.
+-There is no automatic checkpoint. Reopen Editor to review drafts, or open
+-the matching path from Files. Enter/Escape defers, Tab → Enter discards
+-the shown version, and Left → Enter restores into an unsaved, unnamed
+-buffer. Even an empty restored draft stays modified until saved. Undoing
++the document. **Keep and Close** (Ctrl+K) closes just that tab, only
++after checkpointing succeeds. There is no automatic checkpoint. Choose
++**Editor → Review Drafts** to review available drafts, reopen Editor,
++or open the matching path from Files. Enter/Escape defers, Tab → Enter
++discards the shown version, and Left → Enter restores into a new,
++unsaved tab. Even an empty restored draft stays modified until saved. Undoing
+ to a clean document does not discard a checkpoint. Save As requires a
+ destination; replacing a file needs confirmation.
+ A failed save keeps the draft. A draft in use by another window is skipped.
+ After a hard crash a stale window claim can last until reboot.
+ 
+-The document limit is 512 KiB. Preserve UTF-8, tabs and line endings; the
++The document limit is 512 KiB per tab. Preserve UTF-8, tabs and line endings; the
+ keyboard supplies printable ASCII. Cursor steps are scalar-based, not
+-grapheme-aware. No shaping or bidi support. `make check` exercises the
+-document model, dialogs and offscreen controls with the development Glyph
+-source; checkpoint storage is simulated, not the host account's draft store.
++grapheme-aware. No shaping or bidi support.
++
++`make check GLYPH_SRC=../glyph TEST_FONT=../lumen/assets/LoricaSans-Regular.ttf`
++exercises the model, menu and modified-state messages, real dialogs and
++offscreen controls in both themes. Omit `TEST_FONT` for the bitmap fallback.
++The tests exercise Glyph recovery with temporary claims and simulated
++checkpoint storage, never the host account's draft store.
+ 
+ ## Capabilities
+ 
+diff --git a/src/main.c b/src/main.c
+index 16c4e68..237d639 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -11,11 +11,12 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
+-enum { LIMIT = GLYPH_DRAFT_EDITOR_MAX, BAR = 68, FOOT = 36, GUTTER = 62, ROW = 26, MONO = 19 };
++enum { LIMIT = GLYPH_DRAFT_EDITOR_MAX, TABS = 8, TOOLS = 54, BAR = TOOLS+44,
++       FOOT = 36, GUTTER = 62, ROW = 26, MONO = 19 };
+ enum {
+     SAVE = 1, SAVE_AS, OPEN, NEW, CLOSE, SELECT_ALL, COPY, CUT, PASTE, DRAFT, KEEP,
+     UNDO, REDO, FIND, REPLACE, FIND_NEXT, FIND_PREV, REPLACE_ONE, REPLACE_ALL,
+-    QUERY, WITH, HIDE_FIND, TOGGLE_REPLACE
++    QUERY, WITH, HIDE_FIND, TOGGLE_REPLACE, NEXT_TAB, PREV_TAB, QUIT, DRAFTS, TAB
+ };
+ enum { NORMAL, PICK_OPEN, PICK_SAVE, DISCARD, RECOVER };
+ static volatile sig_atomic_t stopped;
+@@ -28,11 +29,11 @@ struct edit {
+     size_t at, removed, added, pos, anchor;
+     char *bytes;
+ };
+-static struct {
++struct revisions {
+     struct edit items[STEPS];
+     size_t used;
+     int cursor, count;
+-} history;
++};
+ 
+ struct field {
+     char text[256];
+@@ -40,38 +41,72 @@ struct field {
+     int all;
+ };
+ 
+-static struct {
++struct find_panel {
+     struct field query, with;
+     int field, expanded;
+     size_t match, length, index, count;
+-} search;
++};
++
++struct document {
++    struct revisions undo;
++    struct find_panel find;
++    glyph_recovery_t recovery;
++    char path[GLYPH_PATH], untitled[32], status[160];
++    char *snapshot, *text;
++    size_t capacity, len, original, pos, anchor, top;
++    int restored, modified, crlf, left, error;
++};
+ 
+ static struct {
+     lumen_window_t *win;
+     glyph_ui_t ui;
+     surface_t surface;
+     glyph_file_dialog_t dialog;
+-    glyph_recovery_t recovery;
++    glyph_recovery_t offer;
+     const char *filter;
+-    char path[GLYPH_PATH], incoming[GLYPH_PATH], status[160];
+-    char *snapshot;
+-    char text[LIMIT+1];
+-    size_t len, original, pos, anchor, top;
+-    int restored, paste_target, pastes;
+-    int modified, crlf, left, cell, mode, pending, dragging, drop, error, dirty, focused;
+-} ed;
++    struct document tabs[TABS];
++    int count, active, first, modified;
++    unsigned serial, discards;
++    int paste_target, pastes, cell, mode, pending, dragging, drop, dirty, focused;
++} app;
++
++/* The editing primitives always operate on the selected document. The
++ * chooser, pointer capture and outstanding clipboard replies are window-wide. */
++#define ed (app.tabs[app.active])
++#define history (ed.undo)
++#define search (ed.find)
++
++static const char *title(const struct document *d)
++{
++    return *d->path ? glyph_leaf(d->path) : d->untitled;
++}
+ 
+ static void status(const char *s, int error)
+ {
+     snprintf(ed.status,sizeof(ed.status),"%s",s);
+     ed.error = error;
+-    ed.dirty = 1;
++    app.dirty = 1;
++}
++
++static int modified_count(void)
++{
++    int n = 0;
++    for (int i = 0; i < app.count; ++i) n += app.tabs[i].modified;
++    return n;
++}
++
++/* Lumen asks a window, not a tab, to review unsaved work at sign-out. */
++static void sync_modified(void)
++{
++    int on = modified_count() != 0;
++    if (app.modified != on) lumen_window_modified(app.win,on);
++    app.modified = on;
+ }
+ 
+ static void changed(int on)
+ {
+-    if (ed.modified != on) lumen_window_modified(ed.win,on);
+     ed.modified = on;
++    sync_modified();
+ }
+ 
+ static void forget(struct edit *e)
+@@ -80,20 +115,47 @@ static void forget(struct edit *e)
+     free(e->bytes);
+ }
+ 
+-static void clear_history(void)
++static void release_document(struct document *d)
++{
++    glyph_recovery_release(&d->recovery);
++    for (int i = 0; i < d->undo.count; ++i) free(d->undo.items[i].bytes);
++    free(d->text);
++    free(d->snapshot);
++}
++
++static void activate(int index)
++{
++    app.active = index;
++    app.ui.pressed = app.ui.hover = app.dragging = app.paste_target = app.drop = 0;
++    app.dirty = 1;
++    /* No reveal here: the user may have scrolled away from the caret. */
++}
++
++/* Commit a fully prepared document. Nothing in the old tab is replaced,
++ * even when it's empty and clean: it can still own undo or a checkpoint. */
++static void append(const char *path, char *text, size_t len, char *snapshot)
+ {
+-    while (history.count) forget(&history.items[--history.count]);
+-    history.cursor = 0;
++    activate(app.count++);
++    memset(&ed,0,sizeof(ed));
++    ed.text = text;
++    ed.len = len;
++    ed.capacity = len+1;
++    ed.snapshot = snapshot;
++    ed.original = snapshot ? len : 0;
++    ed.crlf = strstr(text,"\r\n") != NULL;
++    strcpy(ed.path,path);
++    if (!*path) snprintf(ed.untitled,sizeof(ed.untitled),"Untitled %u",++app.serial);
+ }
+ 
+-static void reset_document(void)
++static void close_tab(void)
+ {
+-    clear_history();
+-    memset(&search,0,sizeof(search));
+-    ed.pos = ed.anchor = ed.top = ed.left = 0;
+-    ed.dragging = ed.paste_target = 0;
+-    ed.crlf = strstr(ed.text,"\r\n") != NULL;
+-    changed(ed.restored);
++    if (app.count == 1) { stopped = 1; return; }
++    release_document(&ed);
++    --app.count;
++    memmove(&ed,&app.tabs[app.active+1],(app.count-app.active)*sizeof(ed));
++    memset(&app.tabs[app.count],0,sizeof(ed));
++    activate(app.active < app.count ? app.active : app.count-1);
++    sync_modified();
+ }
+ 
+ static int valid_text(const char *p, size_t n)
+@@ -108,42 +170,62 @@ static int valid_text(const char *p, size_t n)
+     return 1;
+ }
+ 
++static int tab_for(const char *path)
++{
++    if (!*path) return -1;
++    for (int i = 0; i < app.count; ++i)
++        if (!strcmp(app.tabs[i].path,path)) return i;
++
++    /* The same file can arrive as argv, a chooser result or a drop.
++     * Recognize aliases too, without rewriting the actual save path. */
++    struct stat target, other;
++    if (stat(path,&target) || !target.st_ino || !S_ISREG(target.st_mode)) return -1;
++    for (int i = 0; i < app.count; ++i) {
++        const char *name = app.tabs[i].path;
++        if (*name && !stat(name,&other) && other.st_dev == target.st_dev &&
++            other.st_ino == target.st_ino) return i;
++    }
++    return -1;
++}
++
+ static int load(const char *path, int allow_new)
+ {
+     char *data = NULL;
+     size_t len = 0;
+     if (strlen(path) >= sizeof(ed.path)) return -ENAMETOOLONG;
++    int existing = tab_for(path);
++    if (existing >= 0) {
++        activate(existing);
++        status(ed.modified ? "Already open · Unsaved edits kept" : "Already open",0);
++        dprintf(2,"[EDIT] opened %s (%zu bytes) · existing tab\n",path,ed.len);
++        return 0;
++    }
++    if (app.count == TABS) return -EMFILE;
+     if (*path) {
+         int rc = glyph_file_read(path,&data,&len,LIMIT);
+         if (rc && !(allow_new && rc == -ENOENT)) return rc;
+         if (data && !valid_text(data,len)) { free(data); return -EILSEQ; }
+     }
+-    /* Defer discard until the replacement is known good. Cancelling
+-     * Open, or choosing an unreadable file, preserves the dirty buffer. */
+-    if (ed.modified) {
+-        int rc = glyph_recovery_discard(&ed.recovery);
+-        if (rc) { free(data); return rc; }
+-    } else {
+-        /* Undo to clean is not permission to erase an explicit checkpoint. */
+-        glyph_recovery_release(&ed.recovery);
++    char *text = malloc(len+1);
++    if (!text) { free(data); return -ENOMEM; }
++    memcpy(text,data ? data : "",len+1);
++    if (data) {
++        /* Glyph reads into a limit-sized buffer, even for a tiny file. */
++        char *small = realloc(data,len+1);
++        if (small) data = small;
+     }
+-    free(ed.snapshot);
+-    ed.snapshot = data;
+-    ed.restored = 0;
+-    ed.len = ed.original = len;
+-    memcpy(ed.text,data ? data : "",len+1);
+-    strcpy(ed.path,path);
+-    reset_document();
+-    status("",0);
++    append(path,text,len,data);
+     if (data) dprintf(2,"[EDIT] opened %s (%zu bytes)\n",path,len);
+     return 0;
+ }
+ 
+ static int save(const char *path, int replace)
+ {
++    int other = tab_for(path);
++    if (other >= 0 && other != app.active) return -EBUSY;
+     /* Catch another writer, even when size and timestamp haven't changed.
+      * Save As → Replace is the explicit way to override that warning. */
+-    if (ed.mode != PICK_SAVE && ed.snapshot) {
++    if (app.mode != PICK_SAVE && ed.snapshot) {
+         char *current;
+         size_t n;
+         int rc = glyph_file_read(path,&current,&n,LIMIT);
+@@ -162,11 +244,16 @@ static int save(const char *path, int replace)
+     ed.original = ed.len;
+     ed.restored = 0;
+     if (path != ed.path) strcpy(ed.path,path);
++    int was_modified = ed.modified;
+     changed(0);
+-    if (glyph_recovery_discard(&ed.recovery)) {
++    if (was_modified && glyph_recovery_discard(&ed.recovery)) {
+         glyph_recovery_release(&ed.recovery);
+         status("Saved · Could not remove old draft",1);
+-    } else status("Saved",0);
++    } else {
++        /* Undo to clean isn't permission to erase an older checkpoint. */
++        if (!was_modified) glyph_recovery_release(&ed.recovery);
++        status("Saved",0);
++    }
+     int lines = 1;
+     for (size_t i = 0; i < ed.len; ++i) lines += ed.text[i] == '\n';
+     dprintf(2,"[EDIT] saved %s (%d lines)\n",path,lines);
+@@ -175,8 +262,12 @@ static int save(const char *path, int replace)
+ 
+ static void report(int rc)
+ {
+-    glyph_dialog_error(&ed.dialog,rc);
+-    status(rc == -ESTALE ? "Changed on disk · Use Save As" : ed.dialog.error,1);
++    glyph_dialog_error(&app.dialog,rc);
++    if (rc == -EMFILE && app.count == TABS)
++        snprintf(app.dialog.error,sizeof(app.dialog.error),"%d tabs open · Close a tab first",TABS);
++    if (rc == -EBUSY) strcpy(app.dialog.error,"That file is open in another tab");
++    if (rc == -ESTALE) strcpy(app.dialog.error,"Changed on disk · Use Save As");
++    status(app.dialog.error,1);
+     dprintf(2,"[EDIT] file error errno=%d\n",-rc);
+ }
+ 
+@@ -249,7 +340,7 @@ static int shelf(void)
+ 
+ static int rows(void)
+ {
+-    int n = (ed.win->h-BAR-FOOT-shelf()-12)/ROW;
++    int n = (app.win->h-BAR-FOOT-shelf()-12)/ROW;
+     return n < 1 ? 1 : n;
+ }
+ 
+@@ -260,7 +351,7 @@ static size_t cursor(void)
+ 
+ static void reveal(void)
+ {
+-    int cols = (ed.win->w-GUTTER-18)/ed.cell, col = column(cursor());
++    int cols = (app.win->w-GUTTER-18)/app.cell, col = column(cursor());
+     if (cols < 1) cols = 1;
+     if (col < ed.left) ed.left = col < cols ? 0 : col;
+     int last = col;
+@@ -341,7 +432,7 @@ static int replace_range(size_t a, size_t b, const char *data, size_t n)
+         ed.pos = ed.anchor = b;
+         if (search.field) locate(ed.pos,0);
+         reveal();
+-        ed.dirty = 1;
++        app.dirty = 1;
+         return 1;
+     }
+     /* Reserve first: no failed edit may truncate the redo branch. */
+@@ -350,6 +441,18 @@ static int replace_range(size_t a, size_t b, const char *data, size_t n)
+     if (!copy) { status("Not enough memory to edit",1); return 0; }
+     memcpy(copy,ed.text+a,removed);
+     memcpy(copy+removed,data,n);
++    /* Keep the high-water capacity: replay in either direction must never
++     * need a fresh allocation. Grow only after copying any aliased input. */
++    size_t need = ed.len-removed+n+1;
++    if (need > ed.capacity) {
++        size_t cap = ed.capacity < 128 ? 256 : ed.capacity*2;
++        if (cap < need) cap = need;
++        if (cap > LIMIT+1) cap = LIMIT+1;
++        char *text = realloc(ed.text,cap);
++        if (!text) { free(copy); status("Not enough memory to edit",1); return 0; }
++        ed.text = text;
++        ed.capacity = cap;
++    }
+     while (history.count > history.cursor) forget(&history.items[--history.count]);
+     int drop = 0;
+     while (history.count-drop == STEPS || history.used+bytes > HISTORY_BYTES)
+@@ -395,13 +498,13 @@ static struct field *field(int id)
+ 
+ static void focus_field(int id)
+ {
+-    if (search.field != id) ed.paste_target = 0;
++    if (search.field != id) app.paste_target = 0;
+     search.field = id;
+     if (id == WITH) search.expanded = 1;
+     struct field *f = field(id);
+     f->pos = strlen(f->text);
+     f->all = f->pos != 0;
+-    ed.dirty = 1;
++    app.dirty = 1;
+     reveal();
+ }
+ 
+@@ -429,8 +532,8 @@ static void hide_find(int accept)
+         ed.anchor = search.match;
+         ed.pos = search.match + search.length;
+     }
+-    search.field = ed.paste_target = 0;
+-    ed.dirty = 1;
++    search.field = app.paste_target = 0;
++    app.dirty = 1;
+     reveal();
+ }
+ 
+@@ -508,10 +611,10 @@ static void paste(const char *data)
+ {
+     /* There are no request IDs. Drain outstanding replies for an abandoned
+      * field before accepting another paste in a different destination. */
+-    if (!ed.pastes) return;
+-    int target = ed.paste_target;
+-    if (!--ed.pastes) ed.paste_target = 0;
+-    if (ed.mode || !*data || target != (search.field ? search.field : PASTE)) return;
++    if (!app.pastes) return;
++    int target = app.paste_target;
++    if (!--app.pastes) app.paste_target = 0;
++    if (app.mode || !*data || target != (search.field ? search.field : PASTE)) return;
+     if (!valid_text(data,strlen(data))) report(-EILSEQ);
+     else if (search.field) field_edit(data,0);
+     else insert(data);
+@@ -523,18 +626,19 @@ static void choose(int mode)
+     if (*ed.path) { strcpy(dir,ed.path); glyph_parent(dir); }
+     else if (!getcwd(dir,sizeof(dir))) { report(-errno); return; }
+     int save_as = mode == PICK_SAVE;
+-    glyph_dialog_begin(&ed.dialog,save_as ? GLYPH_SAVE_AS : GLYPH_OPEN,
++    glyph_dialog_begin(&app.dialog,save_as ? GLYPH_SAVE_AS : GLYPH_OPEN,
+         save_as ? "Save as" : "Open document",save_as ? "Save" : "Open",
+         dir,save_as ? glyph_leaf(ed.path) : "");
+-    ed.mode = mode;
++    app.mode = mode;
+ }
+ 
+-static void offer(void)
++static int offer(void)
+ {
+-    int rc = glyph_recovery_offer(&ed.recovery,GLYPH_DRAFT_EDITOR,ed.filter,&ed.dialog);
++    int rc = glyph_recovery_offer(&app.offer,GLYPH_DRAFT_EDITOR,app.filter,&app.dialog);
+     if (rc < 0) status("Some drafts could not be read",1);
+-    ed.mode = rc > 0 ? RECOVER : NORMAL;
++    app.mode = rc > 0 ? RECOVER : NORMAL;
+     if (rc > 0) dprintf(2,"[EDIT] recovery offered\n");
++    return rc;
+ }
+ 
+ static void recover(int choice)
+@@ -542,55 +646,83 @@ static void recover(int choice)
+     if (choice == GLYPH_ALTERNATE) {
+         char *data;
+         size_t n;
+-        int rc = glyph_recovery_restore(&ed.recovery,&data,&n);
+-        if (rc) { glyph_dialog_error(&ed.dialog,rc); return; }
++        if (app.count == TABS) { report(-EMFILE); return; }
++        int rc = glyph_recovery_restore(&app.offer,&data,&n);
++        if (rc) { glyph_dialog_error(&app.dialog,rc); return; }
+         /* Never turn a path from a recovery record into a save target.
+          * A recovered buffer must use Save As, even if the source matches. */
+-        free(ed.snapshot);
+-        ed.snapshot = NULL;
+-        ed.original = 0;
++        append("",data,n,NULL);
++        ed.recovery = app.offer;
++        memset(&app.offer,0,sizeof(app.offer)); /* claim moves to the new tab */
+         ed.restored = 1;
+-        ed.path[0] = 0;
+-        memcpy(ed.text,data,n+1);
+-        ed.len = n;
+-        free(data);
+-        ed.mode = NORMAL;
+-        reset_document();
++        changed(1);
++        app.mode = NORMAL;
+         status("Recovered · Save As to keep a copy",0);
+         dprintf(2,"[EDIT] restored unsaved\n");
+         return;
+     }
+     if (choice == GLYPH_ACCEPTED) {
+-        int rc = glyph_recovery_discard(&ed.recovery);
+-        if (rc) { glyph_dialog_error(&ed.dialog,rc); return; }
++        int rc = glyph_recovery_discard(&app.offer);
++        if (rc) { glyph_dialog_error(&app.dialog,rc); return; }
+         dprintf(2,"[EDIT] draft discarded\n");
+     } else {
+-        glyph_recovery_release(&ed.recovery);
++        glyph_recovery_release(&app.offer);
+         dprintf(2,"[EDIT] draft deferred\n");
+     }
+     offer();
+ }
+ 
+-static void action(int cmd)
++/* Review freezes the tab order. Save is immediate, but Discard is only
++ * committed after the last answer, so Cancel (including in Save As)
++ * leaves every unsaved buffer, checkpoint and history available. */
++static void review(void)
+ {
+-    ed.dirty = 1;
+-    ed.dragging = 0;
+-    if (cmd == OPEN || cmd == NEW || cmd == CLOSE || cmd == SAVE_AS ||
+-        (cmd == SAVE && !*ed.path)) {
+-        if (search.field) hide_find(0);
+-        ed.paste_target = 0;
+-    }
+-    if (ed.modified && (cmd == OPEN || cmd == NEW || cmd == CLOSE)) {
+-        ed.pending = cmd;
+-        ed.mode = DISCARD;
+-        glyph_dialog_begin(&ed.dialog,GLYPH_CONFIRM,"Save changes?","Discard","/",
+-                           *ed.path ? glyph_leaf(ed.path) : "Untitled");
+-        ed.dialog.alternate = "Save";
+-        strcpy(ed.dialog.error,"Discarding will permanently lose your edits.");
++    int quit = app.pending == QUIT;
++    app.mode = NORMAL;
++    for (int step = 0; step < (quit ? app.count : 1); ++step) {
++        int i = (app.active+step)%app.count;
++        if (!app.tabs[i].modified || (app.discards & (1u<<i))) continue;
++        activate(i);
++        app.mode = DISCARD;
++        glyph_dialog_begin(&app.dialog,GLYPH_CONFIRM,
++                           quit ? "Save before quitting?" : "Save before closing?",
++                           "Discard","/",*ed.path ? ed.path : title(&ed));
++        app.dialog.alternate = "Save";
++        snprintf(app.dialog.error,sizeof(app.dialog.error),
++                 "Tab %d of %d · Discard loses these edits.",i+1,app.count);
+         dprintf(2,"[EDIT] unsaved changes\n");
+         return;
+     }
++    unsigned discards = app.discards;
++    app.pending = app.discards = 0;
++    for (int i = 0; i < app.count; ++i) {
++        if (!(discards & (1u<<i))) continue;
++        int rc = glyph_recovery_discard(&app.tabs[i].recovery);
++        if (rc) {
++            activate(i);
++            status("Draft could not be discarded · Tab kept open",1);
++            return;
++        }
++    }
++    if (quit) stopped = 1;
++    else close_tab();
++}
++
++static void action(int cmd)
++{
++    app.dirty = 1;
++    app.dragging = app.ui.pressed = app.drop = 0;
++    if (cmd == OPEN || cmd == SAVE_AS || cmd == DRAFTS || (cmd == SAVE && !*ed.path))
++        app.paste_target = 0;
+     switch (cmd) {
++    case NEXT_TAB: activate((app.active+1)%app.count); break;
++    case PREV_TAB: activate((app.active+app.count-1)%app.count); break;
++    case DRAFTS:
++        if (app.count == TABS) { report(-EMFILE); break; }
++        app.filter = NULL;
++        memset(&app.offer,0,sizeof(app.offer));
++        if (!offer()) status("No available drafts",0);
++        break;
+     case UNDO: case REDO: replay(cmd == REDO); break;
+     case FIND: case REPLACE: open_find(cmd == REPLACE); break;
+     case TOGGLE_REPLACE: open_find(!search.expanded); break;
+@@ -604,22 +736,20 @@ static void action(int cmd)
+         if (rc) { status("Draft failed · Changes still unsaved",1); break; }
+         status("Draft kept · Document still unsaved",0);
+         dprintf(2,"[EDIT] draft kept\n");
+-        if (cmd == KEEP) stopped = 1;
++        if (cmd == KEEP) close_tab();
+         break;
+     }
+-    case CLOSE: stopped = 1; break;
++    case CLOSE: case QUIT:
++        if (search.field && cmd == CLOSE) hide_find(0);
++        app.pending = cmd;
++        review();
++        break;
+     case NEW: {
+         int rc = load("",1);
+         if (rc) report(rc);
+         break;
+     }
+-    case OPEN:
+-        if (*ed.incoming) {
+-            int rc = load(ed.incoming,0);
+-            if (rc) report(rc);
+-            ed.incoming[0] = 0;
+-        } else choose(PICK_OPEN);
+-        break;
++    case OPEN: choose(PICK_OPEN); break;
+     case SAVE:
+         if (*ed.path) {
+             int rc = save(ed.path,ed.snapshot != NULL);
+@@ -636,7 +766,7 @@ static void action(int cmd)
+         if (search.field) {
+             struct field *f = field(search.field);
+             if (!f->all) status("Select text first",1);
+-            else if (lumen_copy(ed.win,LUMEN_CLIP_TEXT,f->text)) status("Copy failed",1);
++            else if (lumen_copy(app.win,LUMEN_CLIP_TEXT,f->text)) status("Copy failed",1);
+             else if (cmd == CUT) field_edit("",0);
+             else status("Copied selection",0);
+             break;
+@@ -647,17 +777,17 @@ static void action(int cmd)
+         if (n >= sizeof(text)) { status("Selection exceeds 1,023 bytes",1); break; }
+         memcpy(text,ed.text+lo(),n);
+         text[n] = 0;
+-        if (lumen_copy(ed.win,LUMEN_CLIP_TEXT,text)) status("Copy failed",1);
++        if (lumen_copy(app.win,LUMEN_CLIP_TEXT,text)) status("Copy failed",1);
+         else if (cmd == CUT) insert("");
+         else status("Copied selection",0);
+         break;
+     }
+     case PASTE:
+-        if (ed.pastes && !ed.paste_target) status("Clipboard busy · Try again",1);
+-        else if (lumen_paste(ed.win)) status("Paste failed",1);
++        if (app.pastes && !app.paste_target) status("Clipboard busy · Try again",1);
++        else if (lumen_paste(app.win)) status("Paste failed",1);
+         else {
+-            ed.paste_target = search.field ? search.field : PASTE;
+-            ++ed.pastes;
++            app.paste_target = search.field ? search.field : PASTE;
++            ++app.pastes;
+         }
+         break;
+     }
+@@ -665,55 +795,35 @@ static void action(int cmd)
+ 
+ static void dialog(const lumen_event_t *ev)
+ {
+-    int choice = glyph_dialog_event(&ed.dialog,ev);
+-    ed.dirty = 1;
++    int choice = glyph_dialog_event(&app.dialog,ev);
++    app.dirty = 1;
+     if (!choice) return;
+-    if (ed.mode == RECOVER) { recover(choice); return; }
++    if (app.mode == RECOVER) { recover(choice); return; }
+     if (choice == GLYPH_CANCELLED) {
+-        ed.incoming[0] = 0;
+-        ed.pending = 0;
+-        ed.mode = NORMAL;
++        app.pending = app.discards = 0;
++        app.mode = NORMAL;
+         dprintf(2,"[EDIT] cancelled\n");
+-    } else if (ed.mode == DISCARD) {
++        return;
++    }
++    if (app.mode == DISCARD) {
+         if (choice == GLYPH_ALTERNATE) {
+             if (!*ed.path) { choose(PICK_SAVE); return; }
+             int rc = save(ed.path,ed.snapshot != NULL);
+             if (rc) { report(rc); return; }
+-        }
+-        ed.mode = NORMAL;
+-        int cmd = ed.pending;
+-        ed.pending = 0;
+-        if (cmd == CLOSE) {
+-            int rc = glyph_recovery_discard(&ed.recovery);
+-            if (rc) report(rc);
+-            else stopped = 1;
+-        }
+-        else if (cmd == NEW) {
+-            int rc = load("",1);
+-            if (rc) report(rc);
+-        }
+-        else if (*ed.incoming) {
+-            int rc = load(ed.incoming,0);
+-            ed.incoming[0] = 0;
+-            if (rc) report(rc);
+-        } else choose(PICK_OPEN);
++        } else app.discards |= 1u<<app.active;
+     } else {
+-        int rc = ed.mode == PICK_SAVE ? save(ed.dialog.result,ed.dialog.replace) :
+-                                       load(ed.dialog.result,0);
+-        if (rc) report(rc);
+-        else {
+-            int cmd = ed.pending;
+-            ed.pending = 0;
+-            ed.mode = NORMAL;
+-            if (cmd) action(cmd);
+-        }
++        int rc = app.mode == PICK_SAVE ? save(app.dialog.result,app.dialog.replace) :
++                                        load(app.dialog.result,0);
++        if (rc) { report(rc); return; }
+     }
++    app.mode = NORMAL;
++    if (app.pending) review();
+ }
+ 
+ static void field_key(int k)
+ {
+     struct field *f = field(search.field);
+-    ed.dirty = 1;
++    app.dirty = 1;
+     switch (k) {
+     case 27: hide_find(0); break;
+     case '\t': focus_field(search.field == QUERY ? WITH : QUERY); break;
+@@ -747,6 +857,8 @@ static void key(int k)
+     case 4: action(DRAFT); return;
+     case 11: action(KEEP); return;
+     case 23: action(CLOSE); return;
++    case 17: action(QUIT); return;
++    case 20: action(NEXT_TAB); return;
+     case 19: action(SAVE); return;
+     case 7: action(SAVE_AS); return;
+     case 15: action(OPEN); return;
+@@ -758,7 +870,8 @@ static void key(int k)
+     }
+     if (search.field) { field_key(k); return; }
+     switch (k) {
+-    case 27: action(CLOSE); return;
++    case 21: action(PREV_TAB); return; /* Ctrl+U still clears text fields */
++    case 27: action(QUIT); return;
+     case 0xf1: {
+         size_t line = start(ed.pos);
+         if (line) ed.pos = at(start(prev(line)),column(ed.pos));
+@@ -782,21 +895,21 @@ static void key(int k)
+         return;
+     }
+     ed.anchor = ed.pos;
+-    ed.dirty = 1;
++    app.dirty = 1;
+     reveal();
+ }
+ 
+ static glyph_rect_t field_box(int id)
+ {
+-    int y = ed.win->h-FOOT-shelf()+8;
+-    return (glyph_rect_t){14,y+(id == WITH ? 44 : 0),ed.win->w-220,36};
++    int y = app.win->h-FOOT-shelf()+8;
++    return (glyph_rect_t){14,y+(id == WITH ? 44 : 0),app.win->w-220,36};
+ }
+ 
+ static size_t field_start(int id, int width)
+ {
+     struct field *f = field(id);
+     size_t i = f->pos;
+-    for (int n = (width-48)/ed.cell; n > 0 && i; --n)
++    for (int n = (width-48)/app.cell; n > 0 && i; --n)
+         i = scalar_prev(f->text,i);
+     return i;
+ }
+@@ -806,7 +919,7 @@ static void field_click(int id, int x)
+     glyph_rect_t r = field_box(id);
+     struct field *f = field(id);
+     size_t i = field_start(id,r.w);
+-    for (int n = (x-r.x-36+ed.cell/2)/ed.cell; n > 0 && f->text[i]; --n)
++    for (int n = (x-r.x-36+app.cell/2)/app.cell; n > 0 && f->text[i]; --n)
+         i = scalar_next(f->text,i);
+     focus_field(id);
+     f->pos = i;
+@@ -816,82 +929,136 @@ static void field_click(int id, int x)
+ static void mouse(const lumen_event_t *ev)
+ {
+     int x = ev->mouse.x, y = ev->mouse.y;
+-    int hover = ed.ui.hover, pressed = ed.ui.pressed;
+-    int id = glyph_ui_pointer(&ed.ui,x,y,ev->mouse.evtype,ev->mouse.buttons);
+-    if (hover != ed.ui.hover || pressed != ed.ui.pressed) ed.dirty = 1;
++    int hover = app.ui.hover, pressed = app.ui.pressed;
++    int id = glyph_ui_pointer(&app.ui,x,y,ev->mouse.evtype,ev->mouse.buttons);
++    if (hover != app.ui.hover || pressed != app.ui.pressed) app.dirty = 1;
++    if (id >= TAB && id < TAB+app.count) { activate(id-TAB); return; }
+     if (id == QUERY || id == WITH) { field_click(id,x); return; }
+     if (id) { action(id); return; }
+     if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
++        if (y >= TOOLS && y < BAR) {
++            action(ev->mouse.scroll > 0 ? PREV_TAB : NEXT_TAB);
++            return;
++        }
+         for (int i = 0; i < 3; ++i) {
+             if (ev->mouse.scroll > 0) ed.top = start(prev(ed.top));
+             else if (following(ed.top) <= ed.len) ed.top = following(ed.top);
+         }
+-        ed.dirty = 1;
++        app.dirty = 1;
+         return;
+     }
+-    if (ev->mouse.evtype == LUMEN_MOUSE_UP) ed.dragging = 0;
+-    if (y < BAR || y >= ed.win->h-FOOT-shelf() || !(ev->mouse.buttons&1)) return;
++    if (ev->mouse.evtype == LUMEN_MOUSE_UP) app.dragging = 0;
++    if (y < BAR || y >= app.win->h-FOOT-shelf() || !(ev->mouse.buttons&1)) return;
+     int down = ev->mouse.evtype == LUMEN_MOUSE_DOWN;
+     if (down) {
+-        ed.dragging = 1;
+-        if (search.field) search.field = ed.paste_target = 0;
++        app.dragging = 1;
++        if (search.field) search.field = app.paste_target = 0;
+     }
+-    if (!ed.dragging) return;
++    if (!app.dragging) return;
+     size_t line = ed.top;
+     for (int i = 0; i < (y-BAR-6)/ROW; ++i) {
+         size_t n = following(line);
+         if (n > ed.len) break;
+         line = n;
+     }
+-    ed.pos = at(line,ed.left+(x-GUTTER+ed.cell/2)/ed.cell);
++    ed.pos = at(line,ed.left+(x-GUTTER+app.cell/2)/app.cell);
+     if (down) ed.anchor = ed.pos;
+-    ed.dirty = 1;
++    app.dirty = 1;
++}
++
++/* A sliding strip, not a shrinking row of unreadable labels. The active
++ * tab stays visible even when the number that fits changes on resize. */
++static void tab_strip(glyph_ui_t *u)
++{
++    glyph_colors_t p = u->colors;
++    int x = 12, y = TOOLS+4, end = u->width-12;
++    int add = u->width < 480 ? 36 : 66;
++    int room = end-x-add-6;
++    if (room < app.count*122) {
++        room -= 72;
++        glyph_ui_button(u,PREV_TAB,(glyph_rect_t){end-68,y,32,34},
++                        GLYPH_SUBTLE,0,"",16,GLYPH_BACK);
++        glyph_ui_button(u,NEXT_TAB,(glyph_rect_t){end-32,y,32,34},
++                        GLYPH_SUBTLE,0,"",16,GLYPH_NEXT);
++    }
++    int visible = room/122;
++    if (visible > app.count) visible = app.count;
++    if (visible < 1) visible = 1;
++    if (app.first > app.count-visible) app.first = app.count-visible;
++    if (app.active < app.first) app.first = app.active;
++    if (app.active >= app.first+visible) app.first = app.active-visible+1;
++    int width = room/visible;
++    if (width > 226) width = 226;
++    for (int i = app.first; i < app.first+visible; ++i, x += width) {
++        struct document *d = &app.tabs[i];
++        int active = i == app.active, id = TAB+i;
++        glyph_rect_t card = {x,y,width-4,34};
++        int close = active ? 30 : 0;
++        glyph_ui_add(u,id,(glyph_rect_t){x,y,card.w-close,34},0);
++        int hot = u->hover == id;
++        glyph_ui_box(u,card,9,active || (hot && u->pressed == id) ? p.tint :
++                     hot ? p.raised : p.recessed);
++        if (active) {
++            glyph_ui_box(u,(glyph_rect_t){x+9,BAR-3,card.w-18,3},1,p.accent);
++            glyph_ui_button(u,CLOSE,(glyph_rect_t){x+card.w-30,y+3,28,28},
++                            GLYPH_SUBTLE,0,"",15,GLYPH_CLOSE);
++        }
++        int inset = d->modified ? 24 : 11;
++        if (d->modified) glyph_ui_box(u,(glyph_rect_t){x+10,y+13,8,8},4,p.accent);
++        glyph_rect_t label = {x+inset,y,card.w-inset-close-5,34};
++        if (active) glyph_ui_heading(u,label,16,GLYPH_LEFT,title(d),p.ink);
++        else glyph_ui_text(u,label,16,GLYPH_LEFT,title(d),hot ? p.ink : p.muted);
++    }
++    glyph_ui_button(u,NEW,(glyph_rect_t){x+2,y,add,34},GLYPH_NEUTRAL,
++                    app.count == TABS ? GLYPH_DISABLED : 0,add > 36 ? "+ New" : "+",
++                    add > 36 ? 16 : 22,GLYPH_NONE);
+ }
+ 
+ static void toolbar(glyph_ui_t *u)
+ {
+-    int w = u->width, x = w-84;
++    int w = u->width, save_w = w < 480 ? 56 : 70, x = w-14-save_w;
+     glyph_colors_t p = u->colors;
+     draw_fill_rect(u->surface,0,0,w,BAR,p.canvas);
+     draw_fill_rect(u->surface,0,BAR-1,w,1,p.line);
+-    glyph_ui_button(u,SAVE,(glyph_rect_t){x,16,70,36},GLYPH_PRIMARY,0,"Save",17,GLYPH_NONE);
++    glyph_ui_button(u,SAVE,(glyph_rect_t){x,11,save_w,36},GLYPH_PRIMARY,0,"Save",17,GLYPH_NONE);
+     if (w >= 620) {
+         x -= 84;
+-        glyph_ui_button(u,SAVE_AS,(glyph_rect_t){x,16,78,36},GLYPH_NEUTRAL,0,"Save as",16,GLYPH_NONE);
+-    }
+-    if (w >= 510) {
+-        x -= 68;
+-        glyph_ui_button(u,OPEN,(glyph_rect_t){x,16,62,36},GLYPH_NEUTRAL,0,"Open",16,GLYPH_NONE);
++        glyph_ui_button(u,SAVE_AS,(glyph_rect_t){x,11,78,36},GLYPH_NEUTRAL,0,"Save as",16,GLYPH_NONE);
+     }
++    x -= 68;
++    glyph_ui_button(u,OPEN,(glyph_rect_t){x,11,62,36},GLYPH_NEUTRAL,0,"Open",16,GLYPH_NONE);
+     int fw = w >= 560 ? 76 : 38;
+-    x -= 12+fw;
+-    glyph_ui_button(u,FIND,(glyph_rect_t){x,16,fw,36},search.field ? GLYPH_TINTED : GLYPH_SUBTLE,
++    x -= 6+fw;
++    glyph_ui_button(u,FIND,(glyph_rect_t){x,11,fw,36},search.field ? GLYPH_TINTED : GLYPH_SUBTLE,
+                     0,fw > 38 ? "Find" : "",16,GLYPH_SEARCH);
+     if (w >= 368) {
+-        x -= 118;
+-        glyph_ui_button(u,UNDO,(glyph_rect_t){x,16,54,36},GLYPH_NEUTRAL,
++        x -= 116;
++        glyph_ui_button(u,UNDO,(glyph_rect_t){x,11,54,36},GLYPH_NEUTRAL,
+                         history.cursor ? 0 : GLYPH_DISABLED,"Undo",16,GLYPH_NONE);
+-        glyph_ui_button(u,REDO,(glyph_rect_t){x+56,16,54,36},GLYPH_NEUTRAL,
++        glyph_ui_button(u,REDO,(glyph_rect_t){x+56,11,54,36},GLYPH_NEUTRAL,
+                         history.cursor < history.count ? 0 : GLYPH_DISABLED,"Redo",16,GLYPH_NONE);
+     }
+-    int title = 14;
++    int left = 14;
+     if (w >= 480) {
+-        glyph_ui_box(u,(glyph_rect_t){14,15,38,38},11,p.tint);
+-        glyph_file_symbol(u,22,23,0,p.accent);
+-        if (ed.modified) glyph_ui_box(u,(glyph_rect_t){43,44,9,9},4,p.accent);
+-        title = 62;
+-    }
+-    char dir[GLYPH_PATH] = "";
+-    if (ed.snapshot) {
+-        strcpy(dir,ed.path);
+-        glyph_parent(dir);
++        glyph_ui_box(u,(glyph_rect_t){14,10,38,38},11,p.tint);
++        glyph_file_symbol(u,22,18,0,p.accent);
++        if (app.modified) glyph_ui_box(u,(glyph_rect_t){43,39,9,9},4,p.accent);
++        left = 62;
+     }
+-    const char *name = *ed.path ? glyph_leaf(ed.path) : "Untitled";
+-    glyph_ui_text(u,(glyph_rect_t){title,9,x-title-10,26},21,GLYPH_LEFT,name,p.ink);
+-    glyph_ui_text(u,(glyph_rect_t){title,35,x-title-10,21},15,GLYPH_LEFT,
+-                  ed.restored ? "Recovered draft" : ed.modified ? "Unsaved changes" :
+-                  ed.snapshot ? dir : "New document",
+-                  ed.modified ? p.accent : p.muted);
++    char count[32], edited[32], dir[GLYPH_PATH];
++    snprintf(count,sizeof(count),"Tab %d of %d",app.active+1,app.count);
++    snprintf(edited,sizeof(edited),"%d edited",modified_count());
++    strcpy(dir,ed.path);
++    if (*dir) glyph_parent(dir);
++    glyph_ui_heading(u,(glyph_rect_t){left,6,x-left-8,24},17,GLYPH_LEFT,count,p.ink);
++    const char *detail = *dir ? dir : "New document";
++    if (app.modified && (w < 480 || !*dir)) detail = edited;
++    if (ed.restored) detail = "Recovered";
++    int width = x-left-8;
++    glyph_ui_text(u,(glyph_rect_t){left,30,width,20},14,
++                  glyph_ui_width(u,14,detail) > width ? GLYPH_RIGHT : GLYPH_LEFT,
++                  detail,ed.modified ? p.accent : p.muted);
++    tab_strip(u);
+ }
+ 
+ static void draw_cell(surface_t *s, int x, int y, int h, const char *text, size_t n, uint32_t ink)
+@@ -907,7 +1074,7 @@ static void draw_field(glyph_ui_t *u, int id, glyph_colors_t p)
+ {
+     glyph_rect_t r = field_box(id);
+     struct field *f = field(id);
+-    int active = search.field == id && ed.focused && !ed.mode;
++    int active = search.field == id && app.focused && !app.mode;
+     glyph_ui_add(u,id,r,0);
+     glyph_ui_box(u,r,9,glyph_theme_light() ? p.raised : p.recessed);
+     glyph_ui_outline(u,r,9,active ? 2 : 1,active ? p.accent : u->hover == id ? p.muted : p.line);
+@@ -919,15 +1086,15 @@ static void draw_field(glyph_ui_t *u, int id, glyph_colors_t p)
+                       id == QUERY ? "Find text" : "Replace with",p.muted);
+     size_t i = field_start(id,r.w);
+     int caret = x;
+-    while (f->text[i] && x+ed.cell <= r.x+r.w-8) {
++    while (f->text[i] && x+app.cell <= r.x+r.w-8) {
+         size_t after = scalar_next(f->text,i);
+         int selected = active && f->all;
+-        if (selected) draw_fill_rect(u->surface,x,r.y+6,ed.cell,24,p.accent);
++        if (selected) draw_fill_rect(u->surface,x,r.y+6,app.cell,24,p.accent);
+         if (f->text[i] == '\t')
+-            glyph_ui_symbol(u,(glyph_rect_t){x,r.y,ed.cell,r.h},GLYPH_NEXT,
++            glyph_ui_symbol(u,(glyph_rect_t){x,r.y,app.cell,r.h},GLYPH_NEXT,
+                             selected ? p.on_accent : p.muted);
+         else draw_cell(u->surface,x,r.y,r.h,f->text+i,after-i,selected ? p.on_accent : p.ink);
+-        x += ed.cell;
++        x += app.cell;
+         if (after <= f->pos) caret = x;
+         i = after;
+     }
+@@ -984,21 +1151,21 @@ static int draw_paper(glyph_ui_t *u, glyph_colors_t p)
+         if (hit < i) hit = match_from(i);
+         int col = 0;
+         for (size_t j = i; j < end; j = next(j)) {
+-            int x = GUTTER+(col-ed.left)*ed.cell;
+-            if (x > w-12-ed.cell) break;
++            int x = GUTTER+(col-ed.left)*app.cell;
++            if (x > w-12-app.cell) break;
+             int nc = advance(j,col);
+             if (hit < ed.len && j >= hit+search.length) hit = match_from(hit+search.length);
+             if (nc > ed.left) {
+                 int match = hit < ed.len && j >= hit;
+                 int selected = search.field ? match && hit == search.match : j >= lo() && j < hi();
+-                int strong = selected && ed.focused && !ed.mode;
++                int strong = selected && app.focused && !app.mode;
+                 if (selected || match) {
+-                    int a = x < GUTTER ? GUTTER : x, b = x+(nc-col)*ed.cell;
++                    int a = x < GUTTER ? GUTTER : x, b = x+(nc-col)*app.cell;
+                     if (b > w-8) b = w-8;
+                     draw_fill_rect(s,a,y,b-a,ROW,strong ? p.accent : p.tint);
+                     if (match && !selected) draw_fill_rect(s,a,y+ROW-2,b-a,2,p.accent);
+                 }
+-                if (ed.focused && !ed.mode && !search.field && j == ed.pos)
++                if (app.focused && !app.mode && !search.field && j == ed.pos)
+                     draw_fill_rect(s,x-1,y+2,2,ROW-4,strong ? p.on_accent : p.accent);
+                 if (!newline(j) && ed.text[j] && ed.text[j] != '\t')
+                     draw_cell(s,x,y,ROW,ed.text+j,next(j)-j,strong ? p.on_accent : p.ink);
+@@ -1038,7 +1205,8 @@ static void footer(glyph_ui_t *u, int line)
+                  w < 480 ? "" : ed.crlf ? "     UTF-8   CRLF" : "     UTF-8   LF");
+         if (!*message) {
+             size_t n = lo() == hi() ? ed.len : hi()-lo();
+-            const char *detail = lo() != hi() ? " selected" : w >= 510 ? "    ·    Ctrl+F to find" : "";
++            const char *detail = lo() != hi() ? " selected" : w < 510 ? "" :
++                                 app.count > 1 ? "    ·   Ctrl+T next tab" : "    ·   Ctrl+N new tab";
+             snprintf(info,sizeof(info),"%zu byte%s%s",n,n == 1 ? "" : "s",detail);
+             message = info;
+         }
+@@ -1051,13 +1219,13 @@ static void footer(glyph_ui_t *u, int line)
+ 
+ static void render(void)
+ {
+-    if (!ed.dirty || stopped) return;
+-    ed.dirty = 0;
+-    lumen_window_t *win = ed.win;
++    if (!app.dirty || stopped) return;
++    app.dirty = 0;
++    lumen_window_t *win = app.win;
+     int w = win->w, h = win->h;
+-    ed.surface = (surface_t){win->backbuf,w,h,win->stride};
+-    surface_t *s = &ed.surface;
+-    glyph_ui_t *u = &ed.ui;
++    app.surface = (surface_t){win->backbuf,w,h,win->stride};
++    surface_t *s = &app.surface;
++    glyph_ui_t *u = &app.ui;
+     /* Glass chrome around opaque paper. The writing surface, highlights
+      * and field ink retain their contrast over any wallpaper. */
+     glyph_ui_begin(u,s,w);
+@@ -1067,24 +1235,26 @@ static void render(void)
+     int line = draw_paper(u,paper);
+     if (search.field) draw_find(u,paper);
+     footer(u,line);
+-    if (ed.drop) glyph_ui_outline(u,(glyph_rect_t){5,5,w-10,h-10},14,3,paper.accent);
+-    if (ed.mode) glyph_dialog_draw(&ed.dialog,s);
++    if (app.drop) glyph_ui_outline(u,(glyph_rect_t){5,5,w-10,h-10},14,3,paper.accent);
++    if (app.mode) glyph_dialog_draw(&app.dialog,s);
+     lumen_window_present(win);
+ }
+ 
+ static void menu(void)
+ {
+     lumen_set_menu_t m;
+-    glyph_menu_reset(&m,ed.win->id);
++    glyph_menu_reset(&m,app.win->id);
+     int f = glyph_menu_add_col(&m,"Editor");
+     glyph_menu_add_item(&m,f,"Save   Ctrl+S",SAVE);
+     glyph_menu_add_item(&m,f,"Save As…   Ctrl+G",SAVE_AS);
+     glyph_menu_add_item(&m,f,"Keep Draft   Ctrl+D",DRAFT);
+     glyph_menu_add_item(&m,f,"Keep and Close   Ctrl+K",KEEP);
++    glyph_menu_add_item(&m,f,"Review Drafts…",DRAFTS);
+     glyph_menu_add_sep(&m,f);
+     glyph_menu_add_item(&m,f,"Open…   Ctrl+O",OPEN);
+-    glyph_menu_add_item(&m,f,"New   Ctrl+N",NEW);
+-    glyph_menu_add_item(&m,f,"Close",CLOSE);
++    glyph_menu_add_item(&m,f,"New Tab   Ctrl+N",NEW);
++    glyph_menu_add_item(&m,f,"Close Tab   Ctrl+W",CLOSE);
++    glyph_menu_add_item(&m,f,"Quit   Ctrl+Q",QUIT);
+     int e = glyph_menu_add_col(&m,"Edit");
+     glyph_menu_add_item(&m,e,"Undo   Ctrl+Z",UNDO);
+     glyph_menu_add_item(&m,e,"Redo   Ctrl+Y",REDO);
+@@ -1099,7 +1269,61 @@ static void menu(void)
+     glyph_menu_add_sep(&m,fnd);
+     glyph_menu_add_item(&m,fnd,"Next   Ctrl+L",FIND_NEXT);
+     glyph_menu_add_item(&m,fnd,"Previous   Ctrl+P",FIND_PREV);
+-    lumen_window_set_menu(ed.win,&m);
++    int t = glyph_menu_add_col(&m,"Tabs");
++    glyph_menu_add_item(&m,t,"Next Tab   Ctrl+T",NEXT_TAB);
++    glyph_menu_add_item(&m,t,"Previous Tab   Ctrl+U",PREV_TAB);
++    lumen_window_set_menu(app.win,&m);
++}
++
++static void event(const lumen_event_t *ev)
++{
++    if (ev->type == LUMEN_EV_THEME) {
++        glyph_theme_load();
++        app.dirty = 1;
++    } else if (ev->type == LUMEN_EV_CLOSE_REQUEST) {
++        /* Quit and sign-out arrive here too. A repeated request must not
++         * redirect a Save As or change the scope of an in-flight review. */
++        if (app.pending) return;
++        if (app.mode == RECOVER) glyph_recovery_release(&app.offer); /* Later */
++        app.mode = NORMAL;
++        action(QUIT);
++    } else if (ev->type == LUMEN_EV_RESIZED) {
++        if (!lumen_window_apply_resize(app.win,ev->resized.new_w,ev->resized.new_h)) {
++            app.dragging = app.ui.pressed = app.ui.hover = 0;
++            app.dialog.ui.pressed = app.dialog.ui.hover = 0;
++            reveal();
++            app.dirty = 1;
++        }
++    } else if (ev->type == LUMEN_EV_FOCUS) {
++        app.focused = ev->focus.focused;
++        if (!app.focused) {
++            app.dragging = app.ui.pressed = app.ui.hover = 0;
++            app.dialog.ui.pressed = app.dialog.ui.hover = 0;
++            app.paste_target = app.pastes = app.drop = 0;
++        }
++        app.dirty = 1;
++    } else if (ev->type == LUMEN_EV_PASTE) {
++        paste(ev->clip.data);
++    } else if (app.mode) {
++        if (ev->type == LUMEN_EV_MOUSE || ev->type == LUMEN_EV_KEY) dialog(ev);
++    } else if (ev->type == LUMEN_EV_KEY && ev->key.pressed) key(ev->key.keycode);
++    else if (ev->type == LUMEN_EV_MOUSE) mouse(ev);
++    else if (ev->type == LUMEN_EV_MENU_INVOKE) action(ev->menu.command);
++    else if (ev->type == LUMEN_EV_DRAG_OVER || ev->type == LUMEN_EV_DRAG_LEAVE) {
++        app.drop = ev->type == LUMEN_EV_DRAG_OVER;
++        app.dirty = 1;
++    } else if (ev->type == LUMEN_EV_DROP) {
++        app.drop = 0;
++        int rc = load(ev->drop.path,0);
++        if (rc) report(rc);
++    }
++}
++
++static void release_all(void)
++{
++    glyph_recovery_release(&app.offer);
++    for (int i = 0; i < app.count; ++i) release_document(&app.tabs[i]);
++    app.count = 0;
+ }
+ 
+ int main(int argc, char **argv)
+@@ -1108,67 +1332,34 @@ int main(int argc, char **argv)
+     if (fd < 0) return 1;
+     signal(SIGTERM,stop);
+     signal(SIGPIPE,SIG_IGN);
+-    ed.win = lumen_window_create_ex(fd,"Text Editor",640,460,
++    app.win = lumen_window_create_ex(fd,"Text Editor",640,460,
+                    LUMEN_WIN_FLAG_RESIZABLE|LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+-    if (!ed.win) return 1;
++    if (!app.win) return 1;
+     font_init();
+-    ed.cell = g_font_mono ? font_text_width(g_font_mono,MONO,"M") : FONT_W;
+-    if (ed.cell < 1) ed.cell = FONT_W;
++    app.cell = g_font_mono ? font_text_width(g_font_mono,MONO,"M") : FONT_W;
++    if (app.cell < 1) app.cell = FONT_W;
+     menu();
+     char path[GLYPH_PATH];
+     int rc = argc > 1 ? load(argv[1],1) : glyph_path_join(path,getenv("HOME"),"untitled.txt");
+     if (argc == 1 && !rc) rc = load(path,1);
+-    if (rc) { load("",1); report(rc); }
+-    ed.filter = argc > 1 ? argv[1] : NULL;
++    if (rc) {
++        if (load("",1)) { lumen_window_destroy(app.win); close(fd); return 1; }
++        report(rc);
++    }
++    app.filter = argc > 1 ? argv[1] : NULL;
+     offer();
+     render();
+-    dprintf(2,"[EDIT] connected %dx%d file=%s\n",ed.win->w,ed.win->h,ed.path);
++    dprintf(2,"[EDIT] connected %dx%d file=%s\n",app.win->w,app.win->h,ed.path);
+     while (!stopped) {
+         lumen_event_t ev;
+         int n = lumen_wait_event(fd,&ev,-1);
+         if (n < 0) break;
+         if (!n) continue;
+-        if (ev.type == LUMEN_EV_THEME) {
+-            glyph_theme_load();
+-            ed.dirty = 1;
+-        }
+-        if (ev.type == LUMEN_EV_CLOSE_REQUEST) {
+-            if (ed.mode == RECOVER) glyph_recovery_release(&ed.recovery); /* Later */
+-            ed.mode = NORMAL;
+-            ed.pending = 0;
+-            ed.incoming[0] = 0;
+-            action(CLOSE);
+-        } else if (ev.type == LUMEN_EV_RESIZED) {
+-            if (!lumen_window_apply_resize(ed.win,ev.resized.new_w,ev.resized.new_h)) {
+-                ed.dragging = ed.ui.pressed = ed.ui.hover = 0;
+-                reveal();
+-                ed.dirty = 1;
+-            }
+-        } else if (ev.type == LUMEN_EV_FOCUS) {
+-            ed.focused = ev.focus.focused;
+-            if (!ed.focused) ed.dragging = ed.ui.pressed = ed.paste_target = ed.pastes = 0;
+-            ed.dirty = 1;
+-        } else if (ev.type == LUMEN_EV_PASTE) {
+-            paste(ev.clip.data);
+-        } else if (ed.mode) {
+-            if (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY) dialog(&ev);
+-        } else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) key(ev.key.keycode);
+-        else if (ev.type == LUMEN_EV_MOUSE) mouse(&ev);
+-        else if (ev.type == LUMEN_EV_MENU_INVOKE) action(ev.menu.command);
+-        else if (ev.type == LUMEN_EV_DRAG_OVER || ev.type == LUMEN_EV_DRAG_LEAVE) {
+-            ed.drop = ev.type == LUMEN_EV_DRAG_OVER;
+-            ed.dirty = 1;
+-        } else if (ev.type == LUMEN_EV_DROP) {
+-            ed.drop = 0;
+-            strcpy(ed.incoming,ev.drop.path);
+-            action(OPEN);
+-        }
++        event(&ev);
+         render();
+     }
+-    glyph_recovery_release(&ed.recovery);
+-    clear_history();
+-    free(ed.snapshot);
+-    lumen_window_destroy(ed.win);
++    release_all();
++    lumen_window_destroy(app.win);
+     close(fd);
+     dprintf(2,"[EDIT] exit\n");
+     return 0;
+diff --git a/test/model.c b/test/model.c
+index a3d99b5..e3c4732 100644
+--- a/test/model.c
++++ b/test/model.c
+@@ -1,40 +1,94 @@
+ /* Run the real editor model and dialogs in a disposable host directory.
+  * No live socket, mounted LoricaOS volume or account draft store. */
+-#define glyph_recovery_checkpoint checkpoint
+-#define glyph_recovery_restore restore
++#define _GNU_SOURCE
++#include <stdlib.h>
++static int fail_alloc, fail_growth;
++static void *allocate(size_t n) { return fail_alloc ? NULL : malloc(n); }
++static void *grow(void *p, size_t n) { return fail_growth ? NULL : realloc(p,n); }
++#define malloc allocate
++#define realloc grow
+ #define main editor_main
+ #include "../src/main.c"
+ #undef main
+-#undef glyph_recovery_checkpoint
+-#undef glyph_recovery_restore
++#undef malloc
++#undef realloc
+ #include <assert.h>
+ #include <sys/stat.h>
+ 
+-/* Exercise Editor's checkpoint/restore boundary without asking Glyph for
+- * the host account's home directory. */
+-static char draft[128];
+-static int full;
++/* Exercise real Glyph recovery, including claims and the chooser. Only the
++ * account store is simulated. Claim files live under the test's temp dir. */
++static struct {
++    glyph_draft_t record;
++    char text[128];
++} drafts[16];
++static int ids, full, discard_error, read_error;
+ 
+-int checkpoint(glyph_recovery_t *r, int client, const char *path, const char *original,
+-               size_t bytes, const char *date, const char *text, size_t len)
++int glyph_draft_begin(glyph_draft_t *d, int client, const char *path, const void *original,
++                      size_t bytes, const struct stat *identity)
+ {
+-    assert(r == &ed.recovery && client == GLYPH_DRAFT_EDITOR && !date);
++    assert(client == GLYPH_DRAFT_EDITOR && !identity && ids < 16);
+     assert(!strcmp(path,ed.path) && bytes == ed.original && original == ed.snapshot);
++    *d = (glyph_draft_t){.client=client,.id={++ids,100}};
++    strcpy(d->path,path);
++    return 0;
++}
++
++int glyph_draft_write(glyph_draft_t *d, const char *text, size_t len)
++{
++    assert(d == &ed.recovery.record && text == ed.text && len == ed.len);
+     if (full) return -ENOSPC;
+-    assert(len < sizeof(draft));
+-    memcpy(draft,text,len);
+-    draft[len] = 0;
++    int i = d->id.document-1;
++    assert(i >= 0 && i < ids && len < sizeof(drafts[i].text));
++    ++d->generation;
++    drafts[i].record = *d;
++    strcpy(drafts[i].text,text);
+     return 0;
+ }
+ 
+-int restore(glyph_recovery_t *r, char **text, size_t *length)
++int glyph_draft_read(int client, glyph_draft_id_t id, glyph_draft_t *d,
++                     char **text, size_t *length)
+ {
+-    assert(r == &ed.recovery);
+-    *length = strlen(draft);
+-    *text = strdup(draft);
++    int i = id.document-1;
++    assert(client == GLYPH_DRAFT_EDITOR && i >= 0 && i < ids);
++    if (read_error) return -EIO;
++    *d = drafts[i].record;
++    *length = strlen(drafts[i].text);
++    *text = strdup(drafts[i].text);
+     return *text ? 0 : -ENOMEM;
+ }
+ 
++int glyph_draft_visit(int client, glyph_draft_visitor_t visit, void *ctx)
++{
++    assert(client == GLYPH_DRAFT_EDITOR);
++    for (int i = 0; i < ids; ++i) {
++        if (!drafts[i].record.generation) continue;
++        int rc = visit(&drafts[i].record,drafts[i].text,strlen(drafts[i].text),ctx);
++        if (rc) return rc;
++    }
++    return 0;
++}
++
++int glyph_draft_discard(const glyph_draft_t *d)
++{
++    int i = d->id.document-1;
++    assert(i >= 0 && i < ids && d->generation == drafts[i].record.generation);
++    if (discard_error) return -EIO;
++    drafts[i].record.generation = 0;
++    return 0;
++}
++
++static void fresh(const char *path, int allow_new)
++{
++    release_all();
++    lumen_window_t *win = app.win;
++    memset(&app,0,sizeof(app));
++    app.win = win;
++    app.cell = 9;
++    stopped = ids = 0;
++    memset(drafts,0,sizeof(drafts));
++    assert(!load(path,allow_new));
++}
++
+ static void expect_file(const char *name, const char *text, size_t length)
+ {
+     char *disk = NULL;
+@@ -47,7 +101,12 @@ static void expect_file(const char *name, const char *text, size_t length)
+ static void press(int k)
+ {
+     lumen_event_t ev = {.type=LUMEN_EV_KEY,.key={.pressed=1,.keycode=k}};
+-    dialog(&ev);
++    event(&ev);
++}
++
++static void type(const char *s)
++{
++    while (*s) press(*s++);
+ }
+ 
+ static void expect(const char *s, int dirty)
+@@ -61,10 +120,10 @@ static void expect(const char *s, int dirty)
+ 
+ static void revisions(void)
+ {
+-    assert(!load("branch",1));
++    fresh("branch",1);
+     int fd[2];
+     assert(!pipe(fd));
+-    ed.win->fd = fd[1];
++    app.win->fd = fd[1];
+     key('a');
+     key('b');
+     key(19);
+@@ -81,14 +140,14 @@ static void revisions(void)
+     key('b');
+     expect("ab",0);
+     assert(!close(fd[1]));
+-    ed.win->fd = -1;
++    app.win->fd = -1;
+     for (int i = 0; i < 6; ++i) {
+         lumen_msg_hdr_t hdr;
+         lumen_modified_t m;
+         assert(!lumen_read_full(fd[0],&hdr,sizeof(hdr)));
+         assert(hdr.op == LUMEN_OP_MODIFIED && hdr.len == sizeof(m));
+         assert(!lumen_read_full(fd[0],&m,sizeof(m)));
+-        assert(m.window_id == ed.win->id && m.modified == (unsigned)(1-i%2));
++        assert(m.window_id == app.win->id && m.modified == (unsigned)(1-i%2));
+     }
+     char extra;
+     assert(!read(fd[0],&extra,1) && !close(fd[0]));
+@@ -118,11 +177,11 @@ static void revisions(void)
+ 
+ static void boundaries(void)
+ {
+-    assert(!load("",1));
++    fresh("",1);
+     const char *text = "α🌙\t\r\né";
+     int fd[2];
+     assert(!pipe(fd));
+-    ed.win->fd = fd[1];
++    app.win->fd = fd[1];
+     key(22);
+     paste(text);
+     expect(text,1);
+@@ -148,7 +207,7 @@ static void boundaries(void)
+     assert(ed.error && history.cursor < history.count);
+     key(25);
+     expect("α\t\r\né",1);
+-    ed.win->fd = -1;
++    app.win->fd = -1;
+     assert(!close(fd[0]) && !close(fd[1]));
+ 
+     /* A deletion can create a CRLF where neither newline was paired. */
+@@ -169,7 +228,7 @@ static void find_replace(void)
+ {
+     const char *text = "a.*\r\nA.* café\ta.* a.*";
+     assert(!glyph_file_write("literal",text,strlen(text),0));
+-    assert(!load("literal",0));
++    fresh("literal",0);
+     key(6);
+     assert(search.field == QUERY && !search.count);
+     key('a'); key('.'); key('*');
+@@ -179,7 +238,7 @@ static void find_replace(void)
+     key(0xf2);
+     assert(search.index == 1);
+     key(27);
+-    assert(!search.field && !stopped && !ed.mode && ed.pos == 0 && !history.count);
++    assert(!search.field && !stopped && !app.mode && ed.pos == 0 && !history.count);
+     key(16);
+     assert(lo() == ed.len-3 && hi() == ed.len);
+     key(12);
+@@ -227,7 +286,7 @@ static void find_replace(void)
+     key(21);
+     int fd[2];
+     assert(!pipe(fd));
+-    ed.win->fd = fd[1];
++    app.win->fd = fd[1];
+     key(22);
+     paste("é");
+     assert(search.count == 1);
+@@ -240,10 +299,10 @@ static void find_replace(void)
+     key(22);
+     key(27);
+     key(22);
+-    assert(ed.error && ed.pastes == 1);
++    assert(ed.error && app.pastes == 1);
+     paste("late");
+-    assert(!ed.pastes);
+-    ed.win->fd = -1;
++    assert(!app.pastes);
++    app.win->fd = -1;
+     assert(!close(fd[0]) && !close(fd[1]));
+     expect(text,1);
+     key(25);
+@@ -259,7 +318,7 @@ static void find_replace(void)
+ 
+ static void limits(void)
+ {
+-    assert(!load("",1));
++    fresh("",1);
+     for (int i = 0; i <= STEPS; ++i) key('x');
+     assert(history.count == STEPS && history.used == STEPS);
+     for (int i = 0; i <= STEPS; ++i) key(26);
+@@ -299,33 +358,43 @@ static void limits(void)
+ 
+ static void recovery(void)
+ {
+-    assert(!load("branch",0));
++    fresh("branch",0);
+     key(1); key(8); key(4);
+-    assert(!*draft && ed.modified);
++    assert(!*drafts[0].text && ed.modified && *ed.recovery.claim);
+     key(26);
+     expect("AB",0);
++    key(19); /* Saving after undo must not erase the explicit draft. */
++    assert(!*ed.recovery.claim && drafts[0].record.generation == 1);
+     key(6);
+-    recover(GLYPH_ALTERNATE);
++    action(DRAFTS);
++    assert(app.mode == RECOVER);
++    read_error = 1;
++    press(0xf4); press('\r');
++    assert(app.mode == RECOVER && app.count == 1 && *app.offer.claim);
++    read_error = 0;
++    press('\r');
++    assert(app.count == 2 && *ed.recovery.claim && !*app.offer.claim);
+     assert(!*ed.path && !ed.snapshot && !search.field && !history.count);
+     expect("",1);
+     key('x'); key(26);
+     expect("",1); /* An empty recovered deletion is still unsaved work. */
+     key(25);
+     key(4);
+-    assert(!strcmp(draft,"x"));
++    assert(!strcmp(drafts[0].text,"x") && drafts[0].record.generation == 2);
+     key('y');
+     full = 1;
+     key(11);
+-    assert(!stopped && ed.error && !strcmp(draft,"x"));
++    assert(!stopped && ed.error && !strcmp(drafts[0].text,"x"));
+     key(19);
+-    assert(ed.mode == PICK_SAVE);
++    assert(app.mode == PICK_SAVE);
+     press(27);
+     key(6); key(23);
+-    assert(ed.mode == DISCARD && !search.field);
++    assert(app.mode == DISCARD && !search.field);
+     press('\r');
+-    assert(!stopped && !ed.mode);
++    assert(!stopped && !app.mode);
+     expect("xy",1);
+     key(19); press('d'); press('\r');
++    assert(!drafts[0].record.generation);
+     expect_file("branch","AB",2);
+     expect_file("d","xy",2);
+     key(26);
+@@ -334,25 +403,223 @@ static void recovery(void)
+     expect("xy",0);
+     full = 0;
+     key('z'); key(11);
+-    assert(stopped && ed.modified && !strcmp(draft,"xyz"));
+-    stopped = 0;
++    assert(!stopped && app.count == 1 && !strcmp(drafts[1].text,"xyz"));
++    assert(search.field == QUERY && history.count == 1);
++    key(27); key(25);
++    expect("",1);
++    key(11);
++    assert(stopped && ed.modified && ids == 3);
+     expect_file("d","xy",2);
+ }
+ 
++static void workspace(void)
++{
++    char path[GLYPH_PATH], dir[GLYPH_PATH];
++    assert(getcwd(dir,sizeof(dir)) && !glyph_path_join(path,dir,"shore.txt"));
++    fresh(path,1);
++    int fd[2];
++    assert(!pipe(fd));
++    app.win->fd = fd[1];
++    menu();
++    lumen_msg_hdr_t hdr;
++    lumen_set_menu_t m;
++    assert(!lumen_read_full(fd[0],&hdr,sizeof(hdr)));
++    assert(hdr.op == LUMEN_OP_SET_MENU && hdr.len == sizeof(m));
++    assert(!lumen_read_full(fd[0],&m,sizeof(m)));
++    assert(m.cols[0].items[0].command == SAVE);
++    type("harbor\n");
++    event(&(lumen_event_t){.type=LUMEN_EV_MENU_INVOKE,.menu={m.cols[0].items[0].command}});
++    type("first\n");
++    press(14);
++    type("second\n");
++    press(23); press('\r'); /* Cancel close; no tab or history lost. */
++    expect("second\n",1);
++    press(20); press(26);
++    expect("harbor\nfirst",1);
++    press(25); press(19);
++    expect("harbor\nfirst\n",0);
++    assert(app.modified && app.count == 2);
++    event(&(lumen_event_t){.type=LUMEN_EV_CLOSE_REQUEST}); /* sign-out */
++    assert(app.mode == DISCARD && app.pending == QUIT && app.active == 1);
++    press('\r');
++    expect("second\n",1);
++    press(7); type("second.txt\r");
++    assert(!app.modified && !app.mode);
++    expect_file("shore.txt","harbor\nfirst\n",13);
++    expect_file("second.txt","second\n",7);
++    /* Screen-level sign-out protection must never flicker off on switch,
++     * or when only one of two dirty documents is saved. */
++    assert(!close(fd[1]));
++    app.win->fd = -1;
++    for (int i = 0; i < 4; ++i) {
++        lumen_modified_t change;
++        assert(!lumen_read_full(fd[0],&hdr,sizeof(hdr)));
++        assert(hdr.op == LUMEN_OP_MODIFIED && hdr.len == sizeof(change));
++        assert(!lumen_read_full(fd[0],&change,sizeof(change)));
++        assert(change.window_id == app.win->id && change.modified == (unsigned)(1-i%2));
++    }
++    char extra;
++    assert(!read(fd[0],&extra,1) && !close(fd[0]));
++
++    press(15); press(6); type("shore\r\r"); /* Filter, choose, open existing. */
++    assert(!app.active && app.count == 2 && !app.mode);
++    expect("harbor\nfirst\n",0);
++    press(26);
++    event(&(lumen_event_t){.type=LUMEN_EV_MENU_INVOKE,.menu={NEXT_TAB}});
++    press(15); type("shore.txt\r");
++    expect("harbor\nfirst",1); /* Do not reload over unsaved edits. */
++    press(25);
++    expect("harbor\nfirst\n",0);
++    assert(!load("./shore.txt",0) && app.count == 2 && !app.active);
++    assert(save("./second.txt",1) == -EBUSY);
++    press(7); press(21); type("second.txt\r");
++    assert(app.dialog.replace);
++    press('\t'); press('\r');
++    assert(app.mode == PICK_SAVE && ed.error && !strcmp(ed.path,path));
++    expect_file("second.txt","second\n",7);
++    press(27); press(27);
++    assert(stopped);
++}
++
++static void isolation(void)
++{
++    fresh("",1);
++    assert(ed.capacity == 1 && sizeof(ed) < 32768);
++    type("one\none\none\none\none\none");
++    press(1); press(18); type("one\tfox");
++    press(0xf2);
++    event(&(lumen_event_t){.type=LUMEN_EV_MOUSE,
++                           .mouse={.y=BAR+30,.evtype=LUMEN_MOUSE_WHEEL,.scroll=-1}});
++    assert(ed.top == 12 && search.match == 4);
++    press(14); type("two");
++    assert(!search.field && !ed.top && !ed.left && history.count == 3);
++    press(6); type("tw");
++    press(20);
++    assert(!app.active && ed.top == 12 && !ed.anchor && ed.pos == ed.len);
++    assert(search.field == WITH && search.match == 4 && !strcmp(search.with.text,"fox"));
++    press(20);
++    assert(search.field == QUERY && !strcmp(search.query.text,"tw"));
++    press(21); /* Ctrl+U clears a field rather than changing tabs. */
++    assert(app.active == 1 && !*search.query.text);
++    press(27);
++    int fd[2];
++    assert(!pipe(fd));
++    app.win->fd = fd[1];
++    press(22);
++    press(21);
++    press(22);
++    assert(ed.error && app.pastes == 1);
++    event(&(lumen_event_t){.type=LUMEN_EV_PASTE,.clip={.data="late"}});
++    assert(!app.pastes && !strcmp(search.with.text,"fox"));
++    press(27); press(22); press(20);
++    event(&(lumen_event_t){.type=LUMEN_EV_PASTE,.clip={.data="wrong tab"}});
++    expect("two",1);
++    app.win->fd = -1;
++    assert(!close(fd[0]) && !close(fd[1]));
++    for (int i = 0; i < 100; ++i) press('x');
++    int left = ed.left;
++    assert(left > 0);
++    event(&(lumen_event_t){.type=LUMEN_EV_DROP,.drop={.path="shore.txt"}});
++    assert(app.active == 2 && app.count == 3 && !history.count);
++    press(21);
++    assert(ed.left == left);
++    press(20);
++    press('X'); press(4);
++    event(&(lumen_event_t){.type=LUMEN_EV_DROP,.drop={.path="missing-file"}});
++    assert(ed.error && app.active == 2 && app.count == 3 && *ed.recovery.claim);
++    fail_alloc = 1;
++    press(14);
++    assert(ed.error && app.count == 3 && !strcmp(ed.path,"shore.txt"));
++    press(19);
++    assert(ed.error && ed.modified && drafts[0].record.generation == 1);
++    fail_alloc = 0;
++    press(26); /* Clean with a redo branch and a checkpoint. */
++    char large[1024];
++    memset(large,'x',sizeof(large)-1);
++    large[sizeof(large)-1] = 0;
++    fail_growth = 1;
++    insert(large);
++    assert(ed.error && !history.cursor && history.count == 1);
++    expect("harbor\nfirst\n",0);
++    press(25);
++    expect("Xharbor\nfirst\n",1);
++    fail_growth = 0;
++    while (app.count < TABS) press(14);
++    press('x'); press(26);
++    press(14);
++    assert(app.count == TABS && ed.error && history.count == 1 && !history.cursor);
++    assert(load("second.txt",0) == -EMFILE);
++    press(25);
++    expect("x",1);
++    event(&(lumen_event_t){.type=LUMEN_EV_DROP,.drop={.path="shore.txt"}});
++    assert(app.count == TABS && app.active == 2 && *ed.recovery.claim);
++    expect("Xharbor\nfirst\n",1);
++}
++
++static void review_failures(void)
++{
++    fresh("",1);
++    press('a'); press(4);
++    press(14); press('b'); press(4);
++    assert(ids == 2 && strcmp(app.tabs[0].recovery.claim,ed.recovery.claim));
++    event(&(lumen_event_t){.type=LUMEN_EV_MENU_INVOKE,.menu={QUIT}});
++    assert(app.mode == DISCARD && app.active == 1);
++    press('\t'); press('\r'); /* Defer discarding b, review a. */
++    assert(app.mode == DISCARD && !app.active && app.discards == 2);
++    press(0xf4); press('\r');
++    assert(app.mode == PICK_SAVE && app.pending == QUIT);
++    event(&(lumen_event_t){.type=LUMEN_EV_CLOSE_REQUEST});
++    event(&(lumen_event_t){.type=LUMEN_EV_MENU_INVOKE,.menu={NEW}});
++    assert(app.count == 2 && app.mode == PICK_SAVE);
++    fail_alloc = 1;
++    type("fail.txt\r");
++    fail_alloc = 0;
++    assert(app.mode == PICK_SAVE && ed.error && app.discards == 2);
++    press(27);
++    assert(!stopped && !app.mode && !app.pending && !app.discards);
++    assert(drafts[0].record.generation && drafts[1].record.generation);
++    expect("a",1);
++    press(20);
++    expect("b",1);
++    discard_error = 1;
++    press(23); press('\t'); press('\r');
++    assert(!app.mode && app.count == 2 && ed.error && *ed.recovery.claim);
++    discard_error = 0;
++    press(11); /* Checkpoint + close just b. */
++    assert(app.count == 1 && app.modified && drafts[1].record.generation == 2);
++    assert(*ed.recovery.claim && ed.recovery.record.id.document == 1);
++    action(DRAFTS);
++    assert(app.mode == RECOVER && app.offer.record.id.document == 2);
++    press(0xf4); press('\r');
++    assert(ed.restored && app.count == 2);
++    expect("b",1);
++    char dir[GLYPH_PATH];
++    assert(getcwd(dir,sizeof(dir)));
++    press(19); type(dir); type("/missing/copy.txt\r");
++    assert(app.mode == PICK_SAVE && ed.error && *ed.recovery.claim && ed.modified);
++    press(27);
++    press(17); press('\t'); press('\r');
++    assert(!stopped && app.mode == DISCARD && !app.active);
++    press(0xf4); press('\r');
++    type("first.txt\r");
++    assert(stopped && !drafts[0].record.generation && !drafts[1].record.generation);
++    expect_file("first.txt","a",1);
++}
++
+ static void click(int id)
+ {
+     render();
+-    for (int i = 0; i < ed.ui.count; ++i) {
+-        glyph_rect_t r = ed.ui.order[i].pixels;
+-        assert(r.x >= 0 && r.x+r.w <= ed.win->w && r.y >= 0 && r.y+r.h <= ed.win->h);
+-        if (ed.ui.order[i].id != id) continue;
++    for (int i = 0; i < app.ui.count; ++i) {
++        glyph_rect_t r = app.ui.order[i].pixels;
++        assert(r.x >= 0 && r.x+r.w <= app.win->w && r.y >= 0 && r.y+r.h <= app.win->h);
++        if (app.ui.order[i].id != id) continue;
+         lumen_event_t ev = {.type=LUMEN_EV_MOUSE,
+             .mouse={.x=r.x+r.w/2,.y=r.y+r.h/2,.buttons=1,.evtype=LUMEN_MOUSE_DOWN}};
+-        assert(glyph_ui_hit(&ed.ui,ev.mouse.x,ev.mouse.y) == id);
+-        mouse(&ev);
++        assert(glyph_ui_hit(&app.ui,ev.mouse.x,ev.mouse.y) == id);
++        event(&ev);
+         ev.mouse.evtype = LUMEN_MOUSE_UP;
+         ev.mouse.buttons = 0;
+-        mouse(&ev);
++        event(&ev);
+         return;
+     }
+     assert(!"missing control");
+@@ -360,21 +627,21 @@ static void click(int id)
+ 
+ static void controls(int w, int h, int light)
+ {
+-    assert(!load("",1));
++    fresh("",1);
+     glyph_theme_set_light(light);
+-    ed.focused = 1;
+-    ed.win->stride = ed.win->w = w;
+-    ed.win->h = h;
+-    ed.win->backbuf = malloc(w*h*4);
+-    ed.win->shared = malloc(w*h*4);
+-    assert(ed.win->backbuf && ed.win->shared);
++    app.focused = 1;
++    app.win->stride = app.win->w = w;
++    app.win->h = h;
++    app.win->backbuf = malloc(w*h*4);
++    app.win->shared = malloc(w*h*4);
++    assert(app.win->backbuf && app.win->shared);
+     insert("fox\r\nfox");
+     render();
+     lumen_event_t ev = {.type=LUMEN_EV_MOUSE,
+         .mouse={.x=GUTTER,.y=BAR+12,.buttons=1,.evtype=LUMEN_MOUSE_DOWN}};
+     mouse(&ev);
+     ev.mouse.evtype = LUMEN_MOUSE_MOVE;
+-    ev.mouse.x += 3*ed.cell;
++    ev.mouse.x += 3*app.cell;
+     mouse(&ev);
+     ev.mouse.evtype = LUMEN_MOUSE_UP;
+     ev.mouse.buttons = 0;
+@@ -402,24 +669,66 @@ static void controls(int w, int h, int light)
+     key(1);
+     key(0xf4); /* As on launch, the first line should be active. */
+     render();
+-    uint32_t *pixels = ed.win->shared;
+-    assert(pixels[124*w+w/2] == (light ? 0xf5f8fe : 0x111728));
+-    assert(!glyph_ui_hit(&ed.ui,w-12,h-12));
+-    free(ed.win->backbuf);
+-    free(ed.win->shared);
++    uint32_t *pixels = app.win->shared;
++    assert(pixels[(BAR+56)*w+w/2] == (light ? 0xf5f8fe : 0x111728));
++    assert(!glyph_ui_hit(&app.ui,w-12,h-12));
++
++    /* Releasing outside New is a cancellation, not a text drag. */
++    for (int i = 0; i < app.ui.count; ++i) {
++        if (app.ui.order[i].id != NEW) continue;
++        glyph_rect_t r = app.ui.order[i].pixels;
++        event(&(lumen_event_t){.type=LUMEN_EV_MOUSE,
++              .mouse={.x=r.x+2,.y=r.y+2,.buttons=1,.evtype=LUMEN_MOUSE_DOWN}});
++        assert(app.ui.pressed == NEW);
++        event(&(lumen_event_t){.type=LUMEN_EV_MOUSE,
++              .mouse={.x=GUTTER,.y=BAR+20,.evtype=LUMEN_MOUSE_UP}});
++        assert(!app.ui.pressed && app.count == 1 && !ed.pos);
++    }
++    click(NEW);
++    assert(app.count == 2 && app.active == 1 && !ed.modified && app.modified);
++    click(TAB);
++    expect("box\r\nbox",1);
++    click(TAB+1);
++    click(OPEN);
++    assert(app.mode == PICK_OPEN);
++    press(27);
++    while (app.count < TABS) click(NEW);
++    render();
++    assert(app.first && app.active == TABS-1);
++    click(NEXT_TAB);
++    assert(!app.active);
++    click(PREV_TAB);
++    assert(app.active == TABS-1);
++    event(&(lumen_event_t){.type=LUMEN_EV_MOUSE,.mouse={.x=50,.y=TOOLS+12,
++                           .scroll=-1,.evtype=LUMEN_MOUSE_WHEEL}});
++    assert(!app.active);
++    click(CLOSE);
++    assert(app.mode == DISCARD && app.pending == CLOSE);
++    render();
++    press('\r');
++    assert(!app.mode && app.count == TABS && ed.modified);
++    click(CLOSE);
++    press('\t'); press('\r');
++    assert(app.count == TABS-1 && !app.modified && !stopped);
++    free(app.win->backbuf);
++    free(app.win->shared);
+ }
+ 
+ int main(int argc, char **argv)
+ {
+-    assert(argc == 2 && !chdir(argv[1]));
++    assert(argc == 3);
++    if (*argv[2]) assert((g_font_ui = font_load(argv[2])));
++    assert(!chdir(argv[1]));
+     lumen_window_t win = {.fd=-1,.id=1,.w=400,.h=390};
+-    ed.win = &win;
+-    ed.cell = 9;
++    app.win = &win;
+     revisions();
+     boundaries();
+     find_replace();
+     limits();
+     recovery();
++    workspace();
++    isolation();
++    review_failures();
+     controls(398,300,0);
+     controls(638,638,1);
+     controls(640,460,0);
+@@ -427,7 +736,7 @@ int main(int argc, char **argv)
+     memset(text,'x',sizeof(text));
+     memcpy(text,"café\t\r\n",8);
+     assert(!glyph_file_write("notes",text,sizeof(text),0));
+-    assert(!load("notes",0));
++    fresh("notes",0);
+     assert(ed.crlf && ed.len == sizeof(text));
+     assert(next(3) == 5 && prev(5) == 3 && next(6) == 8 && prev(8) == 6);
+     assert(!save("notes",1));
+@@ -443,20 +752,22 @@ int main(int argc, char **argv)
+     assert(!strcmp(ed.path,"notes") && ed.text[0] == 'a');
+     action(CLOSE);
+     press('\r');
+-    assert(!stopped && ed.modified && !ed.mode);
++    assert(!stopped && ed.modified && !app.mode);
+     action(NEW);
+-    press('\t');
+-    press('\r');
+-    assert(!ed.modified && !ed.len && !ed.mode);
++    assert(!ed.modified && !ed.len && !app.mode && app.modified && app.count == 2);
+     key('b');
+     action(CLOSE);
+     press(0xf4); /* Cancel → Save */
+     press('\r');
+-    assert(ed.mode == PICK_SAVE && ed.modified && !stopped);
++    assert(app.mode == PICK_SAVE && ed.modified && !stopped);
+     press('b');
+     press('\r');
+-    assert(!ed.modified && stopped);
++    assert(ed.modified && app.count == 1 && !stopped && ed.text[0] == 'a');
+     expect_file("b","b",1);
+-    assert(!load("",1));
+-    puts("Editor: PASS (history, save points, literal replace, boundaries, recovery, controls, dialogs)");
++    key(27);
++    press('\t'); press('\r');
++    assert(stopped);
++    release_all();
++    puts("Editor: PASS (tabs, menu, session review, failures, history, save points, "
++         "literal replace, boundaries, recovery, controls, dialogs)");
+ }

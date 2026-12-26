@@ -1,0 +1,4565 @@
+diff --git a/lumen-2048/README.md b/lumen-2048/README.md
+--- a/lumen-2048/README.md
++++ b/lumen-2048/README.md
+@@ -28,7 +28,7 @@
+ 
+ Grounded in `src/main.c`:
+ 
+-- Opens a fixed **360x474** window titled "2048" via `lumen_window_create` and
++- Opens an adaptive **360x474** window titled "2048" and
+   draws a header (title + SCORE/BEST boxes), a 4x4 tile grid, and a footer hint
+   into the shared surface.
+ - Pure userspace logic — a 4x4 `int board[4][4]` of powers of two with classic
+@@ -40,13 +40,14 @@
+   (90%) or 4 (10%) into a random empty cell after every move.
+ - **One input dispatch** (`feed_key`): arrow keys (the synthetic
+   `KEY_UP`/`DOWN`/`LEFT`/`RIGHT` codes Lumen delivers) or `W`/`A`/`S`/`D` slide
+-  the board, `R` starts a new game, and Esc / the window close request quit.
++  the board, `R` starts a new game, `U` or Ctrl+Z undoes one successful move,
++  and Escape closes the window. A blocked move does not consume Undo.
+ - A small state machine over the move: `handle_move` ignores input once
+   `has_moves()` fails (game over), tracks `best` against `score`, and raises a
+   one-shot **You Win!** banner the first time a 2048 tile appears
+   (`win`/`win_seen`), dismissed on the next move.
+ - Rendering is dirty-flagged (`render` only redraws and calls
+-  `lumen_window_present` when `g.dirty` is set). Tiles use the classic 2048
++  `lumen_window_present` when `g.dirty` is set). Tiles use a high-contrast
+   palette (`tile_bg`), with the number font size stepping down as the value
+   grows wider and a centered **Game Over** / **You Win!** banner drawn over the
+   board when the game ends.
+diff --git a/lumen-2048/src/main.c b/lumen-2048/src/main.c
+--- a/lumen-2048/src/main.c
++++ b/lumen-2048/src/main.c
+@@ -26,9 +26,10 @@
+ #define MARGIN  15
+ #define HDR_H   72
+ #define GAP     10
+-#define CELL    70
+-#define BOARD_W (4 * CELL + 5 * GAP)              /* 330 */
+-#define BOARD_X ((WIN_W - BOARD_W) / 2)           /* 15  */
++#define CELL    ((g.fb_w-2*MARGIN-5*GAP < g.fb_h-BOARD_Y-42-5*GAP ? \
++                  g.fb_w-2*MARGIN-5*GAP : g.fb_h-BOARD_Y-42-5*GAP)/4)
++#define BOARD_W (4 * CELL + 5 * GAP)
++#define BOARD_X ((g.fb_w - BOARD_W) / 2)
+ #define BOARD_Y (HDR_H + MARGIN)                  /* 87  */
+ #define TILE_X(c) (BOARD_X + GAP + (c) * (CELL + GAP))
+ #define TILE_Y(r) (BOARD_Y + GAP + (r) * (CELL + GAP))
+@@ -41,12 +42,12 @@
+ #define KEY_ESC   '\x1b'
+ 
+ /* ── Colors (classic 2048 palette, XRGB) ──────────────────────────────── */
+-#define C_BG     0x00FAF8EF
+-#define C_BOARD  0x00BBADA0
+-#define C_EMPTY  0x00CDC1B4
+-#define C_GOLD   0x00EDC22E
+-#define C_DARK   0x00776E65
+-#define C_LIGHT  0x00F9F6F2
++#define C_BG     THEME_SURFACE
++#define C_BOARD  (glyph_theme_light()?0xd7dbea:0x1a1e2e)
++#define C_EMPTY  (glyph_theme_light()?0xeceff9:0x292f44)
++#define C_GOLD   (glyph_theme_light()?0x5255af:0xbeb6ff)
++#define C_DARK   0x20243a
++#define C_LIGHT  0xffffff
+ 
+ /* ── State ────────────────────────────────────────────────────────────── */
+ typedef struct {
+@@ -57,6 +58,8 @@
+     int             dirty, done;
+ 
+     int  board[4][4];
++    int  previous[4][4], undo, previous_seen;
++    long previous_score;
+     long score, best;
+     int  over;          /* no moves left */
+     int  win, win_seen; /* reached 2048; banner shown until next move */
+@@ -98,17 +101,17 @@
+ {
+     switch (v) {
+     case 0:    return C_EMPTY;
+-    case 2:    return 0x00EEE4DA;
+-    case 4:    return 0x00EDE0C8;
+-    case 8:    return 0x00F2B179;
+-    case 16:   return 0x00F59563;
+-    case 32:   return 0x00F67C5F;
+-    case 64:   return 0x00F65E3B;
+-    case 128:  return 0x00EDCF72;
+-    case 256:  return 0x00EDCC61;
+-    case 512:  return 0x00EDC850;
+-    case 1024: return 0x00EDC53F;
+-    case 2048: return 0x00EDC22E;
++    case 2:    return 0xcac7ff;
++    case 4:    return 0x94ebde;
++    case 8:    return 0x3475aa;
++    case 16:   return 0x524db0;
++    case 32:   return 0x813fad;
++    case 64:   return 0xa6336c;
++    case 128:  return 0xa54044;
++    case 256:  return 0xad4721;
++    case 512:  return 0x946007;
++    case 1024: return 0x1e7560;
++    case 2048: return 0x0d5a75;
+     default:   return 0x003C3A32;   /* beyond 2048 */
+     }
+ }
+@@ -192,6 +195,7 @@
+ static void new_game(void)
+ {
+     memset(g.board, 0, sizeof(g.board));
++    g.undo=0;
+     g.score = 0; g.over = 0; g.win = 0; g.win_seen = 0;
+     spawn_tile();
+     spawn_tile();
+@@ -200,8 +204,15 @@
+ static void handle_move(int dir)
+ {
+     if (g.over) return;
+-    if (g.win) { g.win = 0; g.win_seen = 1; }  /* a move dismisses the win banner */
++    if (g.win) { g.win = 0; g.win_seen = 1; g.dirty=1; }
++    int before[4][4];
++    memcpy(before,g.board,sizeof(before));
++    long score=g.score;
+     if (do_move(dir)) {
++        memcpy(g.previous,before,sizeof(before));
++        g.previous_score=score;
++        g.previous_seen=g.win_seen;
++        g.undo=1;
+         if (!has_moves()) g.over = 1;
+         g.dirty = 1;
+     }
+@@ -212,10 +223,10 @@
+ {
+     draw_rounded_rect(&g.surf, x, 18, w, 46, 6, C_BOARD);
+     int lw = text_w(13, label);
+-    text_sz(13, x + (w - lw) / 2, 22, label, 0x00EEE4DA);
++    text_sz(13, x + (w - lw) / 2, 22, label, glyph_glass_muted());
+     char num[24]; snprintf(num, sizeof(num), "%ld", val);
+     int nw = text_w(20, num);
+-    text_sz(20, x + (w - nw) / 2, 38, num, C_LIGHT);
++    text_sz(20, x + (w - nw) / 2, 38, num, THEME_TEXT);
+ }
+ 
+ static void draw_banner(const char *msg, const char *sub)
+@@ -241,8 +252,8 @@
+ 
+     /* Header: title + score / best boxes. */
+     text_sz(42, MARGIN, 14, "2048", C_GOLD);
+-    draw_score_box(WIN_W - MARGIN - 80,        80, "SCORE", g.score);
+-    draw_score_box(WIN_W - MARGIN - 80 - 88,   80, "BEST",  g.best);
++    draw_score_box(g.fb_w - MARGIN - 80,        80, "SCORE", g.score);
++    draw_score_box(g.fb_w - MARGIN - 80 - 88,   80, "BEST",  g.best);
+ 
+     /* Board background. */
+     draw_rounded_rect(s, BOARD_X, BOARD_Y, BOARD_W, BOARD_W, 8, C_BOARD);
+@@ -265,11 +276,11 @@
+     }
+ 
+     /* Footer hint. */
+-    const char *hint = "Arrows / WASD to move  \xb7  R: new game";
+-    text_sz(14, BOARD_X, BOARD_Y + BOARD_W + 12, hint, 0x00998E80);
++    const char *hint = "Arrows to move    ·    U to undo    ·    R to reset";
++    text_sz(14, (g.fb_w-text_w(14,hint))/2, BOARD_Y + BOARD_W + 12, hint, glyph_glass_muted());
+ 
+     if (g.over)      draw_banner("Game Over", "Press R to play again");
+-    else if (g.win)  draw_banner("You Win!", "R: new game  \xb7  move: keep going");
++    else if (g.win)  draw_banner("You win!", "Move to keep going");
+ 
+     lumen_window_present(g.lwin);
+ }
+@@ -282,6 +293,16 @@
+     case KEY_DOWN:  case 's': case 'S': handle_move(1); break;
+     case KEY_LEFT:  case 'a': case 'A': handle_move(2); break;
+     case KEY_RIGHT: case 'd': case 'D': handle_move(3); break;
++    case 'u': case 'U': case 26:
++        if (g.undo) {
++            memcpy(g.board,g.previous,sizeof(g.board));
++            g.score=g.previous_score;
++            g.win_seen=g.previous_seen;
++            g.win=g.over=g.undo=0;
++            g.dirty=1;
++            dprintf(2,"[2048] undo\n");
++        }
++        break;
+     case 'r': case 'R': new_game(); g.dirty = 1; break;
+     default: break;
+     }
+@@ -295,6 +316,7 @@
+     glyph_menu_reset(&m, g.lwin->id);
+     int col = glyph_menu_add_col(&m, "Game");
+     glyph_menu_add_item(&m, col, "New Game", CMD_NEW);
++    glyph_menu_add_item(&m, col, "Undo Move   U", 'u');
+     glyph_menu_add_sep(&m, col);
+     glyph_menu_add_item(&m, col, "Close", CMD_CLOSE);
+     lumen_window_set_menu(g.lwin, &m);
+@@ -303,6 +325,7 @@
+ {
+     switch (cmd) {
+     case CMD_NEW:   new_game(); g.dirty = 1; break;
++    case 'u':       feed_key('u'); break;
+     case CMD_CLOSE: g.done = 1; break;
+     }
+ }
+@@ -315,7 +338,7 @@
+     g.lfd = lumen_connect_retry();
+     if (g.lfd < 0) { dprintf(2, "[2048] lumen_connect failed (%d)\n", g.lfd); return 1; }
+ 
+-    g.lwin = lumen_window_create_ex(g.lfd, "2048", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
++    g.lwin = lumen_window_create_ex(g.lfd, "2048", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS|LUMEN_WIN_FLAG_ADAPTIVE);
+     if (!g.lwin) { dprintf(2, "[2048] window_create failed\n"); close(g.lfd); return 1; }
+ 
+     g.fb_w = g.lwin->w; g.fb_h = g.lwin->h;
+diff --git a/lumen-calculator/README.md b/lumen-calculator/README.md
+--- a/lumen-calculator/README.md
++++ b/lumen-calculator/README.md
+@@ -26,8 +26,10 @@
+ ## What it does
+ 
+ - Type digits and operators; Enter or `=` evaluates. Backspace edits; C
+-  clears except in hexadecimal, where C is a digit. Click or Tab to Clear
+-  in that case. Escape closes History first and then the window.
++  clears except in hexadecimal, where C is a digit. Ctrl+U clears in all
++  bases. Escape closes History first and then the window.
++- `^` is exponentiation in Scientific and XOR in Programmer. Programmer
++  also accepts `&`, `|`, `~`, `<` and `>` for AND, OR, NOT and shifts.
+ - Tab and arrows move through enabled controls, Enter or Space activates.
+   M cycles modes; H toggles six recent calculations, stored in memory only.
+ - Basic and Scientific share an entry. Programmer carries the integer part
+diff --git a/lumen-calculator/src/main.c b/lumen-calculator/src/main.c
+--- a/lumen-calculator/src/main.c
++++ b/lumen-calculator/src/main.c
+@@ -321,6 +321,11 @@
+ 
+ static void set_ival(long long v)
+ {
++    if (g_st.iop) {
++        format_base(g_st.ent, sizeof(g_st.ent), v, g_st.base);
++        g_st.fresh = 0;
++        return;
++    }
+     g_st.iacc = v;
+     g_st.ent[0] = '\0';
+     g_st.fresh = 1;
+@@ -528,7 +533,12 @@
+              ((k >= 'a' && k <= 'f') || (k >= 'A' && k <= 'F'))) {
+         b[0] = k >= 'a' ? k - 32 : k;
+         do_action(b);
+-    } else if (k == 'c' || k == 'C') do_action("clr");
++    } else if (k == 'c' || k == 'C' || k == 21) do_action("clr");
++    else if (k == '^' && g_st.mode == MODE_SCI) do_action("pow");
++    else if (g_st.mode == MODE_PROG && k && strchr("&|^~<>", k)) {
++        do_action(k == '&' ? "and" : k == '|' ? "or" : k == '^' ? "xor" :
++                  k == '~' ? "not" : k == '<' ? "lsh" : "rsh");
++    }
+     else if (k == '%' && g_st.mode == MODE_PROG) do_action("mod");
+     else if ((k >= '0' && k <= '9') || (k && strchr(".+-*/%", k))) {
+         b[0] = (char)k;
+diff --git a/lumen-calculator/tests/render.c b/lumen-calculator/tests/render.c
+--- a/lumen-calculator/tests/render.c
++++ b/lumen-calculator/tests/render.c
+@@ -94,8 +94,16 @@
+             do_action("sqrt");
+             enter("=");
+             assert(g_st.acc == 5);
++            enter("c2^8=");
++            assert(g_st.acc == 256);
+             enter("m");
+             assert(g_st.mode == MODE_PROG);
++            enter("c5+2~=");
++            assert(g_st.iacc == 2);
++            enter("c15&3=");
++            assert(g_st.iacc == 3);
++            enter("c7^3=");
++            assert(g_st.iacc == 4);
+             bounds();
+             int count = form.count;
+             do_action("base:2");
+@@ -109,6 +117,10 @@
+             bounds();
+             enter("FFFFFFFFFFFFFFFF+1=");
+             assert(g_st.iacc == 0);
++            enter("c");
++            assert(entry_int() == 12);
++            feed_key(21);
++            assert(!entry_int());
+             free(g_st.surf.buf);
+         }
+     }
+diff --git a/lumen-calendar/README.md b/lumen-calendar/README.md
+--- a/lumen-calendar/README.md
++++ b/lumen-calendar/README.md
+@@ -25,20 +25,21 @@
+ 
+ Grounded in `src/main.c`:
+ 
+-- **One window.** Connects to lumen and draws a single 476×430 window showing
+-  the current month as a 7×6 grid. Today is highlighted, the weekend column
+-  labels are accented, and a live clock/date sits in the header.
++- **One window.** The adaptive 784×486 view pairs the month grid with a
++  day inspector. The clock follows the desktop's offset and 12/24-hour setting.
+ - **Per-day notes.** Selecting a day reveals an inline note editor; typing edits
+   the note and Enter saves it. Days with a saved note carry a marker dot. Notes
+-  persist to `$HOME/.calendar` (defaulting to `/root` when `$HOME` is unset),
++  persist to `$HOME/.calendar` (read-only mode if HOME is missing),
+   one `YYYY-MM-DD note` line per day; saving an empty note removes that day's
+   line.
+ - **Self-contained date math.** Leap-year handling and a Sakamoto day-of-week
+   computation place each cell; the header clock applies
+   `glyph_theme_tz_offset()` to render local time and refreshes once a second.
+-- **Keys.** Arrows move the selection, PgUp/PgDn (or `[` / `]`) change month,
+-  typing edits the selected day's note, Enter saves, Esc reverts the edit,
+-  Q/close quits. The header arrows and day cells are also clickable.
++- **Keys.** Arrows cross month boundaries. `[` / `]` change month outside
++  the note field. Ctrl+T selects today. Enter or Ctrl+S saves. Escape
++  reverts an edit or closes a clean window. `Q` is ordinary note text.
++  Changing days or closing with an edit asks before discarding it.
++  A changed file, an unreadable calendar or a failed save is not overwritten.
+ 
+ ## Capabilities
+ 
+diff --git a/lumen-calendar/src/main.c b/lumen-calendar/src/main.c
+--- a/lumen-calendar/src/main.c
++++ b/lumen-calendar/src/main.c
+@@ -1,418 +1,369 @@
+-/* user/bin/calendar/main.c — Calendar, a month view with per-day notes
+- * (external Lumen client).
+- *
+- * Shows the current month as a grid; today is highlighted, days with a saved
+- * note are marked. Arrow keys (or clicks) move the selection, ‹/› (or PgUp/Dn)
+- * change month, and typing edits the selected day's note — Enter saves it to
+- * $HOME/.calendar (one "YYYY-MM-DD note" line per day). A live clock/date sits
+- * in the header.
+- *
+- * Keys: arrows move, PgUp/PgDn (or [ ]) prev/next month, type to edit the note,
+- * Enter saves, Esc reverts the edit, Q/close quits.
+- */
+ #define _GNU_SOURCE
++#include <file_dialog.h>
++#include <font.h>
++#include <errno.h>
++#include <signal.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+-#include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+-#include <signal.h>
+-#include <stdint.h>
+-#include <fcntl.h>
+-#include <time.h>
+-
+-#include <glyph.h>
+-#include <lumen_client.h>
+-#include "font.h"
+-
+-#define WIN_W   476
+-#define WIN_H   430
+-
+-#define GRID_X  14
+-#define GRID_Y  88
+-#define CELL_W  ((WIN_W - 2 * GRID_X) / 7)
+-#define CELL_H  44
+-#define ROWS    6
+-
+-#define NOTE_Y  (GRID_Y + ROWS * CELL_H + 10)
+-
+-#define KEY_UP    0xF1
+-#define KEY_DOWN  0xF2
+-#define KEY_RIGHT 0xF3
+-#define KEY_LEFT  0xF4
+-
+-#define MAX_EVENTS 512
+-
+-typedef struct { char date[11]; char note[120]; } event_t;
+-
+-typedef struct {
+-    int      lfd;
+-    lumen_window_t *lwin;
+-    surface_t surf;
+-    int      w, h;
+-
+-    int      year, month;       /* displayed month (month 1..12) */
+-    int      sel;               /* selected day 1..dim, 0 = none */
+-    int      ty, tm, td;        /* today */
+-    char     clockstr[20];
+-
+-    event_t  ev[MAX_EVENTS];
+-    int      nev;
+-    char     edit[120];         /* edit buffer for the selected day */
+-
+-    int      dirty;
+-} cal_t;
+-
+-static cal_t g;
+-static volatile sig_atomic_t s_term;
+-static void on_term(int s) { (void)s; s_term = 1; }
+-
+-/* ── Date math ────────────────────────────────────────────────────────────── */
+-
+-static int is_leap(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+-
+-static int days_in_month(int y, int m)
+-{
+-    static const int d[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+-    if (m == 2 && is_leap(y)) return 29;
+-    return d[m - 1];
+-}
+-
+-/* Day of week, 0 = Sunday (Sakamoto's algorithm). */
+-static int day_of_week(int y, int m, int d)
+-{
+-    static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+-    if (m < 3) y -= 1;
+-    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+-}
+-
+-static const char *month_name(int m)
+-{
+-    static const char *n[] = { "January", "February", "March", "April", "May",
+-        "June", "July", "August", "September", "October", "November", "December" };
+-    return (m >= 1 && m <= 12) ? n[m - 1] : "?";
+-}
+-
+-/* ── Persistence ($HOME/.calendar) ────────────────────────────────────────── */
+-
+-static void cal_path(char *out, size_t n)
+-{
+-    const char *home = getenv("HOME");
+-    if (!home || !*home) home = "/root";
+-    snprintf(out, n, "%s/.calendar", home);
+-}
+-
+-static void make_date(int y, int m, int d, char *out)
+-{
+-    snprintf(out, 11, "%04d-%02d-%02d", y, m, d);
+-}
+-
+-static void events_load(void)
+-{
+-    g.nev = 0;
+-    char path[256]; cal_path(path, sizeof(path));
+-    int fd = open(path, O_RDONLY);
+-    if (fd < 0) return;
+-    static char buf[MAX_EVENTS * 132];
+-    int len = (int)read(fd, buf, sizeof(buf) - 1);
+-    close(fd);
+-    if (len <= 0) return;
+-    buf[len] = '\0';
+-    for (char *line = strtok(buf, "\n"); line && g.nev < MAX_EVENTS;
+-         line = strtok(NULL, "\n")) {
+-        if (strlen(line) < 12 || line[10] != ' ') continue;
+-        event_t *e = &g.ev[g.nev++];
+-        memcpy(e->date, line, 10); e->date[10] = '\0';
+-        snprintf(e->note, sizeof(e->note), "%s", line + 11);
+-    }
+-}
+-
+-static void events_save(void)
+-{
+-    char path[256]; cal_path(path, sizeof(path));
+-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-    if (fd < 0) return;
+-    for (int i = 0; i < g.nev; i++) {
+-        if (!g.ev[i].note[0]) continue;
+-        char line[140];
+-        int n = snprintf(line, sizeof(line), "%s %s\n", g.ev[i].date, g.ev[i].note);
+-        if (write(fd, line, (size_t)n) < 0) break;
+-    }
+-    close(fd);
+-}
+-
+-static const char *note_for(int y, int m, int d)
+-{
+-    char date[11]; make_date(y, m, d, date);
+-    for (int i = 0; i < g.nev; i++)
+-        if (strcmp(g.ev[i].date, date) == 0) return g.ev[i].note;
++
++enum { WIDTH=784, HEIGHT=486, LIMIT=512, NOTE_SIZE=120 };
++enum { PREV=1, NEXT, TODAY, NOTE, SAVE, REVERT, CLOSE, DAY=32 };
++typedef struct { int year,month,day; } date_t;
++typedef struct { char date[11], text[NOTE_SIZE]; } note_t;
++static struct {
++    lumen_window_t *win;
++    surface_t surface;
++    glyph_ui_t ui;
++    glyph_file_dialog_t confirm;
++    date_t selected,today,destination;
++    note_t notes[LIMIT];
++    int count,dirty,modified,review,done,read_error;
++    char edit[NOTE_SIZE],path[GLYPH_PATH],clock[32];
++    char *original;
++    const char *message;
++} cal;
++static volatile sig_atomic_t stopped;
++static void stop(int sig) { (void)sig; stopped=1; }
++
++static const char *months[]={"January","February","March","April","May","June",
++                            "July","August","September","October","November","December"};
++static const char *week[]={"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
++
++static int length(int y,int m)
++{
++    static const int days[]={31,28,31,30,31,30,31,31,30,31,30,31};
++    return days[m-1]+(m==2 && y%4==0 && (y%100 || !(y%400)));
++}
++
++static int weekday(date_t d)
++{
++    static const int offsets[]={0,3,2,5,0,3,5,1,4,6,2,4};
++    int y=d.year-(d.month<3);
++    return (y+y/4-y/100+y/400+offsets[d.month-1]+d.day)%7;
++}
++
++static int valid(date_t d)
++{
++    return d.year>=1 && d.year<=9999 && d.month>=1 && d.month<=12 &&
++           d.day>=1 && d.day<=length(d.year,d.month);
++}
++
++static date_t shift(date_t d,int days,int months_by)
++{
++    date_t result=d;
++    result.month+=months_by;
++    if (result.month==13) { result.month=1; result.year++; }
++    if (result.month==0) { result.month=12; result.year--; }
++    int last=length(result.year,result.month);
++    if (result.day>last) result.day=last;
++    result.day+=days;
++    if (result.day>last) {
++        result.day-=last;
++        if (++result.month>12) { result.year++; result.month=1; }
++    } else if (result.day<1) {
++        if (--result.month<1) { result.year--; result.month=12; }
++        result.day+=length(result.year,result.month);
++    }
++    return valid(result) ? result : d;
++}
++
++static void iso(char out[11],date_t d)
++{
++    snprintf(out,11,"%04u-%02u-%02u",(unsigned)d.year%10000,(unsigned)d.month%100,(unsigned)d.day%100);
++}
++
++static int index_for(date_t d)
++{
++    char date[11];
++    iso(date,d);
++    for (int i=0;i<cal.count;i++) if (!strcmp(cal.notes[i].date,date)) return i;
++    return -1;
++}
++
++/* Never silently truncate an existing calendar to the subset we could
++ * parse. Keep the original bytes for conflict detection across windows. */
++static int load(void)
++{
++    if (glyph_path_join(cal.path,getenv("HOME"),".calendar")) return -1;
++    size_t n;
++    int rc=glyph_file_read(cal.path,&cal.original,&n,LIMIT*132);
++    if (rc==-ENOENT) return 0;
++    if (rc || strlen(cal.original)!=n) return -1;
++    for (char *s=cal.original;*s;) {
++        size_t len=strcspn(s,"\n");
++        date_t d;
++        if (cal.count==LIMIT || len<12 || len>=11+NOTE_SIZE || s[10]!=' ' ||
++            sscanf(s,"%4d-%2d-%2d",&d.year,&d.month,&d.day)!=3 || !valid(d) || index_for(d)>=0)
++            return -1;
++        note_t *note=&cal.notes[cal.count++];
++        iso(note->date,d);
++        if (memcmp(s,note->date,10)) return -1;
++        memcpy(note->text,s+11,len-11);
++        note->text[len-11]=0;
++        s+=len;
++        if (*s) s++;
++    }
++    return 0;
++}
++
++static void modified(int value)
++{
++    if (value!=cal.modified && cal.win) lumen_window_modified(cal.win,value);
++    cal.modified=value;
++}
++
++static void select_date(date_t d)
++{
++    cal.selected=d;
++    int i=index_for(d);
++    strcpy(cal.edit,i<0 ? "" : cal.notes[i].text);
++    modified(0);
++    cal.message=NULL;
++    cal.ui.focus=0;
++    cal.dirty=1;
++}
++
++static const char *commit(void)
++{
++    int i=index_for(cal.selected);
++    if (cal.read_error) return "Check the calendar file.";
++    if (i<0 && cal.count==LIMIT) return "Calendar full. Remove a note.";
++    char *now=NULL;
++    size_t n=0;
++    int rc=glyph_file_read(cal.path,&now,&n,LIMIT*132);
++    int same=cal.original ? (!rc && n==strlen(cal.original) && !memcmp(now,cal.original,n)) : rc==-ENOENT;
++    free(now);
++    if (!same) return "File changed. Reopen Calendar.";
++    char *buf=malloc(LIMIT*132+1);
++    if (!buf) return "Not enough memory.";
++    char date[11];
++    iso(date,cal.selected);
++    size_t used=0;
++    for (int j=0;j<cal.count;j++) if (j!=i)
++        used+=sprintf(buf+used,"%s %s\n",cal.notes[j].date,cal.notes[j].text);
++    if (*cal.edit) used+=sprintf(buf+used,"%s %s\n",date,cal.edit);
++    buf[used]=0;
++    rc=glyph_file_write(cal.path,buf,used,cal.original!=NULL);
++    if (rc) { free(buf); return rc==-ENOSPC ? "Disk full. Note not saved." : "Could not save this note."; }
++    free(cal.original);
++    cal.original=buf;
++    if (i>=0) cal.notes[i]=cal.notes[--cal.count];
++    if (*cal.edit) {
++        note_t *note=&cal.notes[cal.count++];
++        strcpy(note->date,date);
++        strcpy(note->text,cal.edit);
++    }
++    modified(0);
++    dprintf(2,"[CAL] saved %s notes=%d\n",date,cal.count);
+     return NULL;
+ }
+ 
+-/* Save `text` for (y,m,d): update, add, or (empty) remove. */
+-static void note_set(int y, int m, int d, const char *text)
+-{
+-    char date[11]; make_date(y, m, d, date);
+-    int idx = -1;
+-    for (int i = 0; i < g.nev; i++)
+-        if (strcmp(g.ev[i].date, date) == 0) { idx = i; break; }
+-    if (!text[0]) {                         /* delete */
+-        if (idx >= 0) g.ev[idx] = g.ev[--g.nev];
+-    } else {
+-        if (idx < 0) {
+-            if (g.nev >= MAX_EVENTS) return;
+-            idx = g.nev++;
+-            memcpy(g.ev[idx].date, date, 11);
++static int save(void)
++{
++    if (!cal.modified) return 1;
++    cal.message=commit();
++    return !cal.message;
++}
++
++static void navigate(date_t d)
++{
++    if (cal.modified) {
++        cal.destination=d;
++        cal.review=1;
++        glyph_dialog_begin(&cal.confirm,GLYPH_CONFIRM,"Save your note?","Discard","/",
++                           "This day has unsaved changes.");
++        cal.confirm.alternate="Save";
++        dprintf(2,"[CAL] review\n");
++    } else if (d.day) select_date(d);
++    else cal.done=1;
++}
++
++static void action(int id)
++{
++    date_t d=cal.selected;
++    cal.dirty=1;
++    if (id==TODAY) navigate(cal.today);
++    else if (id==PREV || id==NEXT) navigate(shift(d,0,id==NEXT?1:-1));
++    else if (id==REVERT) select_date(d);
++    else if (id==SAVE) save();
++    else if (id==CLOSE) navigate((date_t){0});
++    else if (id==NOTE) cal.ui.focus=NOTE;
++    else if (id>DAY && id<=DAY+length(d.year,d.month) && id-DAY!=d.day) {
++        d.day=id-DAY;
++        navigate(d);
++    }
++}
++
++static void key(int k)
++{
++    cal.dirty=1;
++    if (k==27) { action(cal.modified?REVERT:CLOSE); return; }
++    if (k==19) { action(SAVE); return; }
++    if (k==20) { action(TODAY); return; }
++    if (k=='\t') { glyph_ui_cycle(&cal.ui,1); return; }
++    if (k=='\r' || k=='\n') {
++        action(cal.ui.focus && cal.ui.focus!=NOTE ? cal.ui.focus : SAVE);
++        return;
++    }
++    if (k>=0xf1 && k<=0xf4) {
++        const int by[]={-7,7,1,-1};
++        navigate(shift(cal.selected,by[k-0xf1],0));
++        return;
++    }
++    if ((k=='[' || k==']') && cal.ui.focus!=NOTE) { action(k=='[' ? PREV : NEXT); return; }
++    if (cal.read_error) return;
++    size_t n=strlen(cal.edit);
++    if (k==21) cal.edit[0]=0;
++    else if ((k==8 || k==127) && n) {
++        do --n; while (n && (cal.edit[n]&0xc0)==0x80);
++        cal.edit[n]=0;
++    } else if (k>=32 && k<127) {
++        if (n+1==sizeof(cal.edit)) { cal.message="Note limit reached."; return; }
++        cal.edit[n]=(char)k;
++        cal.edit[n+1]=0;
++    } else return;
++    cal.ui.focus=NOTE;
++    cal.message=NULL;
++    int i=index_for(cal.selected);
++    modified(strcmp(cal.edit,i<0 ? "" : cal.notes[i].text)!=0);
++}
++
++static void update_clock(void)
++{
++    time_t now=time(NULL)+60*glyph_theme_tz_offset();
++    struct tm t;
++    if (!gmtime_r(&now,&t)) return;
++    date_t d={t.tm_year+1900,t.tm_mon+1,t.tm_mday};
++    if (!valid(d)) return;
++    char text[32];
++    strftime(text,sizeof(text),g_glyph_theme.clock_24h ? "%H:%M" : "%I:%M %p",&t);
++    if (strcmp(text,cal.clock) || d.day!=cal.today.day || d.month!=cal.today.month ||
++        d.year!=cal.today.year) cal.dirty=1;
++    strcpy(cal.clock,text);
++    cal.today=d;
++}
++
++static void render(void)
++{
++    glyph_ui_t *u=&cal.ui;
++    glyph_ui_begin_glass(u,&cal.surface,WIDTH);
++    glyph_colors_t p=u->colors;
++    int h=u->height, left=506, x=left+20;
++    date_t date=cal.selected;
++    char text[96];
++    draw_fill_rect(&cal.surface,0,0,cal.surface.w,cal.surface.h,p.canvas);
++    glyph_ui_box(u,(glyph_rect_t){left,14,WIDTH-left-14,h-28},18,p.raised);
++    snprintf(text,sizeof(text),"%s %d",months[date.month-1],date.year);
++    glyph_ui_text(u,(glyph_rect_t){24,20,262,42},29,GLYPH_LEFT,text,p.ink);
++    glyph_ui_button(u,PREV,(glyph_rect_t){292,22,40,38},GLYPH_NEUTRAL,0,"",0,GLYPH_BACK);
++    glyph_ui_button(u,TODAY,(glyph_rect_t){342,22,90,38},GLYPH_TINTED,0,"Today",17,0);
++    glyph_ui_button(u,NEXT,(glyph_rect_t){442,22,40,38},GLYPH_NEUTRAL,0,"",0,GLYPH_NEXT);
++    for (int i=0;i<7;i++) {
++        snprintf(text,sizeof(text),"%.3s",week[i]);
++        glyph_ui_text(u,(glyph_rect_t){20+i*66,79,66,24},16,GLYPH_CENTER,text,p.muted);
++    }
++    date_t first=date;
++    first.day=1;
++    int start=weekday(first), step=(h-132)/6, notes=0;
++    for (int d=1;d<=length(date.year,date.month);d++) {
++        int index=start+d-1;
++        glyph_rect_t r={24+index%7*66,111+index/7*step,58,step-6};
++        int today=d==cal.today.day && date.year==cal.today.year && date.month==cal.today.month;
++        int active=d==date.day;
++        glyph_ui_add(u,DAY+d,r,0);
++        if (active || u->hover==DAY+d || today)
++            glyph_ui_box(u,r,12,active ? p.accent : p.tint);
++        if (u->focus==DAY+d || today) glyph_ui_outline(u,r,12,2,p.accent);
++        snprintf(text,sizeof(text),"%d",d);
++        glyph_ui_text(u,r,20,GLYPH_CENTER,text,active ? p.on_accent : today ? p.accent : p.ink);
++        if (index_for((date_t){date.year,date.month,d})>=0) {
++            glyph_ui_box(u,(glyph_rect_t){r.x+26,r.y+r.h-9,6,5},2,active?p.on_accent:p.accent);
++            notes++;
+         }
+-        snprintf(g.ev[idx].note, sizeof(g.ev[idx].note), "%s", text);
+-    }
+-    events_save();
+-}
+-
+-/* Load the selected day's stored note into the edit buffer. */
+-static void load_edit(void)
+-{
+-    const char *n = (g.sel > 0) ? note_for(g.year, g.month, g.sel) : NULL;
+-    snprintf(g.edit, sizeof(g.edit), "%s", n ? n : "");
+-}
+-
+-/* ── Rendering ────────────────────────────────────────────────────────────── */
+-
+-static void cell_xy(int day, int *cx, int *cy)
+-{
+-    int first = day_of_week(g.year, g.month, 1);
+-    int idx = first + (day - 1);
+-    *cx = GRID_X + (idx % 7) * CELL_W;
+-    *cy = GRID_Y + (idx / 7) * CELL_H;
+-}
+-
+-static int day_at(int mx, int my)
+-{
+-    if (mx < GRID_X || my < GRID_Y) return 0;
+-    int c = (mx - GRID_X) / CELL_W;
+-    int r = (my - GRID_Y) / CELL_H;
+-    if (c >= 7 || r >= ROWS) return 0;
+-    int first = day_of_week(g.year, g.month, 1);
+-    int day = r * 7 + c - first + 1;
+-    return (day >= 1 && day <= days_in_month(g.year, g.month)) ? day : 0;
+-}
+-
+-static void render(void)
+-{
+-    if (!g.dirty) return;
+-    g.dirty = 0;
+-    surface_t *s = &g.surf;
+-    draw_fill_rect(s, 0, 0, g.w, g.h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+-
+-    /* Header: month + year (centered), live clock right, nav arrows. */
+-    char title[32];
+-    snprintf(title, sizeof(title), "%s %d", month_name(g.month), g.year);
+-    int tw = glyph_text_width(title);
+-    draw_text_ui(s, (g.w - tw) / 2, 16, title, THEME_TEXT);
+-    draw_text_ui(s, 16, 16, "‹", glyph_glass_muted());
+-    draw_text_ui(s, g.w - 24, 16, "›", glyph_glass_muted());
+-    if (g.clockstr[0]) {
+-        int cw = glyph_text_width(g.clockstr);
+-        draw_text_ui(s, (g.w - cw) / 2, 44, g.clockstr, glyph_glass_muted());
+-    }
+-
+-    /* Weekday labels. */
+-    static const char *wd[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+-    for (int i = 0; i < 7; i++) {
+-        int lw = glyph_text_width(wd[i]);
+-        draw_text_ui(s, GRID_X + i * CELL_W + (CELL_W - lw) / 2, 66,
+-                     wd[i], i == 0 || i == 6 ? THEME_ACCENT : glyph_glass_muted());
+-    }
+-
+-    /* Day cells. */
+-    int ndays = days_in_month(g.year, g.month);
+-    for (int d = 1; d <= ndays; d++) {
+-        int cx, cy; cell_xy(d, &cx, &cy);
+-        int today = (g.year == g.ty && g.month == g.tm && d == g.td);
+-        int seld  = (d == g.sel);
+-        if (seld)
+-            draw_rounded_rect(s, cx + 2, cy + 2, CELL_W - 4, CELL_H - 4, R_SM, THEME_ACCENT);
+-        else if (today)
+-            draw_blend_rounded_rect(s, cx + 2, cy + 2, CELL_W - 4, CELL_H - 4, 6,
+-                                    0x00FFFFFF, 28);
+-        char ds[4]; snprintf(ds, sizeof(ds), "%d", d);
+-        uint32_t col = seld ? THEME_TEXT_ON_ACCENT : THEME_TEXT;
+-        draw_text_ui(s, cx + 8, cy + 6, ds, col);
+-        if (note_for(g.year, g.month, d))   /* note marker dot */
+-            draw_circle_filled(s, cx + CELL_W - 9, cy + 9, 2,
+-                               seld ? THEME_TEXT_ON_ACCENT : THEME_ACCENT);
+-    }
+-
+-    /* Note editor for the selected day. */
+-    if (g.sel > 0) {
+-        char lbl[48];
+-        snprintf(lbl, sizeof(lbl), "%s %d — note:", month_name(g.month), g.sel);
+-        draw_text_ui(s, GRID_X, NOTE_Y, lbl, glyph_glass_muted());
+-        int fy = NOTE_Y + 20, fw = g.w - 2 * GRID_X;
+-        draw_rounded_rect(s, GRID_X, fy, fw, 30, R_SM, THEME_INPUT_BG);
+-        draw_rounded_outline(s, GRID_X, fy, fw, 30, R_SM, 1, THEME_BORDER);
+-        int ty = fy + (30 - glyph_text_height()) / 2;
+-        draw_text_ui(s, GRID_X + 10, ty, g.edit, THEME_TEXT);
+-        int cxx = GRID_X + 10 + glyph_text_width(g.edit);
+-        draw_fill_rect(s, cxx + 1, ty, 2, glyph_text_height(), THEME_ACCENT);
+-        draw_text_ui(s, GRID_X, fy + 36, "Enter saves · Esc reverts", glyph_glass_muted());
+-    }
+-
+-    lumen_window_present(g.lwin);
+-}
+-
+-/* ── Actions ──────────────────────────────────────────────────────────────── */
+-
+-enum { CMD_PREV_MONTH = 1, CMD_NEXT_MONTH, CMD_CLOSE };
+-
+-static void change_month(int delta);
+-
+-static void publish_menu(void)
+-{
++    }
++    glyph_ui_text(u,(glyph_rect_t){x,36,130,26},18,GLYPH_LEFT,week[weekday(date)],p.accent);
++    glyph_ui_text(u,(glyph_rect_t){x+131,36,92,26},16,GLYPH_RIGHT,cal.clock,p.muted);
++    snprintf(text,sizeof(text),"%s %d",months[date.month-1],date.day);
++    glyph_ui_text(u,(glyph_rect_t){x,69,224,42},30,GLYPH_LEFT,text,p.ink);
++    glyph_ui_box(u,(glyph_rect_t){x,128,224,1},0,p.line);
++    glyph_ui_text(u,(glyph_rect_t){x,149,224,26},17,GLYPH_LEFT,"Day note",p.ink);
++    glyph_ui_field(u,NOTE,(glyph_rect_t){x,185,224,43},cal.read_error?GLYPH_DISABLED:0,
++                   cal.edit,"Write a reminder…",GLYPH_NONE);
++    const char *label=cal.read_error ? "File unreadable · read only" : cal.message ? cal.message :
++                      cal.modified ? "Unsaved · Enter to save" : *cal.edit ? "Saved" : "One note per day";
++    glyph_ui_text(u,(glyph_rect_t){x,236,224,28},15,GLYPH_LEFT,label,
++                  cal.message || cal.read_error ? p.error : p.muted);
++    glyph_ui_button(u,REVERT,(glyph_rect_t){x,280,102,38},GLYPH_SUBTLE,cal.modified?0:GLYPH_DISABLED,
++                    "Revert",17,0);
++    glyph_ui_button(u,SAVE,(glyph_rect_t){x+114,280,110,38},GLYPH_PRIMARY,cal.modified?0:GLYPH_DISABLED,
++                    *cal.edit?"Save":"Clear",17,0);
++    snprintf(text,sizeof(text),"%d note%s this month",notes,notes==1?"":"s");
++    glyph_ui_text(u,(glyph_rect_t){x,h-68,224,28},16,GLYPH_LEFT,text,p.muted);
++    if (cal.review) glyph_dialog_draw(&cal.confirm,&cal.surface);
++    lumen_window_present(cal.win);
++    cal.dirty=0;
++}
++
++int main(void)
++{
++    int fd=lumen_connect_retry();
++    if (fd<0) return 1;
++    cal.win=lumen_window_create_ex(fd,"Calendar",WIDTH,HEIGHT,LUMEN_WIN_FLAG_ADAPTIVE|LUMEN_WIN_FLAG_GLASS);
++    if (!cal.win) { close(fd); return 1; }
++    cal.surface=(surface_t){cal.win->backbuf,cal.win->w,cal.win->h,cal.win->stride};
++    font_init();
++    signal(SIGTERM,stop);
++    signal(SIGPIPE,SIG_IGN);
+     lumen_set_menu_t m;
+-    glyph_menu_reset(&m, g.lwin->id);
+-    int v = glyph_menu_add_col(&m, "View");
+-    glyph_menu_add_item(&m, v, "Previous Month", CMD_PREV_MONTH);
+-    glyph_menu_add_item(&m, v, "Next Month", CMD_NEXT_MONTH);
+-    int f = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, f, "Close", CMD_CLOSE);
+-    lumen_window_set_menu(g.lwin, &m);
+-}
+-
+-static void menu_invoke(uint32_t cmd)
+-{
+-    switch (cmd) {
+-    case CMD_PREV_MONTH: change_month(-1); break;
+-    case CMD_NEXT_MONTH: change_month(1);  break;
+-    case CMD_CLOSE:      s_term = 1;       break;
+-    }
+-}
+-
+-static void select_day(int d)
+-{
+-    int nd = days_in_month(g.year, g.month);
+-    if (d < 1) d = 1;
+-    if (d > nd) d = nd;
+-    g.sel = d;
+-    load_edit();
+-    g.dirty = 1;
+-}
+-
+-static void change_month(int delta)
+-{
+-    g.month += delta;
+-    while (g.month > 12) { g.month -= 12; g.year++; }
+-    while (g.month < 1)  { g.month += 12; g.year--; }
+-    int nd = days_in_month(g.year, g.month);
+-    if (g.sel > nd) g.sel = nd;
+-    if (g.sel < 1) g.sel = 1;
+-    load_edit();
+-    g.dirty = 1;
+-}
+-
+-/* Returns 0 to quit, 1 to keep running. */
+-static int handle_key(uint8_t k)
+-{
+-    switch (k) {
+-    case KEY_LEFT:  if (g.sel > 1) select_day(g.sel - 1); else change_month(-1); return 1;
+-    case KEY_RIGHT: select_day(g.sel + 1); return 1;
+-    case KEY_UP:    if (g.sel > 7) select_day(g.sel - 7); return 1;
+-    case KEY_DOWN:  select_day(g.sel + 7); return 1;
+-    case '[':       change_month(-1); return 1;
+-    case ']':       change_month(1);  return 1;
+-    case '\r': case '\n':
+-        if (g.sel > 0) { note_set(g.year, g.month, g.sel, g.edit); g.dirty = 1; }
+-        return 1;
+-    case 0x1B:      load_edit(); return 1;          /* Esc reverts the edit */
+-    case '\b': case 0x7F: {
+-        int l = (int)strlen(g.edit);
+-        if (l > 0) { g.edit[l - 1] = '\0'; g.dirty = 1; }
+-        return 1;
+-    }
+-    default:
+-        if (k >= 0x20 && k < 0x7F) {
+-            int l = (int)strlen(g.edit);
+-            if (l < (int)sizeof(g.edit) - 1) { g.edit[l] = (char)k; g.edit[l + 1] = '\0'; g.dirty = 1; }
+-        }
+-        return 1;
+-    }
+-}
+-
+-static void update_clock(void)
+-{
+-    struct timespec ts;
+-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return;
+-    time_t local = ts.tv_sec + glyph_theme_tz_offset() * 60;
+-    struct tm *tm = gmtime(&local);
+-    if (!tm) return;
+-    g.ty = tm->tm_year + 1900;
+-    g.tm = tm->tm_mon + 1;
+-    g.td = tm->tm_mday;
+-    char ns[20];
+-    snprintf(ns, sizeof(ns), "%04d-%02d-%02d  %02d:%02d",
+-             g.ty, g.tm, g.td, tm->tm_hour, tm->tm_min);
+-    if (strcmp(ns, g.clockstr) != 0) {
+-        memcpy(g.clockstr, ns, sizeof(ns));
+-        g.dirty = 1;
+-    }
+-}
+-
+-int main(int argc, char **argv)
+-{
+-    (void)argc; (void)argv;
+-
+-    g.lfd = lumen_connect_retry();
+-    if (g.lfd < 0) { dprintf(2, "[CAL] lumen_connect failed\n"); return 1; }
+-    g.lwin = lumen_window_create_ex(g.lfd, "Calendar", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+-    if (!g.lwin) { dprintf(2, "[CAL] window_create failed\n"); close(g.lfd); return 1; }
+-    g.w = g.lwin->w; g.h = g.lwin->h;
+-    g.surf = (surface_t){ .buf = (uint32_t *)g.lwin->backbuf,
+-                          .w = g.w, .h = g.h, .pitch = g.lwin->stride };
+-
+-    publish_menu();
+-    font_init();
+-    events_load();
++    glyph_menu_reset(&m,cal.win->id);
++    int file=glyph_menu_add_col(&m,"File");
++    glyph_menu_add_item(&m,file,"Save note   Ctrl+S",SAVE);
++    glyph_menu_add_item(&m,file,"Revert note",REVERT);
++    glyph_menu_add_item(&m,file,"Close",CLOSE);
++    int view=glyph_menu_add_col(&m,"View");
++    glyph_menu_add_item(&m,view,"Today   Ctrl+T",TODAY);
++    glyph_menu_add_item(&m,view,"Previous month",PREV);
++    glyph_menu_add_item(&m,view,"Next month",NEXT);
++    lumen_window_set_menu(cal.win,&m);
++    cal.read_error=load()!=0;
+     update_clock();
+-    g.year = g.ty; g.month = g.tm;
+-    select_day(g.td);
+-    dprintf(2, "[CAL] connected %dx%d %s %d, %d notes\n",
+-            g.w, g.h, month_name(g.month), g.year, g.nev);
+-
+-    struct sigaction sa = {0};
+-    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
+-
+-    g.dirty = 1;
++    if (!valid(cal.today)) cal.today=(date_t){1970,1,1};
++    select_date(cal.today);
+     render();
+-
+-    while (!s_term) {
+-        lumen_event_t ev;
+-        int r = lumen_wait_event(g.lfd, &ev, 1000);
++    dprintf(2,"[CAL] connected %dx%d notes=%d\n",cal.surface.w,cal.surface.h,cal.count);
++    while (!stopped && !cal.done) {
++        lumen_event_t e;
++        int rc=lumen_wait_event(fd,&e,1000);
++        if (rc<0) break;
++        if (rc && e.type==LUMEN_EV_THEME) { glyph_theme_load(); cal.dirty=1; }
+         update_clock();
+-        if (r < 0) break;
+-        if (r == 1) {
+-            if (ev.type == LUMEN_EV_THEME) {
+-                glyph_theme_load();
+-                g.dirty = 1;
+-                update_clock();
+-            }
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+-            else if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
+-            else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+-                uint8_t k = (uint8_t)ev.key.keycode;
+-                if (k == 'q' || k == 'Q') break;
+-                if (!handle_key(k)) break;
+-            } else if (ev.type == LUMEN_EV_MOUSE &&
+-                       ev.mouse.evtype == LUMEN_MOUSE_DOWN && (ev.mouse.buttons & 1)) {
+-                int d = day_at(ev.mouse.x, ev.mouse.y);
+-                if (d) select_day(d);
+-                else if (ev.mouse.y < 40 && ev.mouse.x < 40) change_month(-1);
+-                else if (ev.mouse.y < 40 && ev.mouse.x > g.w - 40) change_month(1);
++        if (rc) {
++            if (cal.review) {
++                int answer=glyph_dialog_event(&cal.confirm,&e);
++                if (answer!=GLYPH_WAITING) cal.review=0;
++                if (answer==GLYPH_ACCEPTED || (answer==GLYPH_ALTERNATE && save())) {
++                    modified(0);
++                    navigate(cal.destination);
++                } else if (answer==GLYPH_CANCELLED) dprintf(2,"[CAL] cancelled\n");
++                cal.dirty=1;
++            } else if (e.type==LUMEN_EV_CLOSE_REQUEST) action(CLOSE);
++            else if (e.type==LUMEN_EV_MENU_INVOKE) action(e.menu.command);
++            else if (e.type==LUMEN_EV_KEY && e.key.pressed) key(e.key.keycode);
++            else if (e.type==LUMEN_EV_MOUSE) {
++                int hover=cal.ui.hover, pressed=cal.ui.pressed;
++                int id=glyph_ui_pointer(&cal.ui,e.mouse.x,e.mouse.y,e.mouse.evtype,e.mouse.buttons);
++                if (id) action(id);
++                if (hover!=cal.ui.hover || pressed!=cal.ui.pressed) cal.dirty=1;
+             }
+         }
+-        render();
+-    }
+-
+-    lumen_window_destroy(g.lwin);
+-    close(g.lfd);
+-    dprintf(2, "[CAL] exit\n");
++        if (cal.dirty && !cal.done) render();
++    }
++    free(cal.original);
++    lumen_window_destroy(cal.win);
++    close(fd);
++    dprintf(2,"[CAL] exit\n");
+     return 0;
+ }
+diff --git a/lumen-calendar/tests/dates.c b/lumen-calendar/tests/dates.c
+new file mode 100644
+--- /dev/null
++++ b/lumen-calendar/tests/dates.c
+@@ -0,0 +1,49 @@
++/* Build with -Isrc and the matching Glyph document.c; no window needed. */
++#include <assert.h>
++#define main calendar_main
++#include "main.c"
++#undef main
++
++int lumen_window_modified(lumen_window_t *w,int value)
++{
++    (void)w; (void)value;
++    return 0;
++}
++
++static void check(date_t d,const char *expected)
++{
++    char date[11];
++    iso(date,d);
++    assert(!strcmp(date,expected));
++}
++
++int main(int argc,char **argv)
++{
++    assert(argc==2 && !setenv("HOME",argv[1],1));
++    check(shift((date_t){2024,2,28},1,0),"2024-02-29");
++    check(shift((date_t){2024,3,1},-1,0),"2024-02-29");
++    check(shift((date_t){2100,1,31},0,1),"2100-02-28");
++    check(shift((date_t){2000,3,31},0,-1),"2000-02-29");
++    check(shift((date_t){2026,12,30},7,0),"2027-01-06");
++    check(shift((date_t){2027,1,1},-1,0),"2026-12-31");
++    check(shift((date_t){1,1,1},-1,0),"0001-01-01");
++    check(shift((date_t){9999,12,31},1,0),"9999-12-31");
++    assert(weekday((date_t){2000,1,1})==6);
++    assert(!load());
++    select_date((date_t){2024,2,29});
++    strcpy(cal.edit,"Quarterly review");
++    assert(!commit() && cal.count==1);
++    strcpy(cal.edit,"Changed");
++    assert(!commit() && cal.count==1);
++    *cal.edit=0;
++    assert(!commit() && !cal.count);
++    const char other[]="2025-04-19 Another window\n";
++    assert(!glyph_file_write(cal.path,other,sizeof(other)-1,1));
++    strcpy(cal.edit,"Conflict");
++    assert(commit() && !cal.count);
++    free(cal.original);
++    cal.original=NULL;
++    assert(!load() && cal.count==1 && !strcmp(cal.notes[0].text,"Another window"));
++    free(cal.original);
++    puts("Calendar: PASS (date boundaries, replace, delete, conflict and reload)");
++}
+diff --git a/lumen-feeds/README.md b/lumen-feeds/README.md
+--- a/lumen-feeds/README.md
++++ b/lumen-feeds/README.md
+@@ -34,18 +34,14 @@
+ - **Three-pane GUI** (`src/main.c`) — opens a **1024x680** window titled "Feeds"
+   via `lumen_window_create` (clamped down to the framebuffer on small displays)
+   and lays out a Feeds list, an Articles list, and a Reader pane, with a top bar
+-  showing the unread count and key hints. `layout_panes()` keeps the reader at
++  showing the unread count and actions. `layout_panes()` keeps the reader at
+   least `P3_MIN` px, stealing width from the other panes on narrow screens.
+-- **Network fetch** (`src/feeds_net.c`, `feed_fetch`) — downloads happen by
+-  `fork`/`execve` of `/bin/curl`, **not** in-process: curl carries the
+-  `NET_SOCKET` capability and the app's own network surface stays in curl. It
+-  execs curl with an argv array (no shell, so a URL can't become a command):
+-  `-s -f -L -k -m 25 -A Feeds/1.0 -o <tmp> <url>` — silent, fail on HTTP >= 400,
+-  follow redirects, skip TLS validation (LoricaOS curl ships no CA bundle), cap
+-  at 25s, and a `Feeds/1.0` User-Agent (some servers 403 a blank UA). The reply
+-  is fetched to a pid-unique `/tmp/feeds-<pid>.xml`, read back into a freshly
+-  `malloc`'d NUL-terminated buffer (capped at 1 MiB), and the temp file is always
+-  unlinked before returning.
++- **Network fetch** (`src/feeds_net.c`) — no requests on launch. A refresh
++  runs `/bin/curl` with a 12-second timeout and default TLS verification.
++  HTTPS requires working CA roots and clock. The app polls a non-blocking
++  pipe, limits responses to 1 MiB and only replaces articles after a
++  successful parse. No adapter or IPv4 address gives an immediate offline
++  message. A refresh-all processes one feed at a time.
+ - **RSS + Atom parsing** (`src/feeds_parse.c`, `feed_parse`) — a hand-written,
+   reentrant, no-XML-library parser that eats arbitrary bytes off the internet
+   under three hard invariants: every pointer stays inside `[buf, end)`, every
+@@ -75,7 +71,7 @@
+ measurement and scrolling is in pixels/lines. Input is keyboard and mouse:
+ Tab cycles panes, arrows/`j`/`k` move selection or scroll, Enter loads/opens,
+ `r`/`R` refresh one feed or all, `a` adds a subscription (inline URL field),
+-`d` deletes the selected feed, `q`/Esc quits; the mouse wheel pages the focused
++`d` asks before removing a feed, `q`/Esc quits; the mouse wheel pages the focused
+ pane.
+ 
+ ## Capabilities
+@@ -88,22 +84,15 @@
+ service NET_SOCKET
+ ```
+ 
+-feeds is the one app in this batch of peeled components that touches the
+-network, so on top of the baseline `service` profile its policy grants the
+-**`NET_SOCKET`** capability. That capability is what lets the app reach the
+-network — but note the design keeps the actual socket surface in `curl`, which
+-has its own `NET_SOCKET` grant: `feed_fetch` `fork`/`execve`s `/bin/curl` rather
+-than opening sockets itself. The app still needs `NET_SOCKET` to spawn and wait
+-on a child that performs network I/O within the same capability domain. No other
+-elevated capability is requested — no filesystem caps beyond the `service`
+-baseline, no setuid, nothing ambient.
++Feeds reads interface configuration through Glyph. Curl performs the transfer
++in its own process. This candidate needs the development SDK with `network.h`.
+ 
+ ## Status
+ 
+ feeds is the most substantial of the freshly peeled Lumen apps: a complete,
+ working three-pane reader with live fetch, RSS/Atom parsing, persistent
+ subscriptions and read-state. It is honest about its limits — fixed-size model
+-(`FEEDS_MAX` subscriptions, `ITEMS_MAX` items per feed), blocking refresh, and
++(`FEEDS_MAX` subscriptions, `ITEMS_MAX` items per feed), no disk article cache, and
+ no PageUp/PageDown yet (those are E0 scancodes the PS/2 path doesn't deliver;
+ the mouse wheel covers paging today). It is expected to grow as LoricaOS matures.
+ 
+diff --git a/lumen-feeds/src/feeds.h b/lumen-feeds/src/feeds.h
+--- a/lumen-feeds/src/feeds.h
++++ b/lumen-feeds/src/feeds.h
+@@ -1,7 +1,7 @@
+ /* feeds.h — shared data model + module contract for the LoricaOS "Feeds" reader.
+  *
+  * ARCHITECTURE (one app, five modules, each a separate .c built in parallel):
+- *   feeds_net.c    network fetch (fork/exec curl) ......... feed_fetch()
++ *   feeds_net.c    one asynchronous curl transfer
+  *   feeds_parse.c  RSS 2.0 + Atom parsing ................. feed_parse()
+  *   feeds_store.c  subscriptions + read-state persistence . feed_db_*()
+  *   feeds_text.c   HTML -> plain text + entity decode ..... html_to_text()
+@@ -10,7 +10,7 @@
+  * Every module includes ONLY this header for the shared types + the other
+  * modules' prototypes. Do not add cross-module includes; code to these
+  * signatures exactly. All strings are fixed-size, NUL-terminated buffers —
+- * no dynamic strings inside the model (only feed_fetch returns malloc'd bytes).
++ * no dynamic strings inside the model.
+  */
+ #ifndef FEEDS_H
+ #define FEEDS_H
+@@ -52,14 +52,11 @@
+ } feed_db_t;
+ 
+ /* ── feeds_net.c ────────────────────────────────────────────────────────
+- * Fetch url into a freshly malloc'd, NUL-terminated buffer (caller free()s).
+- * Implementation: fork/exec /bin/curl to a temp file then read it back (the
+- * same trust/lib pattern as user/bin/herald/net.c — curl carries the
+- * NET_SOCKET capability, this app does not). On error returns <0 and writes a
+- * short reason into errbuf (may be NULL). out and len are set on success only.
+- * Returns 0 on success, <0 on error. */
+-int feed_fetch(const char *url, char **out, size_t *len,
+-               char *errbuf, size_t errsz);
++ * Poll from the UI loop. 0 = pending, 1 = complete, -1 = error.
++ * Returned bytes remain valid until the next transfer. */
++int feed_start(const char *url);
++int feed_poll(const char **out, size_t *len);
++void feed_close(void);
+ 
+ /* ── feeds_parse.c ──────────────────────────────────────────────────────
+  * Detect and parse RSS 2.0 (<rss><channel><item>) or Atom
+diff --git a/lumen-feeds/src/feeds_net.c b/lumen-feeds/src/feeds_net.c
+--- a/lumen-feeds/src/feeds_net.c
++++ b/lumen-feeds/src/feeds_net.c
+@@ -1,146 +1,69 @@
+-/* feeds_net.c — network fetch for the LoricaOS "Feeds" RSS reader.
+- *
+- * Downloads happen by fork/exec of /bin/curl, NOT in-process: curl carries the
+- * NET_SOCKET capability (via /etc/aegis/caps.d/curl) and this app does not, so
+- * the network surface stays in curl. We fetch the feed URL to a pid-unique temp
+- * file under /tmp, read it back into a freshly malloc'd NUL-terminated buffer,
+- * and always remove the temp file before returning.
+- *
+- * Same trust/lib pattern as user/bin/herald/net.c. We exec curl with an argv
+- * array (no shell), so a URL can never be interpreted as a shell command.
+- */
++/* One bounded, non-blocking pipe. No temporary file or synchronous wait
++ * on the UI thread. Curl owns the network request and its timeout. */
++#define _GNU_SOURCE
++#include "feeds.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/wait.h>
++#include <unistd.h>
+ 
+-#include "feeds.h"
++static pid_t child;
++static int input=-1;
++static char body[1024*1024+1];
++static size_t used;
+ 
+-#include <unistd.h>
+-#include <fcntl.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <sys/wait.h>
+-
+-/* Cap a single fetch at 1 MiB. A feed larger than this is fine to truncate —
+- * the parser only keeps ITEMS_MAX items. */
+-#define FEED_FETCH_MAX  1048576u
+-
+-/* Write a short reason into errbuf, guarding NULL / zero size. */
+-static void set_err(char *errbuf, size_t errsz, const char *msg)
++void feed_close(void)
+ {
+-    if (errbuf == NULL || errsz == 0)
+-        return;
+-    snprintf(errbuf, errsz, "%s", msg);
++    if (input>=0) close(input);
++    input=-1;
+ }
+ 
+-int feed_fetch(const char *url, char **out, size_t *len,
+-               char *errbuf, size_t errsz)
++int feed_start(const char *url)
+ {
+-    char    tmppath[64];
+-    pid_t   pid;
+-    int     status = 0;
+-    int     fd = -1;
+-    char   *buf = NULL;
+-    size_t  total = 0;
+-    int     truncated = 0;
+-
+-    /* ── validate args ─────────────────────────────────────────────────── */
+-    if (url == NULL || url[0] == '\0') {
+-        set_err(errbuf, errsz, "no url");
++    int fd[2];
++    if (child || pipe(fd)) return -1;
++    if (fcntl(fd[0],F_SETFL,O_NONBLOCK)<0) {
++        close(fd[0]); close(fd[1]);
+         return -1;
+     }
+-    if (out == NULL || len == NULL) {
+-        set_err(errbuf, errsz, "bad arguments");
++    pid_t pid=fork();
++    if (!pid) {
++        close(fd[0]);
++        if (dup2(fd[1],STDOUT_FILENO)<0) _exit(127);
++        if (fd[1]!=STDOUT_FILENO) close(fd[1]);
++        char *argv[]={"/bin/curl","-s","-f","-L","-m","12","-A","Feeds/2.0",
++                      "--",(char *)url,NULL};
++        char *env[]={NULL};
++        execve(argv[0],argv,env);
++        _exit(127);
++    }
++    close(fd[1]);
++    if (pid<0) { close(fd[0]); return -1; }
++    child=pid;
++    input=fd[0];
++    used=0;
++    return 0;
++}
++
++int feed_poll(const char **out,size_t *len)
++{
++    if (child<=0) return -1;
++    while (input>=0) {
++        ssize_t n=read(input,body+used,sizeof(body)-used);
++        if (n<0 && errno==EINTR) continue;
++        if (n<0 && errno==EAGAIN) return 0;
++        if (n<0) used=sizeof(body);
++        else used+=(size_t)n;
++        if (n<=0 || used==sizeof(body)) feed_close();
++    }
++    int status;
++    pid_t rc=waitpid(child,&status,WNOHANG);
++    if (!rc || (rc<0 && errno==EINTR)) return 0;
++    child=0;
++    if (rc<0 || !WIFEXITED(status) || WEXITSTATUS(status) || !used || used==sizeof(body))
+         return -1;
+-    }
+-    *out = NULL;
+-    *len = 0;
+-
+-    /* pid-unique temp path so concurrent fetches don't collide. */
+-    snprintf(tmppath, sizeof(tmppath), "/tmp/feeds-%d.xml", (int)getpid());
+-
+-    /* ── fork/exec curl ────────────────────────────────────────────────── */
+-    pid = fork();
+-    if (pid < 0) {
+-        set_err(errbuf, errsz, "fork failed");
+-        return -1;
+-    }
+-    if (pid == 0) {
+-        /* -s silent, -f fail on HTTP >=400, -L follow redirects (feeds redirect
+-         * a lot), -k skip TLS cert validation (LoricaOS curl ships no CA bundle;
+-         * the reader doesn't need a trusted transport), -m 25 cap at 25s (feeds
+-         * can be slow), -A set a User-Agent (some servers 403 a blank UA),
+-         * -o write to the temp file. */
+-        char *argv[] = {
+-            (char *)"/bin/curl", (char *)"-s", (char *)"-f", (char *)"-L",
+-            (char *)"-k", (char *)"-m", (char *)"25",
+-            (char *)"-A", (char *)"Feeds/1.0",
+-            (char *)"-o", (char *)tmppath, (char *)url, (char *)0
+-        };
+-        char *envp[] = { (char *)0 };
+-        execve("/bin/curl", argv, envp);
+-        _exit(127);   /* exec failed (curl missing, etc.) */
+-    }
+-
+-    if (waitpid(pid, &status, 0) < 0) {
+-        set_err(errbuf, errsz, "waitpid failed");
+-        goto fail;
+-    }
+-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+-        char msg[STR_ERR];
+-        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+-        snprintf(msg, sizeof(msg), "fetch failed (curl %d)", code);
+-        set_err(errbuf, errsz, msg);
+-        goto fail;
+-    }
+-
+-    /* ── read the temp file back ───────────────────────────────────────── */
+-    fd = open(tmppath, O_RDONLY);
+-    if (fd < 0) {
+-        set_err(errbuf, errsz, "open failed");
+-        goto fail;
+-    }
+-
+-    buf = malloc(FEED_FETCH_MAX + 1);
+-    if (buf == NULL) {
+-        set_err(errbuf, errsz, "out of memory");
+-        goto fail;
+-    }
+-
+-    for (;;) {
+-        if (total >= FEED_FETCH_MAX) {
+-            truncated = 1;
+-            break;
+-        }
+-        ssize_t n = read(fd, buf + total, FEED_FETCH_MAX - total);
+-        if (n < 0) {
+-            set_err(errbuf, errsz, "read failed");
+-            goto fail;
+-        }
+-        if (n == 0)
+-            break;            /* EOF */
+-        total += (size_t)n;
+-    }
+-
+-    close(fd);
+-    fd = -1;
+-
+-    if (total == 0) {
+-        set_err(errbuf, errsz, "empty response");
+-        goto fail;
+-    }
+-
+-    buf[total] = '\0';        /* always NUL-terminate */
+-    (void)truncated;          /* truncation is benign; parser caps items */
+-
+-    unlink(tmppath);
+-    *out = buf;
+-    *len = total;
+-    return 0;
+-
+-fail:
+-    if (fd >= 0)
+-        close(fd);
+-    if (buf != NULL)
+-        free(buf);
+-    unlink(tmppath);
+-    return -1;
++    body[used]=0;
++    *out=body;
++    *len=used;
++    return 1;
+ }
+diff --git a/lumen-feeds/src/feeds_store.c b/lumen-feeds/src/feeds_store.c
+--- a/lumen-feeds/src/feeds_store.c
++++ b/lumen-feeds/src/feeds_store.c
+@@ -316,7 +316,9 @@
+     feed_init(&db->feeds[db->n_feeds], url, "");
+     db->n_feeds++;
+ 
+-    return feed_db_save(db);
++    if (!feed_db_save(db)) return 0;
++    db->n_feeds--;
++    return -1;
+ }
+ 
+ int feed_db_remove(feed_db_t *db, int idx)
+@@ -326,6 +328,9 @@
+     if (idx < 0 || idx >= db->n_feeds)
+         return -1;                      /* bad index */
+ 
++    feed_t *old = malloc(sizeof(*old));
++    if (!old) return -1;
++    *old = db->feeds[idx];
+     int tail = db->n_feeds - 1 - idx;   /* slots after idx */
+     if (tail > 0) {
+         memmove(&db->feeds[idx], &db->feeds[idx + 1],
+@@ -335,7 +340,14 @@
+     /* clear the now-unused tail slot to avoid stale data lingering */
+     memset(&db->feeds[db->n_feeds], 0, sizeof(feed_t));
+ 
+-    return feed_db_save(db);
++    int rc = feed_db_save(db);
++    if (rc) {
++        memmove(&db->feeds[idx+1],&db->feeds[idx],(size_t)tail*sizeof(feed_t));
++        db->feeds[idx]=*old;
++        db->n_feeds++;
++    }
++    free(old);
++    return rc;
+ }
+ 
+ /* ── read-state ────────────────────────────────────────────────────────── */
+diff --git a/lumen-feeds/src/main.c b/lumen-feeds/src/main.c
+--- a/lumen-feeds/src/main.c
++++ b/lumen-feeds/src/main.c
+@@ -41,6 +41,8 @@
+ #include <stdint.h>
+ 
+ #include <glyph.h>
++#include <file_dialog.h>
++#include <network.h>
+ #include <lumen_client.h>
+ #include "font.h"
+ 
+@@ -50,17 +52,17 @@
+ #define WIN_W       1024
+ #define WIN_H       680
+ 
+-#define TOPBAR_H    40
++#define TOPBAR_H    64
+ #define PANE_Y      TOPBAR_H            /* panes start below the top bar      */
+-#define PANE_HDR_H  24                  /* "Feeds"/"Articles"/"Reader" header */
++#define PANE_HDR_H  34                  /* "Feeds"/"Articles"/"Reader" header */
+ 
+ #define P1_W        250                 /* Feeds pane preferred width         */
+ #define P2_W        360                 /* Articles pane preferred width      */
+ #define P3_MIN      280                 /* Reader pane minimum usable width   */
+ #define DIV_W       1                   /* divider line between panes         */
+ 
+-#define FEED_ROW_H  30                  /* one subscription row               */
+-#define ART_ROW_H   42                  /* one article row (title + date)     */
++#define FEED_ROW_H  40                  /* one subscription row               */
++#define ART_ROW_H   51                  /* one article row (title + date)     */
+ 
+ #define PAD         12                  /* inner padding inside a pane        */
+ #define SBAR_W      8                   /* reader scrollbar width             */
+@@ -127,8 +129,9 @@
+     int  reader_scroll;             /* reader body scroll, in pixels         */
+     int  reader_max;                /* max reader scroll (content height-vp) */
+ 
+-    int  refreshing;                /* 1 while a blocking fetch is in flight */
+-    char refresh_title[STR_TITLE];  /* what we're refreshing right now       */
++    int refreshing, fetching, all, confirming, read_error;
++    glyph_ui_t ui;
++    glyph_file_dialog_t dialog;
+ 
+     int  adding;                    /* 1 = top bar is the "add feed" input   */
+     char add_buf[STR_URL];
+@@ -349,18 +352,20 @@
+ }
+ 
+ /* ── Rendering ───────────────────────────────────────────────────────── */
++enum { UPDATE=20, ADD, REMOVE };
+ static void render_topbar(void)
+ {
+     surface_t *s = &A.surf;
+-    draw_fill_rect(s, 0, 0, A.fb_w, TOPBAR_H, FEEDS_BAR);
++    glyph_ui_begin_glass(&A.ui,s,A.fb_w);
++    glyph_colors_t p=A.ui.colors;
++    draw_fill_rect(s, 0, 0, A.fb_w, TOPBAR_H, p.canvas);
+     draw_fill_rect(s, 0, TOPBAR_H - 1, A.fb_w, 1, FEEDS_DIV);
+ 
+-    int ty = (TOPBAR_H - FS_TITLE) / 2;
+-    text(FS_TITLE, PAD, ty, "Feeds", C_ACCENT);
++    text(24, 18, 17, "Feeds", p.ink);
+ 
+     if (A.adding) {
+         /* Inline URL input occupies the rest of the bar. */
+-        int lx = PAD + text_w(FS_TITLE, "Feeds") + 18;
++        int lx = 110;
+         const char *lbl = "Add feed URL: ";
+         text(FS_HINT, lx, (TOPBAR_H - FS_HINT) / 2 - 1, lbl, FEEDS_DIMR);
+         int ix = lx + text_w(FS_HINT, lbl);
+@@ -377,24 +382,19 @@
+         return;
+     }
+ 
+-    /* Right-aligned status line. */
+-    char status[200];
+-    uint32_t scol = FEEDS_DIMR;
+-    if (A.refreshing) {
+-        char t[STR_TITLE];
+-        ellipsize(t, sizeof(t), FS_HINT, A.refresh_title, 360);
+-        snprintf(status, sizeof(status), "Refreshing %s\xe2\x80\xa6", t);
+-        scol = C_ACCENT;
+-    } else if (A.flash[0]) {
+-        snprintf(status, sizeof(status), "%s", A.flash);
+-        scol = C_RED;
+-    } else {
+-        int u = total_unread();
+-        snprintf(status, sizeof(status),
+-                 "%d unread \xc2\xb7 r refresh \xc2\xb7 a add \xc2\xb7 d del \xc2\xb7 q quit", u);
+-    }
+-    int sw = text_w(FS_HINT, status);
+-    text(FS_HINT, A.fb_w - PAD - sw, (TOPBAR_H - FS_HINT) / 2 - 1, status, scol);
++    int w=A.fb_w;
++    char status[64];
++    snprintf(status,sizeof(status),"%d unread",total_unread());
++    glyph_ui_text(&A.ui,(glyph_rect_t){108,10,w-488,44},16,GLYPH_LEFT,
++                  A.refreshing ? "Refreshing…" : *A.flash ? A.flash : status,
++                  !A.refreshing && *A.flash ? p.error : p.muted);
++    int locked=A.refreshing || A.read_error;
++    glyph_ui_button(&A.ui,REMOVE,(glyph_rect_t){w-360,13,100,38},GLYPH_SUBTLE,
++                    locked || !cur_feed()?GLYPH_DISABLED:0,"Remove",16,0);
++    glyph_ui_button(&A.ui,ADD,(glyph_rect_t){w-248,13,100,38},GLYPH_NEUTRAL,
++                    locked?GLYPH_DISABLED:0,"Add feed",16,0);
++    glyph_ui_button(&A.ui,UPDATE,(glyph_rect_t){w-136,13,118,38},GLYPH_PRIMARY,
++                    A.refreshing || !cur_feed()?GLYPH_DISABLED:0,"Refresh",16,GLYPH_REFRESH);
+ }
+ 
+ static void pane_header(int x, int w, const char *label, int focused)
+@@ -427,8 +427,7 @@
+ 
+         /* "*" marks the feed currently being refreshed. */
+         int tx = x + PAD;
+-        if (A.refreshing &&
+-            strcmp(f->title[0] ? f->title : f->url, A.refresh_title) == 0) {
++        if (A.refreshing && idx==A.fetching) {
+             text(FS_FEED, tx, y + (FEED_ROW_H - FS_FEED) / 2, "*", C_ACCENT);
+             tx += text_w(FS_FEED, "* ");
+         }
+@@ -479,7 +478,7 @@
+         draw_fill_rect(s, x + A.p2w, PANE_Y, DIV_W, pane_h(), FEEDS_DIV);
+         return;
+     }
+-    if (f->error[0]) {
++    if (f->error[0] && !f->n_items) {
+         char shown[STR_ERR + 8];
+         snprintf(shown, sizeof(shown), "! %s", f->error);
+         char e2[STR_ERR + 8];
+@@ -489,7 +488,7 @@
+         return;
+     }
+     if (!f->loaded) {
+-        text(FS_ART, x + PAD, ly + PAD, "(press r to refresh)", FEEDS_DIM);
++        text(FS_ART, x + PAD, ly + PAD, "Refresh to load articles", FEEDS_DIM);
+         draw_fill_rect(s, x + A.p2w, PANE_Y, DIV_W, pane_h(), FEEDS_DIV);
+         return;
+     }
+@@ -677,64 +676,70 @@
+     render_articles_pane();
+     render_reader_pane();
+     render_topbar();
++    if (A.confirming) glyph_dialog_draw(&A.dialog,&A.surf);
+ 
+     lumen_window_present(A.lwin);
+ }
+ 
+-/* Render immediately (used during the blocking refresh so progress shows). */
+-static void render_now(void)
+-{
+-    A.dirty = 1;
+-    render();
+-}
+-
+-/* ── Refresh (blocking -- fork/exec curl via feed_fetch) ──────────────── */
++/* A failed refresh must not replace the last successful article list. */
+ static void refresh_feed(int i)
+ {
+-    if (i < 0 || i >= A.db->n_feeds) return;
++    if (A.refreshing || i < 0 || i >= A.db->n_feeds) return;
+     feed_t *f = &A.db->feeds[i];
+-
+-    A.refreshing = 1;
+-    snprintf(A.refresh_title, sizeof(A.refresh_title), "%s",
+-             f->title[0] ? f->title : f->url);
+-    A.flash[0] = '\0';
+-    render_now();                       /* show "Refreshing ..." + the "*"      */
+-
+-    char *buf = NULL;
+-    size_t n = 0;
+-    char err[STR_ERR];
+-    err[0] = '\0';
+-    int rc = feed_fetch(f->url, &buf, &n, err, sizeof(err));
+-    if (rc == 0 && buf) {
+-        feed_parse(buf, n, f);
+-        free(buf);
+-        f->loaded = 1;
+-        f->error[0] = '\0';
++    glyph_network_t net;
++    glyph_network_read(&net);
++    A.dirty=1;
++    if (net.state==GLYPH_NET_ABSENT || net.state==GLYPH_NET_NO_ADDRESS) {
++        strcpy(A.flash,"Offline · No network address");
++        strcpy(f->error,"Offline. Try again later.");
++        A.all=0;
++        dprintf(2,"[feeds] offline\n");
++    } else if (feed_start(f->url)) {
++        strcpy(A.flash,"Could not start refresh.");
++        A.all=0;
+     } else {
+-        snprintf(f->error, sizeof(f->error), "%s",
+-                 err[0] ? err : "fetch failed");
+-    }
+-    /* The store owns persistent read-state; re-apply it after the re-parse
+-     * so already-read items don't reappear as unread (unread is then derived
+-     * on demand via feed_unread()). */
+-    feed_db_load_read(A.db);
+-
+-    A.refreshing = 0;
+-    A.refresh_title[0] = '\0';
+-
+-    /* Keep the article selection sane after a re-parse. */
+-    if (i == A.feed_sel) {
+-        if (A.art_sel >= f->n_items) A.art_sel = f->n_items - 1;
+-        if (A.art_sel < 0) A.art_sel = 0;
++        A.fetching=i;
++        A.refreshing=1;
++        *A.flash=0;
++        dprintf(2,"[feeds] refreshing\n");
++    }
++}
++
++static void progress(void)
++{
++    const char *buf;
++    size_t n;
++    int rc=feed_poll(&buf,&n);
++    if (!rc) return;
++    feed_t *f=&A.db->feeds[A.fetching];
++    static feed_t next;
++    memset(&next,0,sizeof(next));
++    strcpy(next.url,f->url);
++    if (rc<0 || feed_parse(buf,n,&next)<0) {
++        strcpy(f->error,rc<0 ? "Download failed" : "Not an RSS or Atom feed");
++        snprintf(A.flash,sizeof(A.flash),"%s%s",f->error,f->n_items?" · Showing earlier articles":"");
++        dprintf(2,"[feeds] refresh failed\n");
++    } else {
++        *f=next;
++        f->loaded=1;
++        feed_db_load_read(A.db);
++        dprintf(2,"[feeds] loaded %d articles\n",f->n_items);
++    }
++    if (A.fetching==A.feed_sel) {
++        A.art_sel=A.art_top=A.reader_scroll=0;
+         clamp_art_scroll();
+     }
+-    render_now();
++    A.refreshing=0;
++    A.dirty=1;
++    if (A.all && A.fetching+1<A.db->n_feeds) refresh_feed(A.fetching+1);
++    else A.all=0;
+ }
+ 
+ static void refresh_all(void)
+ {
+-    for (int i = 0; i < A.db->n_feeds && !s_term; i++)
+-        refresh_feed(i);
++    if (A.refreshing || !A.db->n_feeds) return;
++    A.all=1;
++    refresh_feed(0);
+ }
+ 
+ /* ── Article open (mark read) ────────────────────────────────────────── */
+@@ -770,6 +775,7 @@
+ /* ── Add-feed mode ───────────────────────────────────────────────────── */
+ static void add_begin(void)
+ {
++    if (A.refreshing || A.read_error) return;
+     A.adding = 1;
+     A.add_len = 0;
+     A.add_buf[0] = '\0';
+@@ -822,7 +828,12 @@
+ static void delete_feed(void)
+ {
+     if (A.db->n_feeds == 0) return;
+-    feed_db_remove(A.db, A.feed_sel);   /* persists                           */
++    if (feed_db_remove(A.db,A.feed_sel)) {
++        strcpy(A.flash,"Could not save subscriptions.");
++        A.dirty=1;
++        return;
++    }
++    A.flash[0]=0;
+     if (A.feed_sel >= A.db->n_feeds) A.feed_sel = A.db->n_feeds - 1;
+     if (A.feed_sel < 0) A.feed_sel = 0;
+     A.art_sel = 0;
+@@ -925,7 +936,12 @@
+         return;
+ 
+     case 'd':
+-        delete_feed();          /* deletes the selected subscription          */
++        if (!A.refreshing && !A.read_error && cur_feed()) {
++            feed_t *f=cur_feed();
++            glyph_dialog_begin(&A.dialog,GLYPH_CONFIRM,"Remove subscription?","Remove","/",
++                               *f->title ? f->title : "Selected feed");
++            A.confirming=A.dirty=1;
++        }
+         return;
+ 
+     case 'r':
+@@ -969,6 +985,11 @@
+ static void handle_mouse(const lumen_event_t *ev)
+ {
+     int x = ev->mouse.x, y = ev->mouse.y;
++    if (A.adding) return;
++    int old=A.ui.hover,pressed=A.ui.pressed;
++    int id=glyph_ui_pointer(&A.ui,x,y,ev->mouse.evtype,ev->mouse.buttons);
++    if (old!=A.ui.hover || pressed!=A.ui.pressed) A.dirty=1;
++    if (id) { handle_key(id==UPDATE?'r':id==ADD?'a':'d'); return; }
+ 
+     if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
+         int dir = ev->mouse.scroll > 0 ? -1 : +1;   /* +up scrolls toward top */
+@@ -1036,7 +1057,10 @@
+         return 1;
+     }
+     memset(A.db, 0, sizeof(*A.db));
+-    feed_db_load(A.db);                 /* seeds defaults if no $HOME/.feeds   */
++    if (feed_db_load(A.db)) {
++        A.read_error=1;
++        strcpy(A.flash,"Could not read subscriptions.");
++    }
+ 
+     /* Connect to Lumen (retry only on ECONNREFUSED, like the other apps). */
+     A.lfd = lumen_connect_retry();
+@@ -1057,7 +1081,8 @@
+         if (win_h < 400) win_h = 400;
+     }
+ 
+-    A.lwin = lumen_window_create_ex(A.lfd, "Feeds", win_w, win_h, LUMEN_WIN_FLAG_GLASS);
++    A.lwin = lumen_window_create_ex(A.lfd, "Feeds", win_w, win_h,
++                                    LUMEN_WIN_FLAG_GLASS|LUMEN_WIN_FLAG_ADAPTIVE);
+     if (!A.lwin) {
+         dprintf(2, "[feeds] lumen_window_create failed\n");
+         close(A.lfd);
+@@ -1085,20 +1110,10 @@
+     A.feed_sel = 0;
+     A.art_sel  = 0;
+ 
+-    /* First paint, then auto-refresh everything so there's content to read. */
++    /* Never contact subscriptions just because the reader was launched. */
+     A.dirty = 1;
+     render();
+     dprintf(2, "[feeds] connected %dx%d\n", A.lwin->w, A.lwin->h);
+-
+-    refresh_all();
+-
+-    /* Land on the first feed's articles if it loaded. */
+-    if (A.db->n_feeds > 0 && A.db->feeds[0].loaded &&
+-        A.db->feeds[0].n_items > 0) {
+-        A.focus = PANE_ARTS;
+-    }
+-    A.dirty = 1;
+-    render();
+ 
+     /* ── Event loop ──────────────────────────────────────────────────────
+      * Lumen folds arrow keys to the synthetic single bytes 0xF1-0xF4 for
+@@ -1107,14 +1122,23 @@
+      * single-byte keymap is sufficient -- same as 2048 / filemanager. */
+     while (!s_term && !A.done) {
+         lumen_event_t ev;
+-        int r = lumen_wait_event(A.lfd, &ev, 50);
++        int r = lumen_wait_event(A.lfd, &ev, A.refreshing ? 30 : 500);
+         if (r < 0) break;
++        if (A.refreshing) progress();
+         if (r == 1) {
+             if (ev.type == LUMEN_EV_THEME) {
+                 glyph_theme_load();
+                 A.dirty = 1;
+             }
+             if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
++            if (A.confirming) {
++                int choice=glyph_dialog_event(&A.dialog,&ev);
++                if (choice!=GLYPH_WAITING) A.confirming=0;
++                if (choice==GLYPH_ACCEPTED) delete_feed();
++                A.dirty=1;
++                render();
++                continue;
++            }
+             if (ev.type == LUMEN_EV_KEY && ev.key.pressed)
+                 handle_key((char)ev.key.keycode);
+             if (ev.type == LUMEN_EV_MOUSE)
+@@ -1125,6 +1149,7 @@
+         render();
+     }
+ 
++    feed_close();
+     lumen_window_destroy(A.lwin);
+     close(A.lfd);
+     free(A.db);
+diff --git a/lumen-filemanager/README.md b/lumen-filemanager/README.md
+--- a/lumen-filemanager/README.md
++++ b/lumen-filemanager/README.md
+@@ -36,7 +36,8 @@
+ session clipboard. Pasting into the source directory offers Copy As.
+ Dragging to a folder moves the item; dropping onto Editor opens it.
+ Right-click or M opens the context menu. Open With can remember an
+-extension for Editor, Images or Tunes in `$HOME/.openwith`.
++extension for Editor, Images, Tunes or Video in `$HOME/.openwith`.
++Without an override, MP4, MOV, M4V, MKV, AVI, WebM and M2TS open in Video.
+ 
+ This development branch includes recursive copy, move and delete. The
+ published 1.2.0 archive does not support copying folders. Tree operations
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -23,7 +23,7 @@
+ enum action {
+     FOLDER = 1, DOCUMENT, RENAME, REMOVE, COPY, CUT, PASTE, CLOSE,
+     BACK, FORWARD, UP, HOME, ROOT, TERMINAL, REFRESH, HIDDEN, OPEN,
+-    CHOOSE, OPEN_WITH, DEFAULT, EDITOR, IMAGE, AUDIO, REPLACE, DUPLICATE,
++    CHOOSE, OPEN_WITH, DEFAULT, EDITOR, IMAGE, AUDIO, VIDEO, REPLACE, DUPLICATE,
+     BREAD = 64
+ };
+ typedef struct { char name[GLYPH_PATH]; off_t bytes; int folder; } entry_t;
+@@ -37,7 +37,8 @@
+ static const item_t view[] = {{REFRESH,"Refresh"}, {HIDDEN,"Show Hidden"}};
+ static const char *opener[] = {
+     [EDITOR] = "/apps/editor/editor", [IMAGE] = "/apps/imageviewer/imageviewer",
+-    [AUDIO] = "/apps/tunes/tunes", [TERMINAL] = "/apps/terminal/terminal"
++    [AUDIO] = "/apps/tunes/tunes", [VIDEO] = "/apps/video/video",
++    [TERMINAL] = "/apps/terminal/terminal"
+ };
+ static struct {
+     lumen_window_t *win;
+@@ -183,7 +184,7 @@
+         size_t n = end ? (size_t)(end-s) : strlen(s);
+         size_t k = strlen(ext);
+         if (n > k && s[k] == ' ' && !strncasecmp(s,ext,k)) {
+-            for (int id = EDITOR; id <= AUDIO; ++id)
++            for (int id = EDITOR; id <= VIDEO; ++id)
+                 if (strlen(opener[id]) == n-k-1 && !memcmp(s+k+1,opener[id],n-k-1)) match = id;
+         } else if (set) {
+             if (used+n+1 > sizeof(out)) { free(data); return -EFBIG; }
+@@ -211,6 +212,10 @@
+             if (!strcasecmp(ext,"png") || !strcasecmp(ext,"jpg") ||
+                 !strcasecmp(ext,"jpeg") || !strcasecmp(ext,"bmp")) id = IMAGE;
+             else if (!strcasecmp(ext,"mp3") || !strcasecmp(ext,"wav")) id = AUDIO;
++            else if (!strcasecmp(ext,"mp4") || !strcasecmp(ext,"mov") ||
++                     !strcasecmp(ext,"m4v") || !strcasecmp(ext,"mkv") ||
++                     !strcasecmp(ext,"avi") || !strcasecmp(ext,"webm") ||
++                     !strcasecmp(ext,"m2ts")) id = VIDEO;
+             else id = EDITOR;
+         }
+     }
+@@ -326,6 +331,7 @@
+         ADD(EDITOR,"Text Editor");
+         ADD(IMAGE,"Images");
+         ADD(AUDIO,"Tunes");
++        ADD(VIDEO,"Video");
+     } else {
+         fm.remember = 0;
+         if (e) {
+@@ -389,7 +395,7 @@
+             break;
+         case OPEN_WITH: context(fm.mx,fm.my,1); break;
+         case DEFAULT: fm.remember ^= 1; context(fm.mx,fm.my,1); break;
+-        case EDITOR: case IMAGE: case AUDIO:
++        case EDITOR: case IMAGE: case AUDIO: case VIDEO:
+             rc = launch(full,cmd);
+             if (!rc && fm.remember) rc = association(extension(e->name),cmd);
+             break;
+diff --git a/lumen-imageviewer/README.md b/lumen-imageviewer/README.md
+--- a/lumen-imageviewer/README.md
++++ b/lumen-imageviewer/README.md
+@@ -27,24 +27,17 @@
+ 
+ ## What it does
+ 
+-`main()` (`src/main.c`) connects to lumen, creates a single window titled
+-"Images", decodes one image, and runs a 100 ms-timeout event loop that renders
+-on demand.
++Images uses the adaptive media client in the development Glyph SDK (`media.h`).
++Decoding runs on a worker thread. The window stays open on errors.
+ 
+ - **Input image.** `argv[1]` is the absolute path to an image file — the file
+   manager passes it on open or drag. The image is decoded once via glyph's
+-  `stb_image` wrapper, `glyph_pixbuf_load_file`. With no argument (or a failed
+-  load) the window shows a centered "No image" / "Cannot open" message and Esc
+-  quits.
+-- **View model.** The view is a zoom factor plus a pan offset expressed in
+-  *image-space* pixels (`ox, oy` = the image coordinate drawn at the top-left of
+-  the image rectangle). The default view is **FIT**: the whole image scaled to
+-  the client area and centered. Zoom is clamped to `[0.02, 64.0]`; pan is clamped
+-  so the image can never be dragged entirely off-screen.
++  `stb_image` wrapper, `glyph_pixbuf_load_file`. Use Ctrl+O or drop another
++  PNG, JPEG or BMP. The initial view fits the whole image.
+ - **Keyboard.** Wheel zooms about the cursor (the image point under the pointer
+   stays fixed); `+` / `=` and `-` zoom about center; `f` / `0` fit; `1` sets 1:1;
+-  arrow keys nudge the pan; Esc or a close request quits. Arrows arrive either as
+-  raw VT sequences or as Lumen's synthetic `0xF1`–`0xF4` codes.
++  Up and Down pan, Left and Right browse siblings. R and L rotate the view
++  without modifying the source. Escape closes the viewer.
+ - **Gesture routing.** A left-press is disambiguated by **where it lands**: a
+   drag on the image area pans, while a drag on the bottom status chip (the
+   filename strip) hands the gesture off to `lumen_drag_start(LUMEN_DND_COPY)` to
+@@ -52,9 +45,7 @@
+   from fighting over the same gesture.
+ - **Status chip.** The bottom strip shows the basename, pixel dimensions, and the
+   current zoom percentage.
+-- **Window sizing.** Defaults to roughly 900×650, clamped to about three quarters
+-  of the framebuffer reported via the `LUMEN_FB_W` / `LUMEN_FB_H` environment
+-  variables, with a 320×240 floor.
++- **Window sizing.** Adaptive 900×600 logical view.
+ 
+ ## Capabilities
+ 
+diff --git a/lumen-imageviewer/src/main.c b/lumen-imageviewer/src/main.c
+--- a/lumen-imageviewer/src/main.c
++++ b/lumen-imageviewer/src/main.c
+@@ -1,645 +1,154 @@
+-/* user/bin/imageviewer/main.c — Aegis Image Viewer (external Lumen client)
+- *
+- * A standalone image viewer speaking the Lumen external window protocol
+- * (same pattern as calculator / settings / terminal / filemanager). It
+- * decodes one image via libglyph's stb_image wrapper and renders it into
+- * the window with fit/zoom/pan controls.
+- *
+- *   argv[1] = absolute path to an image file (filemanager passes it on
+- *             open / drag). If absent, a "no file" message is shown and
+- *             Esc quits.
+- *
+- * View model
+- *   The view is a zoom factor plus a pan offset expressed in *image*
+- *   pixels (ox, oy = the image-space coordinate drawn at the top-left of
+- *   the image's on-screen rectangle). The default view is FIT: the whole
+- *   image scaled to fit the client area, centered.
+- *
+- * Input
+- *   Wheel        zoom about the cursor (image point under cursor stays put)
+- *   + / =        zoom in about center
+- *   -            zoom out about center
+- *   f / 0        fit
+- *   1            100% (1:1)
+- *   ← / →        previous / next image in the folder (Space = next, Bksp = prev)
+- *   r / R        rotate 90° clockwise / counter-clockwise
+- *   ↑ / ↓        nudge the pan (raw VT or synthetic 0xF1-0xF4)
+- *   Esc / close  quit
+- *
+- * On open the image's directory is scanned for sibling images (sorted by
+- * name) so the viewer pages through a whole folder, not just one file.
+- *
+- *   Mouse drag is split unambiguously by WHERE the press lands:
+- *     - press+drag on the IMAGE area  → pan the image
+- *     - press+drag on the STATUS chip (bottom-left filename area) →
+- *       lumen_drag_start(COPY): drag the file OUT to another window.
+- *   This keeps panning and DnD from fighting over the same gesture.
+- */
+ #define _GNU_SOURCE
++#include <media.h>
++#include <dirent.h>
++#include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
+-#include <stdlib.h>
+-#include <unistd.h>
+-#include <signal.h>
+-#include <stdint.h>
+-#include <dirent.h>
+ 
+-#include <glyph.h>
+-#include <lumen_client.h>
+-#include <image_load.h>
+-#include "font.h"   /* font_init() — not pulled in by glyph.h */
++static struct {
++    glyph_pixbuf_t *image;
++    float zoom, x, y;
++    int w, h, drag, mx, my;
++} view;
+ 
+-/* ── Window sizing ────────────────────────────────────────────────────── */
+-
+-#define DEF_WIN_W 900
+-#define DEF_WIN_H 650
+-#define MIN_WIN_W 320
+-#define MIN_WIN_H 240
+-
+-/* Canvas fill: the themed surface so the viewer follows the light/dark switch
+- * like the rest of the suite instead of a private near-black in neither palette.
+- * Decoded XRGB pixels are always opaque on glass. */
+-#define BG_COLOR  glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY)
+-
+-#define STATUS_H  24           /* bottom status / drag-chip strip */
+-#define DRAG_SLOP 6            /* px before a press becomes a drag */
+-
+-#define ZOOM_MIN  0.02f
+-#define ZOOM_MAX  64.0f
+-#define ZOOM_STEP 1.25f        /* per wheel notch / key press */
+-
+-/* Synthetic arrow byte codes (Lumen folds CSI arrows to these for proxy
+- * windows; raw VT sequences may also arrive as ESC '[' 'A'.. ). */
+-#define KEY_UP    ((char)0xF1)
+-#define KEY_DOWN  ((char)0xF2)
+-#define KEY_RIGHT ((char)0xF3)
+-#define KEY_LEFT  ((char)0xF4)
+-#define KEY_ESC   '\x1b'
+-
+-/* ── State ────────────────────────────────────────────────────────────── */
+-
+-typedef struct {
+-    int             lfd;
+-    lumen_window_t *lwin;
+-    surface_t       surf;
+-    int             win_w, win_h;   /* client-area size */
+-    int             dirty;
+-    int             done;
+-
+-    glyph_pixbuf_t   img;            /* px==NULL when load failed / no file */
+-    int             have_img;
+-    char            path[256];
+-    const char     *base;           /* basename pointer into path */
+-    int             load_errno;     /* 0 = ok, else -errno from loader */
+-
+-    float           zoom;           /* on-screen px per image px */
+-    float           ox, oy;         /* image-space coord at image rect's TL */
+-    int             fit;            /* 1 = currently in fit mode */
+-
+-    /* Mouse gesture tracking. */
+-    int             panning;        /* left button held, started on image */
+-    int             press_x, press_y;
+-    float           press_ox, press_oy;
+-    int             chip_press;     /* press started on the status chip */
+-    int             chip_dragged;   /* drag already handed to Lumen */
+-} viewer_t;
+-
+-static viewer_t g_v;
+-static volatile sig_atomic_t s_term;
+-static void sigterm_handler(int s) { (void)s; s_term = 1; }
+-
+-/* ── Small helpers ────────────────────────────────────────────────────── */
+-
+-static const char *path_basename(const char *p)
++static int decode(glyph_media_job_t *job)
+ {
+-    const char *b = p;
+-    for (const char *q = p; *q; q++) {
+-        if (*q == '/' && q[1])
+-            b = q + 1;
+-    }
+-    return b;
++    if (glyph_pixbuf_load_file(job->path,&job->frame)) return MEDIA_INVALID;
++    job->frame_ready = 1;
++    return MEDIA_OK;
+ }
+ 
+-static int img_area_h(void)
++static void clamp(void)
+ {
+-    int h = g_v.win_h - STATUS_H;
+-    return h > 0 ? h : g_v.win_h;
++    float dx = view.w-view.zoom*view.image->w;
++    float dy = view.h-view.zoom*view.image->h;
++    view.x = dx >= 0 ? dx/2 : fmaxf(dx,fminf(view.x,0));
++    view.y = dy >= 0 ? dy/2 : fmaxf(dy,fminf(view.y,0));
+ }
+ 
+-/* Scale that makes the whole image fit the image area, centered. */
+-static float fit_zoom(void)
++static void fit(void)
+ {
+-    if (!g_v.have_img || g_v.img.w <= 0 || g_v.img.h <= 0)
+-        return 1.0f;
+-    float zw = (float)g_v.win_w / (float)g_v.img.w;
+-    float zh = (float)img_area_h() / (float)g_v.img.h;
+-    float z = zw < zh ? zw : zh;
+-    if (z <= 0.0f) z = ZOOM_MIN;
+-    return z;
++    view.zoom = fminf((float)view.w/view.image->w,(float)view.h/view.image->h);
++    clamp();
+ }
+ 
+-/* Recompute ox,oy so the image is centered at the current zoom. */
+-static void center_view(void)
++static void zoom(float value,int x,int y)
+ {
+-    if (!g_v.have_img) return;
+-    float disp_w = g_v.img.w * g_v.zoom;
+-    float disp_h = g_v.img.h * g_v.zoom;
+-    g_v.ox = (disp_w - g_v.win_w) / (2.0f * g_v.zoom);
+-    g_v.oy = (disp_h - img_area_h()) / (2.0f * g_v.zoom);
++    float z = fmaxf(.01f,fminf(64,value));
++    view.x = x-(x-view.x)*z/view.zoom;
++    view.y = y-(y-view.y)*z/view.zoom;
++    view.zoom = z;
++    clamp();
+ }
+ 
+-static void set_fit(void)
++static int draw(surface_t *s,glyph_pixbuf_t *image,int reset)
+ {
+-    g_v.zoom = fit_zoom();
+-    center_view();
+-    g_v.fit = 1;
+-    g_v.dirty = 1;
++    view.w=s->w;
++    view.h=s->h;
++    view.image=image;
++    if (reset) { view.drag=0; fit(); }
++    int w=(int)(image->w*view.zoom+.5f), h=(int)(image->h*view.zoom+.5f);
++    if (view.zoom==1) draw_blit(s,view.x,view.y,image->px,image->w,image->h);
++    else draw_blit_scaled(s,view.x,view.y,w?w:1,h?h:1,image->px,image->w,image->h);
++    return (int)(view.zoom*100+.5f);
+ }
+ 
+-static void set_100(void)
++static void rotate(int clockwise)
+ {
+-    g_v.zoom = 1.0f;
+-    center_view();
+-    g_v.fit = 0;
+-    g_v.dirty = 1;
++    glyph_pixbuf_t *img=view.image;
++    int w=img->w, h=img->h;
++    uint32_t *pixels=malloc((size_t)w*h*sizeof(*pixels));
++    if (!pixels) return;
++    for (int y=0;y<h;y++) for (int x=0;x<w;x++)
++        pixels[clockwise ? x*h+h-1-y : (w-1-x)*h+y]=img->px[y*w+x];
++    free(img->px);
++    *img=(glyph_pixbuf_t){pixels,h,w};
++    fit();
++    dprintf(2,"[IMG] rotated %dx%d\n",h,w);
+ }
+ 
+-/* Clamp pan so the image can never be dragged entirely off-screen: keep
+- * at least a sliver visible on every edge. When the image is smaller than
+- * the area on an axis, lock it to the centered position on that axis. */
+-static void clamp_pan(void)
++/* One pass, so a listing never outlives a rename or Open. */
++static void sibling(const char *path,int direction)
+ {
+-    if (!g_v.have_img) return;
+-    int areah = img_area_h();
+-    float disp_w = g_v.img.w * g_v.zoom;
+-    float disp_h = g_v.img.h * g_v.zoom;
++    char dir[GLYPH_PATH], next[GLYPH_PATH]="", wrap[GLYPH_PATH]="";
++    strcpy(dir,path);
++    glyph_parent(dir);
++    DIR *d=opendir(dir);
++    if (!d) return;
++    struct dirent *e;
++    while ((e=readdir(d))) {
++        const char *name=e->d_name,*dot=strrchr(name,'.');
++        if (!dot || name[0]=='.' || strlen(name)>=GLYPH_PATH ||
++            (strcasecmp(dot,".png") && strcasecmp(dot,".jpg") &&
++             strcasecmp(dot,".jpeg") && strcasecmp(dot,".bmp"))) continue;
++        int order=strcmp(name,glyph_leaf(path));
++        if (!order) continue;
++        char *pick=(direction>0 ? order>0 : order<0) ? next : wrap;
++        if (!*pick || (direction>0 ? strcmp(name,pick)<0 : strcmp(name,pick)>0))
++            strcpy(pick,name);
++    }
++    closedir(d);
++    char full[GLYPH_PATH];
++    if (!glyph_path_join(full,dir,*next ? next : wrap)) glyph_media_open(full);
++}
+ 
+-    /* X axis */
+-    if (disp_w <= g_v.win_w) {
+-        g_v.ox = (disp_w - g_v.win_w) / (2.0f * g_v.zoom);
++static void input(const lumen_event_t *e,const char *path,lumen_window_t *win)
++{
++    if (e->type==LUMEN_EV_KEY && e->key.pressed) {
++        unsigned k=e->key.keycode;
++        switch (k) {
++        case 0xf4: case 8: case 127: sibling(path,-1); break;
++        case 0xf3: case ' ': sibling(path,1); break;
++        case 0xf1: case 0xf2: view.y += k==0xf1 ? 40 : -40; clamp(); break;
++        case 'r': case 'R': case 'l': case 'L': rotate(k=='r'); break;
++        case 'f': case 'F': case '0': fit(); break;
++        case '1': view.zoom=1; view.x=(view.w-view.image->w)/2; view.y=(view.h-view.image->h)/2; break;
++        case '=': case '+': case '-': zoom(view.zoom*(k=='-'?.8f:1.25f),view.w/2,view.h/2); break;
++        }
++    }
++    if (e->type!=LUMEN_EV_MOUSE) return;
++    int x=e->mouse.x, y=e->mouse.y;
++    if (e->mouse.evtype==LUMEN_MOUSE_WHEEL && y<view.h)
++        zoom(view.zoom*(e->mouse.scroll>0?1.25f:.8f),x,y);
++    if (e->mouse.evtype==LUMEN_MOUSE_DOWN && (e->mouse.buttons&1)) {
++        int lx=x*900/win->w;
++        view.drag=y<view.h ? 1 : (lx>=236 && lx<692 ? 2 : 0);
++        view.mx=x; view.my=y;
++    }
++    if (e->mouse.evtype==LUMEN_MOUSE_UP) view.drag=0;
++    if (e->mouse.evtype!=LUMEN_MOUSE_MOVE || !view.drag) return;
++    int dx=x-view.mx, dy=y-view.my;
++    if (view.drag==2) {
++        if (abs(dx)+abs(dy)>6) {
++            lumen_drag_start(win,LUMEN_DND_COPY,glyph_leaf(path),path);
++            view.drag=0;
++        }
+     } else {
+-        /* image rect TL on screen = -ox*zoom; keep it within bounds so the
+-         * rect overlaps the area by at least a margin. */
+-        float min_ox = 0.0f;                                  /* TL flush left */
+-        float max_ox = (disp_w - g_v.win_w) / g_v.zoom;       /* BR flush right */
+-        if (g_v.ox < min_ox) g_v.ox = min_ox;
+-        if (g_v.ox > max_ox) g_v.ox = max_ox;
+-    }
+-
+-    /* Y axis */
+-    if (disp_h <= areah) {
+-        g_v.oy = (disp_h - areah) / (2.0f * g_v.zoom);
+-    } else {
+-        float min_oy = 0.0f;
+-        float max_oy = (disp_h - areah) / g_v.zoom;
+-        if (g_v.oy < min_oy) g_v.oy = min_oy;
+-        if (g_v.oy > max_oy) g_v.oy = max_oy;
++        view.x+=dx; view.y+=dy;
++        view.mx=x; view.my=y;
++        clamp();
+     }
+ }
+ 
+-/* Zoom by `factor` keeping the image point under (cx,cy) fixed on screen.
+- * Screen→image: img = ox + scr/zoom (for the x axis; y analogous over the
+- * image area). After changing zoom we solve for the new ox,oy so the same
+- * image coordinate maps back to (cx,cy). */
+-static void zoom_about(float factor, int cx, int cy)
++static void menu(lumen_set_menu_t *m)
+ {
+-    if (!g_v.have_img) return;
+-    float old = g_v.zoom;
+-    float nz = old * factor;
+-    if (nz < ZOOM_MIN) nz = ZOOM_MIN;
+-    if (nz > ZOOM_MAX) nz = ZOOM_MAX;
+-    if (nz == old) return;
+-
+-    /* image coord currently under the cursor */
+-    float ix = g_v.ox + (float)cx / old;
+-    float iy = g_v.oy + (float)cy / old;
+-
+-    g_v.zoom = nz;
+-    g_v.ox = ix - (float)cx / nz;
+-    g_v.oy = iy - (float)cy / nz;
+-
+-    g_v.fit = 0;
+-    clamp_pan();
+-    g_v.dirty = 1;
++    int v=glyph_menu_add_col(m,"View");
++    glyph_menu_add_item(m,v,"Previous",0xf4);
++    glyph_menu_add_item(m,v,"Next",0xf3);
++    glyph_menu_add_item(m,v,"Fit   0",'0');
++    glyph_menu_add_item(m,v,"Actual size   1",'1');
++    glyph_menu_add_item(m,v,"Zoom in   +",'+');
++    glyph_menu_add_item(m,v,"Zoom out   −",'-');
++    glyph_menu_add_item(m,v,"Rotate right   R",'r');
++    glyph_menu_add_item(m,v,"Rotate left   L",'L');
+ }
+ 
+-static void zoom_center(float factor)
++int main(int argc,char **argv)
+ {
+-    zoom_about(factor, g_v.win_w / 2, img_area_h() / 2);
++    static const glyph_media_client_t client={
++        GLYPH_IMAGES,"Images","IMG","PNG, JPEG and BMP",900,600,decode,draw,input,menu
++    };
++    return glyph_media_run(&client,argc>1 ? argv[1] : NULL);
+ }
+-
+-/* ── Folder navigation ────────────────────────────────────────────────────
+- *
+- * On load we scan the image's directory for sibling images (sorted by name)
+- * so ←/→ (and Space) page through the folder like any viewer. The list is a
+- * growable array of strdup'd basenames; s_cur is the index of the shown file. */
+-
+-static char **s_files;
+-static int    s_nfiles, s_files_cap, s_cur = -1;
+-
+-static int is_image_name(const char *n)
+-{
+-    static const char *ext[] = { ".png", ".jpg", ".jpeg", ".bmp", ".gif",
+-                                 ".tga", NULL };
+-    const char *dot = strrchr(n, '.');
+-    if (!dot) return 0;
+-    for (int i = 0; ext[i]; i++)
+-        if (!strcasecmp(dot, ext[i])) return 1;
+-    return 0;
+-}
+-
+-static int cmp_name(const void *a, const void *b)
+-{
+-    return strcmp(*(const char *const *)a, *(const char *const *)b);
+-}
+-
+-/* Copy g_v.path's directory into `out` ("" means the cwd). */
+-static void dir_of_current(char *out, int n)
+-{
+-    snprintf(out, n, "%s", g_v.path);
+-    char *slash = strrchr(out, '/');
+-    if (slash) *slash = '\0';
+-    else out[0] = '\0';
+-}
+-
+-static void scan_dir(void)
+-{
+-    char dir[256];
+-    dir_of_current(dir, sizeof(dir));
+-    DIR *d = opendir(dir[0] ? dir : ".");
+-    if (!d) return;
+-    struct dirent *e;
+-    while ((e = readdir(d))) {
+-        if (!is_image_name(e->d_name)) continue;
+-        if (s_nfiles == s_files_cap) {
+-            int cap = s_files_cap ? s_files_cap * 2 : 32;
+-            char **g = realloc(s_files, (size_t)cap * sizeof(char *));
+-            if (!g) break;
+-            s_files = g; s_files_cap = cap;
+-        }
+-        s_files[s_nfiles++] = strdup(e->d_name);
+-    }
+-    closedir(d);
+-    qsort(s_files, s_nfiles, sizeof(char *), cmp_name);
+-    for (int i = 0; i < s_nfiles; i++)
+-        if (!strcmp(s_files[i], g_v.base)) { s_cur = i; break; }
+-}
+-
+-/* Load the folder image at index i (wrapping), replacing the current one. */
+-static void load_index(int i)
+-{
+-    if (s_nfiles <= 0) return;
+-    i = ((i % s_nfiles) + s_nfiles) % s_nfiles;
+-
+-    char dir[256], newpath[256];
+-    dir_of_current(dir, sizeof(dir));
+-    if (dir[0]) snprintf(newpath, sizeof(newpath), "%s/%s", dir, s_files[i]);
+-    else        snprintf(newpath, sizeof(newpath), "%s", s_files[i]);
+-
+-    glyph_pixbuf_t nimg;
+-    int rc = glyph_pixbuf_load_file(newpath, &nimg);
+-    if (rc != 0 || !nimg.px || nimg.w <= 0 || nimg.h <= 0) {
+-        dprintf(2, "[IMG] load failed: %s (%d)\n", newpath, rc);
+-        return;                          /* keep showing the current image */
+-    }
+-    glyph_pixbuf_free(&g_v.img);
+-    g_v.img = nimg;
+-    g_v.have_img = 1;
+-    g_v.load_errno = 0;
+-    snprintf(g_v.path, sizeof(g_v.path), "%s", newpath);
+-    g_v.base = path_basename(g_v.path);
+-    s_cur = i;
+-    set_fit();
+-}
+-
+-static void next_img(void) { if (s_nfiles > 1 && s_cur >= 0) load_index(s_cur + 1); }
+-static void prev_img(void) { if (s_nfiles > 1 && s_cur >= 0) load_index(s_cur - 1); }
+-
+-/* Rotate the pixel buffer 90°. glyph_pixbuf_free is plain free(px), so a
+- * malloc'd replacement buffer is safe to swap in. */
+-static void rotate(int cw)
+-{
+-    if (!g_v.have_img) return;
+-    int w = g_v.img.w, h = g_v.img.h;
+-    uint32_t *src = g_v.img.px;
+-    uint32_t *dst = malloc((size_t)w * h * 4);
+-    if (!dst) return;
+-    for (int y = 0; y < h; y++)
+-        for (int x = 0; x < w; x++)
+-            dst[cw ? (x * h + (h - 1 - y))       /* CW:  (x,y) → (h-1-y, x) */
+-                   : ((w - 1 - x) * h + y)]      /* CCW: (x,y) → (y, w-1-x) */
+-                = src[y * w + x];
+-    free(src);
+-    g_v.img.px = dst;
+-    g_v.img.w = h;
+-    g_v.img.h = w;                                /* new dims are transposed */
+-    set_fit();
+-}
+-
+-/* ── Rendering ────────────────────────────────────────────────────────── */
+-
+-static void draw_centered_msg(const char *msg, uint32_t color)
+-{
+-    int tw = glyph_text_width(msg);
+-    int th = glyph_text_height();
+-    draw_text_ui(&g_v.surf, (g_v.win_w - tw) / 2,
+-                 (g_v.win_h - th) / 2, msg, color);
+-}
+-
+-static void render(void)
+-{
+-    if (!g_v.dirty) return;
+-    g_v.dirty = 0;
+-    surface_t *s = &g_v.surf;
+-
+-    draw_fill_rect(s, 0, 0, g_v.win_w, g_v.win_h, BG_COLOR);
+-
+-    if (!g_v.have_img) {
+-        char msg[300];
+-        if (g_v.path[0])
+-            snprintf(msg, sizeof(msg), "Cannot open %s", g_v.base);
+-        else
+-            snprintf(msg, sizeof(msg), "No image — press Esc to quit");
+-        draw_centered_msg(msg, glyph_glass_muted());
+-        if (g_v.lwin) lumen_window_present(g_v.lwin);
+-        return;
+-    }
+-
+-    /* Image rect on screen. Top-left = -ox*zoom (may be negative when the
+-     * image overflows the area). draw_blit_scaled samples the source, so we
+-     * can hand it the full image scaled to disp_w x disp_h. */
+-    int disp_w = (int)(g_v.img.w * g_v.zoom + 0.5f);
+-    int disp_h = (int)(g_v.img.h * g_v.zoom + 0.5f);
+-    if (disp_w < 1) disp_w = 1;
+-    if (disp_h < 1) disp_h = 1;
+-    int dx = (int)(-g_v.ox * g_v.zoom + 0.5f);
+-    int dy = (int)(-g_v.oy * g_v.zoom + 0.5f);
+-
+-    if (disp_w == g_v.img.w && disp_h == g_v.img.h)
+-        draw_blit(s, dx, dy, g_v.img.px, g_v.img.w, g_v.img.h);
+-    else
+-        draw_blit_scaled(s, dx, dy, disp_w, disp_h,
+-                         g_v.img.px, g_v.img.w, g_v.img.h);
+-
+-    /* Status / drag chip along the bottom. */
+-    int sy = g_v.win_h - STATUS_H;
+-    draw_fill_rect(s, 0, sy, g_v.win_w, STATUS_H, glyph_glass(C_BAR, GLYPH_GLASS_TITLE));
+-    char st[320];
+-    int zpct = (int)(g_v.zoom * 100.0f + 0.5f);
+-    if (s_nfiles > 1 && s_cur >= 0)
+-        snprintf(st, sizeof(st), "%s   %dx%d   %d%%   [%d/%d]",
+-                 g_v.base, g_v.img.w, g_v.img.h, zpct, s_cur + 1, s_nfiles);
+-    else
+-        snprintf(st, sizeof(st), "%s   %dx%d   %d%%",
+-                 g_v.base, g_v.img.w, g_v.img.h, zpct);
+-    draw_text_ui(s, 8, sy + (STATUS_H - glyph_text_height()) / 2, st, glyph_glass_muted());
+-
+-    if (g_v.lwin) lumen_window_present(g_v.lwin);
+-}
+-
+-/* ── Geometry queries ─────────────────────────────────────────────────── */
+-
+-static int in_status_chip(int x, int y)
+-{
+-    /* The whole bottom status strip is the drag affordance. */
+-    return y >= g_v.win_h - STATUS_H && y < g_v.win_h &&
+-           x >= 0 && x < g_v.win_w;
+-}
+-
+-/* ── Input ────────────────────────────────────────────────────────────── */
+-
+-static void nudge(float dx, float dy)
+-{
+-    if (!g_v.have_img) return;
+-    g_v.ox += dx;
+-    g_v.oy += dy;
+-    g_v.fit = 0;
+-    clamp_pan();
+-    g_v.dirty = 1;
+-}
+-
+-static void feed_key(char k)
+-{
+-    switch (k) {
+-    case '+': case '=': zoom_center(ZOOM_STEP);       break;
+-    case '-':           zoom_center(1.0f / ZOOM_STEP); break;
+-    case 'f': case 'F': case '0': set_fit();           break;
+-    case '1':           set_100();                     break;
+-    case KEY_LEFT:      prev_img();                    break;
+-    case KEY_RIGHT: case ' ': next_img();              break;
+-    case '\b': case 0x7f:     prev_img();              break;   /* Backspace */
+-    case 'r':           rotate(1);                     break;   /* CW  */
+-    case 'R': case 'l': case 'L': rotate(0);           break;   /* CCW */
+-    case KEY_UP:        nudge(0, -40.0f / g_v.zoom);   break;
+-    case KEY_DOWN:      nudge(0,  40.0f / g_v.zoom);   break;
+-    default: break;
+-    }
+-}
+-
+-static void on_mouse(const lumen_event_t *ev)
+-{
+-    int x = ev->mouse.x, y = ev->mouse.y;
+-
+-    if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
+-        float f = ev->mouse.scroll > 0 ? ZOOM_STEP : 1.0f / ZOOM_STEP;
+-        zoom_about(f, x, y);
+-        return;
+-    }
+-
+-    if (ev->mouse.evtype == LUMEN_MOUSE_DOWN && (ev->mouse.buttons & 1)) {
+-        if (in_status_chip(x, y) && g_v.have_img) {
+-            /* Begin a potential drag-out from the status chip. */
+-            g_v.chip_press = 1;
+-            g_v.chip_dragged = 0;
+-            g_v.press_x = x; g_v.press_y = y;
+-        } else if (g_v.have_img) {
+-            /* Begin a pan over the image area. */
+-            g_v.panning = 1;
+-            g_v.press_x = x; g_v.press_y = y;
+-            g_v.press_ox = g_v.ox; g_v.press_oy = g_v.oy;
+-        }
+-        return;
+-    }
+-
+-    if (ev->mouse.evtype == LUMEN_MOUSE_MOVE) {
+-        if (g_v.chip_press && !g_v.chip_dragged) {
+-            if (abs(x - g_v.press_x) + abs(y - g_v.press_y) > DRAG_SLOP) {
+-                /* Hand the gesture to the compositor as a file drag-out. */
+-                lumen_drag_start(g_v.lwin, LUMEN_DND_COPY, g_v.base, g_v.path);
+-                dprintf(2, "[IMG] drag_start path=%s\n", g_v.path);
+-                g_v.chip_dragged = 1;
+-            }
+-            return;
+-        }
+-        if (g_v.panning) {
+-            /* Convert the on-screen drag delta back to image-space offset.
+-             * Dragging right should move the image right → ox decreases. */
+-            g_v.ox = g_v.press_ox - (float)(x - g_v.press_x) / g_v.zoom;
+-            g_v.oy = g_v.press_oy - (float)(y - g_v.press_y) / g_v.zoom;
+-            g_v.fit = 0;
+-            clamp_pan();
+-            g_v.dirty = 1;
+-        }
+-        return;
+-    }
+-
+-    if (ev->mouse.evtype == LUMEN_MOUSE_UP) {
+-        g_v.panning = 0;
+-        g_v.chip_press = 0;
+-        g_v.chip_dragged = 0;
+-        return;
+-    }
+-}
+-
+-/* ── Top-bar app menu ─────────────────────────────────────────────────── */
+-
+-enum {
+-    CMD_NEXT = 1, CMD_PREV,
+-    CMD_ROT_CW, CMD_ROT_CCW,
+-    CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_FIT, CMD_100,
+-    CMD_CLOSE,
+-};
+-
+-static void publish_menu(void)
+-{
+-    lumen_set_menu_t m;
+-    glyph_menu_reset(&m, g_v.lwin->id);
+-
+-    int v = glyph_menu_add_col(&m, "View");
+-    glyph_menu_add_item(&m, v, "Next", CMD_NEXT);
+-    glyph_menu_add_item(&m, v, "Previous", CMD_PREV);
+-    glyph_menu_add_sep(&m, v);
+-    glyph_menu_add_item(&m, v, "Rotate CW", CMD_ROT_CW);
+-    glyph_menu_add_item(&m, v, "Rotate CCW", CMD_ROT_CCW);
+-    glyph_menu_add_sep(&m, v);
+-    glyph_menu_add_item(&m, v, "Zoom In", CMD_ZOOM_IN);
+-    glyph_menu_add_item(&m, v, "Zoom Out", CMD_ZOOM_OUT);
+-    glyph_menu_add_item(&m, v, "Fit", CMD_FIT);
+-    glyph_menu_add_item(&m, v, "100%", CMD_100);
+-
+-    int f = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, f, "Close", CMD_CLOSE);
+-
+-    lumen_window_set_menu(g_v.lwin, &m);
+-}
+-
+-static void menu_invoke(uint32_t cmd)
+-{
+-    switch (cmd) {
+-    case CMD_NEXT:     next_img();                    break;
+-    case CMD_PREV:     prev_img();                    break;
+-    case CMD_ROT_CW:   rotate(1);                     break;
+-    case CMD_ROT_CCW:  rotate(0);                     break;
+-    case CMD_ZOOM_IN:  zoom_center(ZOOM_STEP);        break;
+-    case CMD_ZOOM_OUT: zoom_center(1.0f / ZOOM_STEP); break;
+-    case CMD_FIT:      set_fit();                     break;
+-    case CMD_100:      set_100();                     break;
+-    case CMD_CLOSE:    g_v.done = 1;                  break;
+-    default: break;
+-    }
+-}
+-
+-/* ── Main ─────────────────────────────────────────────────────────────── */
+-
+-int main(int argc, char **argv)
+-{
+-    /* Connect (retry only on ECONNREFUSED, like calculator). */
+-    g_v.lfd = lumen_connect_retry();
+-    if (g_v.lfd < 0) {
+-        dprintf(2, "[IMG] connect failed (%d)\n", g_v.lfd);
+-        return 1;
+-    }
+-
+-    /* Window size: default ~900x650 clamped to ~3/4 of the framebuffer. */
+-    g_v.win_w = DEF_WIN_W;
+-    g_v.win_h = DEF_WIN_H;
+-    {
+-        const char *fw = getenv("LUMEN_FB_W");
+-        const char *fh = getenv("LUMEN_FB_H");
+-        int fbw = fw ? atoi(fw) : 0;
+-        int fbh = fh ? atoi(fh) : 0;
+-        if (fbw > 0 && g_v.win_w > fbw * 3 / 4) g_v.win_w = fbw * 3 / 4;
+-        if (fbh > 0 && g_v.win_h > fbh * 3 / 4) g_v.win_h = fbh * 3 / 4;
+-        if (g_v.win_w < MIN_WIN_W) g_v.win_w = MIN_WIN_W;
+-        if (g_v.win_h < MIN_WIN_H) g_v.win_h = MIN_WIN_H;
+-    }
+-
+-    g_v.lwin = lumen_window_create_ex(g_v.lfd, "Images", g_v.win_w, g_v.win_h, LUMEN_WIN_FLAG_GLASS);
+-    if (!g_v.lwin) {
+-        dprintf(2, "[IMG] window create failed\n");
+-        close(g_v.lfd);
+-        return 1;
+-    }
+-    g_v.win_w = g_v.lwin->w;
+-    g_v.win_h = g_v.lwin->h;
+-    g_v.surf = (surface_t){
+-        .buf = (uint32_t *)g_v.lwin->backbuf,
+-        .w = g_v.win_w, .h = g_v.win_h, .pitch = g_v.lwin->stride,
+-    };
+-
+-    font_init();
+-
+-    struct sigaction sa;
+-    memset(&sa, 0, sizeof(sa));
+-    sa.sa_handler = sigterm_handler;
+-    sigaction(SIGTERM, &sa, NULL);
+-
+-    /* Load the image (if a path was given). */
+-    if (argc > 1 && argv[1] && argv[1][0]) {
+-        snprintf(g_v.path, sizeof(g_v.path), "%s", argv[1]);
+-        g_v.base = path_basename(g_v.path);
+-        int rc = glyph_pixbuf_load_file(g_v.path, &g_v.img);
+-        if (rc == 0 && g_v.img.px && g_v.img.w > 0 && g_v.img.h > 0) {
+-            g_v.have_img = 1;
+-            scan_dir();     /* index the folder so ←/→ page through it */
+-        } else {
+-            g_v.load_errno = rc;
+-            dprintf(2, "[IMG] load failed: %s (%d)\n", g_v.path, rc);
+-        }
+-    } else {
+-        g_v.base = "";
+-    }
+-
+-    if (g_v.have_img)
+-        set_fit();
+-
+-    publish_menu();
+-
+-    g_v.dirty = 1;
+-    render();
+-
+-    /* EXACT prefix below is an E2E hook — do not change "[IMG] connected". */
+-    dprintf(2, "[IMG] connected %dx%d file=%s\n",
+-            g_v.win_w, g_v.win_h, g_v.path[0] ? g_v.path : "(none)");
+-
+-    while (!s_term && !g_v.done) {
+-        lumen_event_t ev;
+-        int r = lumen_wait_event(g_v.lfd, &ev, 100);
+-        if (r < 0) break;
+-
+-        if (r == 1) {
+-            if (ev.type == LUMEN_EV_THEME) {
+-                glyph_theme_load();
+-                g_v.dirty = 1;
+-            }
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+-            if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+-                char k = (char)ev.key.keycode;
+-                if (k == KEY_ESC) break;
+-                feed_key(k);
+-            }
+-            if (ev.type == LUMEN_EV_MOUSE)
+-                on_mouse(&ev);
+-            if (ev.type == LUMEN_EV_MENU_INVOKE)
+-                menu_invoke(ev.menu.command);
+-        }
+-        render();
+-    }
+-
+-    glyph_pixbuf_free(&g_v.img);
+-    lumen_window_destroy(g_v.lwin);
+-    close(g_v.lfd);
+-    dprintf(2, "[IMG] exit\n");
+-    return 0;
+-}
+diff --git a/lumen-minesweeper/README.md b/lumen-minesweeper/README.md
+--- a/lumen-minesweeper/README.md
++++ b/lumen-minesweeper/README.md
+@@ -29,7 +29,7 @@
+ 
+ Grounded in `src/main.c`:
+ 
+-- Opens a fixed **352x412** window titled "Minesweeper" via
++- Opens a fixed **352x438** window titled "Minesweeper" via
+   `lumen_window_create` (`WIN_W`/`WIN_H` = a `9x9` grid of `36`px cells plus a
+   `60`px header and `14`px margins) and draws the board and header into the
+   shared surface.
+@@ -54,9 +54,9 @@
+   the grid reads "You win!" or "Game Over".
+ - **Restart** by clicking the smiley face (`hit_face`) or pressing `R`/`r`
+   (`new_game`); Esc or the window close request quits.
+-- Rendering is classic-Minesweeper styling drawn with glyph primitives —
+-  bevelled covered tiles (`bevel`), per-number colours (`s_num_color`, blue
+-  through grey for 1..8), hand-drawn mine and flag glyphs, and two header
++- The arrow keys move the outlined cell, Enter or Space reveals, and F
++  toggles a flag. Rendering uses theme-aware tiles and number colours,
++  hand-drawn mine and flag glyphs, and two header
+   counters (mines-remaining and revealed-cell progress). Text uses the TTF font
+   when available and falls back to the bitmap font (`text_sz`/`text_w`).
+ 
+diff --git a/lumen-minesweeper/src/main.c b/lumen-minesweeper/src/main.c
+--- a/lumen-minesweeper/src/main.c
++++ b/lumen-minesweeper/src/main.c
+@@ -39,7 +39,7 @@
+ #define GRID_W  (COLS * CELL)
+ #define GRID_H  (ROWS * CELL)
+ #define WIN_W   (GRID_W + 2 * MARGIN)               /* 9*36 + 28 = 352    */
+-#define WIN_H   (HDR_H + GRID_H + 2 * MARGIN)       /* 60 + 324 + 28 = 412 */
++#define WIN_H   (HDR_H + GRID_H + 2 * MARGIN + 26)
+ #define GRID_X  MARGIN
+ #define GRID_Y  (HDR_H + MARGIN)
+ #define CELL_X(c) (GRID_X + (c) * CELL)
+@@ -53,22 +53,16 @@
+ #define KEY_ESC '\x1b'
+ 
+ /* ── Colours (XRGB) ──────────────────────────────────────────────────── */
+-#define C_BG       0x00C0C0C0   /* classic minesweeper grey            */
+-#define C_HDR      0x00BEBEBE
+-#define C_COVERED  0x00BDBDBD
+-#define C_COV_HI   0x00FFFFFF    /* covered bevel highlight (top/left)  */
+-#define C_COV_LO   0x00808080    /* covered bevel shadow (bottom/right) */
+-#define C_OPEN     0x00D8D8D8    /* revealed cell face                  */
+-#define C_GRID     0x00909090
++#define C_BG       THEME_SURFACE
++#define C_HDR      THEME_SURFACE_2
++#define C_COVERED  (glyph_theme_light()?0xc9d4f6:0x45557b)
++#define C_OPEN     (glyph_theme_light()?0xeff2fc:0x181d2d)
+ #define C_FACE_BG  0x00FFD83D    /* smiley yellow                       */
+ #define C_FACE_LN  0x00202020
+ #define C_MINE     0x00000000
+ #define C_MINE_BG  0x00FF4040    /* the mine you stepped on             */
+-#define C_FLAG     0x00D81212
+-#define C_FLAGPOLE 0x00202020
+-#define C_TEXT     0x00202020
+-#define C_PANEL    0x00303030    /* mine/flag counter LCD background    */
+-#define C_LCD      0x00FF3030
++#define C_FLAG     (glyph_theme_light()?0xb8234c:0xffa6b9)
++#define C_FLAGPOLE THEME_TEXT
+ 
+ /* Classic per-number colours, indexed 1..8. */
+ static const uint32_t s_num_color[9] = {
+@@ -96,6 +90,7 @@
+     surface_t       surf;
+     int             fb_w, fb_h;
+     int             dirty, done;
++    int             row, col;
+ 
+     uint8_t cell[ROWS][COLS];   /* F_* bitmask                          */
+     uint8_t adj[ROWS][COLS];    /* adjacent mine count                  */
+@@ -183,6 +178,8 @@
+     g.flags = 0;
+     g.over = 0;
+     g.won = 0;
++    g.row=ROWS/2;
++    g.col=COLS/2;
+     g.dirty = 1;
+ }
+ 
+@@ -283,18 +280,6 @@
+ }
+ 
+ /* ── Rendering ───────────────────────────────────────────────────────── */
+-
+-/* A raised 3D bevel like the classic covered tile. */
+-static void bevel(int x, int y, int w, int h, uint32_t face,
+-                  uint32_t hi, uint32_t lo)
+-{
+-    surface_t *s = &g.surf;
+-    draw_fill_rect(s, x, y, w, h, face);
+-    draw_fill_rect(s, x, y, w, 2, hi);          /* top    */
+-    draw_fill_rect(s, x, y, 2, h, hi);          /* left   */
+-    draw_fill_rect(s, x, y + h - 2, w, 2, lo);  /* bottom */
+-    draw_fill_rect(s, x + w - 2, y, 2, h, lo);  /* right  */
+-}
+ 
+ /* Draw a small mine glyph centered in a cell rect. */
+ static void draw_mine(int x, int y)
+@@ -316,7 +301,7 @@
+ static void draw_flag(int x, int y)
+ {
+     surface_t *s = &g.surf;
+-    int px = x + CELL / 2 - 5;        /* pole left edge */
++    int px = x + CELL / 2 + 4;
+     int top = y + 7;
+     int bot = y + CELL - 8;
+     draw_fill_rect(s, px, top, 2, bot - top, C_FLAGPOLE);          /* pole */
+@@ -374,19 +359,12 @@
+     }
+ }
+ 
+-/* 7-seg-style 3-digit counter (just a coloured box with the number). */
+-static void draw_counter(int x, int val, uint32_t numcolor)
+-{
+-    surface_t *s = &g.surf;
+-    int w = 52, h = 30, y = (HDR_H - h) / 2;
+-    if (val < 0) val = 0;
+-    if (val > 999) val = 999;
+-    draw_fill_rect(s, x, y, w, h, C_PANEL);
+-    draw_rect(s, x, y, w, h, 0x00101010);
+-    char buf[8];
+-    snprintf(buf, sizeof(buf), "%03d", val);
+-    int tw = text_w(20, buf);
+-    text_sz(20, x + (w - tw) / 2, y + (h - 20) / 2, buf, numcolor);
++static void draw_counter(int x, int val, const char *label)
++{
++    char buf[16];
++    snprintf(buf,sizeof(buf),"%d",val);
++    text_sz(14,x,7,label,glyph_glass_muted());
++    text_sz(22,x,26,buf,THEME_TEXT);
+ }
+ 
+ static void render(void)
+@@ -400,11 +378,11 @@
+     draw_fill_rect(s, 0, 0, g.fb_w, HDR_H, glyph_glass(C_HDR, GLYPH_GLASS_TITLE));
+ 
+     /* Mines-remaining (mines − flags) on the left, restart face center. */
+-    draw_counter(MARGIN, MINES - g.flags, C_LCD);
++    draw_counter(MARGIN, MINES - g.flags, "Mines left");
+     draw_face();
+ 
+     /* Revealed-safe-cells progress on the right. */
+-    draw_counter(WIN_W - MARGIN - 52, g.revealed_count, 0x0030FF60);
++    draw_counter(WIN_W - MARGIN - 76, g.revealed_count, "Revealed");
+ 
+     /* Grid. */
+     for (int r = 0; r < ROWS; r++) {
+@@ -414,22 +392,26 @@
+ 
+             if (cv & F_REVEALED) {
+                 uint32_t face = (cv & F_BOOM) ? C_MINE_BG : C_OPEN;
+-                draw_fill_rect(s, x, y, CELL, CELL, face);
+-                draw_rect(s, x, y, CELL, CELL, C_GRID);
++                draw_rounded_rect(s,x+1,y+1,CELL-2,CELL-2,6,face);
+                 if (cv & F_MINE) {
+                     draw_mine(x, y);
+                 } else if (g.adj[r][c] > 0) {
+                     char buf[2] = { (char)('0' + g.adj[r][c]), 0 };
+                     int tw = text_w(22, buf);
++                    static const uint32_t dark[]={0,0x96befd,0x90e4c0,0xff9eaa,0xc9afff,
++                                                  0xffac79,0x72e1fb,0xf5f6fe,0xf5dd99};
+                     text_sz(22, x + (CELL - tw) / 2, y + (CELL - 22) / 2,
+-                            buf, s_num_color[g.adj[r][c]]);
++                            buf, (glyph_theme_light()?s_num_color:dark)[g.adj[r][c]]);
+                 }
+             } else {
+-                bevel(x, y, CELL, CELL, C_COVERED, C_COV_HI, C_COV_LO);
++                draw_rounded_rect(s,x+2,y+2,CELL-4,CELL-4,7,C_COVERED);
+                 if (cv & F_FLAGGED) draw_flag(x, y);
+             }
+         }
+     }
++
++    draw_rounded_outline(s,CELL_X(g.col),CELL_Y(g.row),CELL,CELL,8,2,THEME_ACCENT);
++    text_sz(14,MARGIN,GRID_Y+GRID_H+10,"Enter to reveal   ·   F to flag   ·   R to reset",glyph_glass_muted());
+ 
+     /* Win / lose overlay banner across the grid. */
+     if (g.over || g.won) {
+@@ -519,6 +501,16 @@
+                 char k = (char)ev.key.keycode;
+                 if (k == KEY_ESC) break;
+                 if (k == 'r' || k == 'R') { new_game(); }
++                if ((unsigned char)k==0xf1 && g.row>0) g.row--;
++                if ((unsigned char)k==0xf2 && g.row+1<ROWS) g.row++;
++                if ((unsigned char)k==0xf3 && g.col+1<COLS) g.col++;
++                if ((unsigned char)k==0xf4 && g.col>0) g.col--;
++                if (k=='f' || k=='F') toggle_flag(g.row,g.col);
++                if (k==' ' || k=='\r' || k=='\n') {
++                    reveal_cell(g.row,g.col);
++                    dprintf(2,"[minesweeper] revealed=%d\n",g.revealed_count);
++                }
++                g.dirty=1;
+             }
+ 
+             if (ev.type == LUMEN_EV_MOUSE &&
+@@ -529,6 +521,7 @@
+                 } else {
+                     int rr, cc;
+                     if (hit_cell(cx, cy, &rr, &cc)) {
++                        g.row=rr; g.col=cc; g.dirty=1;
+                         if (ev.mouse.buttons & 2)      toggle_flag(rr, cc);
+                         else if (ev.mouse.buttons & 1) reveal_cell(rr, cc);
+                     }
+diff --git a/lumen-snake/README.md b/lumen-snake/README.md
+--- a/lumen-snake/README.md
++++ b/lumen-snake/README.md
+@@ -28,16 +28,15 @@
+ 
+ Grounded in `src/main.c`:
+ 
+-- Opens a fixed **480x520** window titled "Snake" via `lumen_window_create` and
+-  draws a centered **20x20** grid (`GRID`) of **22px** cells (`CELL`) into the
++- Opens an adaptive **480x548** window titled "Snake" and
++  draws a centered **20x20** grid (`GRID`) of square cells (`CELL`) into the
+   shared surface, with a header showing the title and live `Score` / `Best`.
+ - Pure userspace, **integer-only** logic (no floating point — the Aegis FPU is
+   noted as fragile). The snake is a flat `cell_t snake[GRID*GRID]` array with
+   `snake[0]` the head; `step()` advances it one cell per tick by shifting the
+   body back and writing a new head.
+-- A **timeout-driven tick loop**: `lumen_wait_event` is called with the tick as
+-  its timeout, so a timeout (`r == 0`) advances the game one `step()` while a
+-  real event (`r == 1`) feeds input without stepping. Pace starts at
++- A monotonic deadline advances play even during continuous input. Start
++  with an arrow or Space. Space or P pauses; focus loss also pauses. Pace starts at
+   `TICK_START` (150ms) and shaves `TICK_STEP` (4ms) per food down to `TICK_MIN`
+   (70ms), so the snake speeds up as the score climbs.
+ - **One input dispatch** (`feed_key`): arrow keys (the synthetic `KEY_UP/DOWN/
+@@ -71,7 +70,7 @@
+ snake is intentionally small: a single, self-contained game. It is complete for
+ what it is — board, tail, food, scoring, pause/restart, and a speed ramp — and
+ honest about its scope rather than feature-padded. There is no persisted high
+-score (`Best` lives only for the session) and no menu beyond the in-window hint.
++score (`Best` lives only for the session).
+ 
+ ## Building
+ 
+diff --git a/lumen-snake/src/main.c b/lumen-snake/src/main.c
+--- a/lumen-snake/src/main.c
++++ b/lumen-snake/src/main.c
+@@ -24,15 +24,15 @@
+ 
+ /* ── Layout ───────────────────────────────────────────────────────────── */
+ #define WIN_W   480
+-#define WIN_H   520
++#define WIN_H   548
+ #define MARGIN  16
+ #define HDR_H   56
+ #define GRID    20                                  /* GRID x GRID cells */
+-#define BOARD_W (WIN_W - 2 * MARGIN)                /* 448 */
+-#define CELL    (BOARD_W / GRID)                    /* 22  */
+-#define BOARD_PX (CELL * GRID)                      /* 440 */
+-#define BOARD_X ((WIN_W - BOARD_PX) / 2)            /* 20  */
+-#define BOARD_Y (HDR_H + MARGIN)                    /* 72  */
++#define CELL    (((g.fb_h - BOARD_Y - 36 < g.fb_w - 2*MARGIN) ? \
++                  g.fb_h - BOARD_Y - 36 : g.fb_w - 2*MARGIN) / GRID)
++#define BOARD_PX (CELL * GRID)
++#define BOARD_X ((g.fb_w - BOARD_PX) / 2)
++#define BOARD_Y (HDR_H + MARGIN)
+ #define CELL_X(c) (BOARD_X + (c) * CELL)
+ #define CELL_Y(r) (BOARD_Y + (r) * CELL)
+ 
+@@ -49,14 +49,13 @@
+ #define KEY_ESC   '\x1b'
+ 
+ /* ── Colors (XRGB) ────────────────────────────────────────────────────── */
+-#define C_BG      0x00141821   /* window background (dark slate) */
+-#define C_BOARD   0x001D2430   /* play field */
+-#define C_GRID    0x00222C3A   /* subtle grid checker */
+-#define C_SNAKE   0x0046D17A   /* body green */
+-#define C_HEAD    0x006FE89C   /* brighter head */
+-#define C_FOOD    0x00E5533B   /* food red */
+-#define C_TEXT    0x00E8E8F0
+-#define C_DIM     0x008A93A6
++#define C_BG      THEME_SURFACE
++#define C_BOARD   0x101a2a
++#define C_GRID    0x162338
++#define C_SNAKE   0x43c5a0
++#define C_HEAD    0xb2ffe2
++#define C_FOOD    0xff795c
++#define C_DIM     glyph_glass_muted()
+ #define C_GOLD    0x00FEBC2E
+ #define C_OVERLAY 0x000B0E14
+ 
+@@ -82,6 +81,7 @@
+     long   best;
+     int    over;
+     int    paused;
++    int    ready;
+     int    tick_ms;
+ } game_t;
+ 
+@@ -153,7 +153,8 @@
+     g.next_dir = DIR_RIGHT;
+     g.score = 0;
+     g.over = 0;
+-    g.paused = 0;
++    g.ready = 1;
++    g.paused = 1;
+     g.tick_ms = TICK_START;
+     place_food();
+ }
+@@ -169,6 +170,7 @@
+ 
+ static void set_dir(int d)
+ {
++    if (g.ready) { g.ready=g.paused=0; g.dirty=1; }
+     if (g.over || g.paused) return;
+     if (opposite(g.dir, d)) return;   /* no suicide reversal */
+     g.next_dir = d;
+@@ -229,7 +231,7 @@
+     int mw = text_w(34, msg);
+     text_sz(34, BOARD_X + (BOARD_PX - mw) / 2, BOARD_Y + BOARD_PX / 2 - 36, msg, C_GOLD);
+     int sw = text_w(16, sub);
+-    text_sz(16, BOARD_X + (BOARD_PX - sw) / 2, BOARD_Y + BOARD_PX / 2 + 8, sub, C_TEXT);
++    text_sz(16, BOARD_X + (BOARD_PX - sw) / 2, BOARD_Y + BOARD_PX / 2 + 8, sub, 0xffffff);
+ }
+ 
+ static void render(void)
+@@ -242,15 +244,15 @@
+     draw_fill_rect(s, 0, 0, g.fb_w, g.fb_h, glyph_glass(C_BG, GLYPH_GLASS_BODY));
+ 
+     /* Header: title + score / best. */
+-    text_sz(30, MARGIN, 12, "Snake", C_SNAKE);
++    text_sz(30, MARGIN, 12, "Snake", glyph_theme_light()?0x097555:C_SNAKE);
+ 
+     char buf[48];
+     snprintf(buf, sizeof(buf), "Score %ld", g.score);
+     int sw = text_w(18, buf);
+-    text_sz(18, WIN_W - MARGIN - sw, 12, buf, C_TEXT);
++    text_sz(18, g.fb_w - MARGIN - sw, 12, buf, THEME_TEXT);
+     snprintf(buf, sizeof(buf), "Best %ld", g.best);
+     int bw = text_w(13, buf);
+-    text_sz(13, WIN_W - MARGIN - bw, 36, buf, C_DIM);
++    text_sz(13, g.fb_w - MARGIN - bw, 36, buf, C_DIM);
+ 
+     /* Board background + faint checkerboard for depth. */
+     draw_rounded_rect(s, BOARD_X - 2, BOARD_Y - 2, BOARD_PX + 4, BOARD_PX + 4, 6, C_BOARD);
+@@ -271,15 +273,17 @@
+     }
+ 
+     /* Footer hint. */
+-    const char *hint = "Arrows / WASD: move  \xb7  P: pause  \xb7  R: restart";
++    const char *hint = "Arrows or WASD to move   ·   P to pause   ·   R to reset";
+     int hw = text_w(13, hint);
+     text_sz(13, BOARD_X + (BOARD_PX - hw) / 2, BOARD_Y + BOARD_PX + 10, hint, C_DIM);
+ 
+     if (g.over) {
+-        snprintf(buf, sizeof(buf), "Score %ld  \xb7  press R to restart", g.score);
+-        draw_overlay_text("Game Over", buf);
++        snprintf(buf, sizeof(buf), "Score %ld  ·  Press R to restart", g.score);
++        draw_overlay_text(g.len==GRID*GRID?"Board complete":"Game over", buf);
++    } else if (g.ready) {
++        draw_overlay_text("Ready?", "Press an arrow or Space to start");
+     } else if (g.paused) {
+-        draw_overlay_text("Paused", "press P to resume");
++        draw_overlay_text("Paused", "Press Space to resume");
+     }
+ 
+     lumen_window_present(g.lwin);
+@@ -293,8 +297,13 @@
+     case KEY_DOWN:  case 's': case 'S': set_dir(DIR_DOWN);  break;
+     case KEY_LEFT:  case 'a': case 'A': set_dir(DIR_LEFT);  break;
+     case KEY_RIGHT: case 'd': case 'D': set_dir(DIR_RIGHT); break;
+-    case 'p': case 'P':
+-        if (!g.over) { g.paused = !g.paused; g.dirty = 1; }
++    case ' ': case 'p': case 'P':
++        if (!g.over) {
++            g.ready=0;
++            g.paused=!g.paused;
++            g.dirty=1;
++            dprintf(2,"[snake] %s\n",g.paused?"paused":"playing");
++        }
+         break;
+     case 'r': case 'R':
+         new_game(); g.dirty = 1; break;
+@@ -319,12 +328,19 @@
+ {
+     switch (cmd) {
+     case CMD_NEW:   new_game(); g.dirty = 1; break;
+-    case CMD_PAUSE: if (!g.over) { g.paused = !g.paused; g.dirty = 1; } break;
++    case CMD_PAUSE: feed_key('p'); break;
+     case CMD_CLOSE: g.done = 1; break;
+     }
+ }
+ 
+ /* ── Main ─────────────────────────────────────────────────────────────── */
++static long now_ms(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC,&t);
++    return t.tv_sec*1000L+t.tv_nsec/1000000;
++}
++
+ int main(int argc, char **argv)
+ {
+     (void)argc; (void)argv;
+@@ -332,7 +348,8 @@
+     g.lfd = lumen_connect_retry();
+     if (g.lfd < 0) { dprintf(2, "[snake] lumen_connect failed (%d)\n", g.lfd); return 1; }
+ 
+-    g.lwin = lumen_window_create_ex(g.lfd, "Snake", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
++    g.lwin = lumen_window_create_ex(g.lfd, "Snake", WIN_W, WIN_H,
++                                    LUMEN_WIN_FLAG_GLASS|LUMEN_WIN_FLAG_ADAPTIVE);
+     if (!g.lwin) { dprintf(2, "[snake] window_create failed\n"); close(g.lfd); return 1; }
+ 
+     g.fb_w = g.lwin->w; g.fb_h = g.lwin->h;
+@@ -350,10 +367,12 @@
+     publish_menu();
+     dprintf(2, "[snake] connected %dx%d\n", g.lwin->w, g.lwin->h);
+ 
++    long next=now_ms()+g.tick_ms;
+     while (!s_term && !g.done) {
+-        /* The wait timeout is the game tick; when paused/over we idle on
+-         * a long timeout so the snake doesn't move but input stays live. */
+-        int timeout = (g.over || g.paused) ? 200 : g.tick_ms;
++        /* Pointer motion must not reset the game clock. */
++        int idle=g.over || g.paused;
++        long left=next-now_ms();
++        int timeout=idle ? 500 : left>0 ? (int)left : 0;
+         lumen_event_t ev;
+         int r = lumen_wait_event(g.lfd, &ev, timeout);
+         if (r < 0) break;
+@@ -369,10 +388,13 @@
+                 if (k == KEY_ESC) break;
+                 feed_key(k);
+             }
+-            /* r == 1 means an event arrived, not a timeout — don't step yet. */
+-        } else {
+-            /* r == 0: timeout elapsed → advance one game tick. */
++            if (ev.type==LUMEN_EV_FOCUS && !ev.focus.focused && !g.paused && !g.over)
++                feed_key('p');
++        }
++        if (idle) next=now_ms()+g.tick_ms;
++        else if (now_ms()>=next) {
+             step();
++            next=now_ms()+g.tick_ms;
+         }
+         render();
+     }
+diff --git a/lumen-tunes/README.md b/lumen-tunes/README.md
+--- a/lumen-tunes/README.md
++++ b/lumen-tunes/README.md
+@@ -17,37 +17,23 @@
+ 
+ | Repo | Role |
+ |------|------|
+-| [`LoricaOS/Aegis`](https://github.com/LoricaOS/Aegis) | The kernel. Provides the capability model, the `/dev/audio` device, the streaming-with-backpressure write path, and the `SYS_AUDIO_STOP` syscall that halts DMA. |
++| [`LoricaOS/Aegis`](https://github.com/LoricaOS/Aegis) | Provides the capability model, `/dev/audio`, backpressure and the playback clock. |
+ | [`LoricaOS/lumen`](https://github.com/LoricaOS/lumen) | The compositor / display server. lumen-tunes connects to its socket for a window and input events. |
+ | [`LoricaOS/glyph`](https://github.com/LoricaOS/glyph) | The GUI toolkit. Supplies the renderer, the theme, the client side of lumen's window protocol (`lumen_client.h`), **and `libaudio`** — the decode/stream library that drives playback. |
+ | [`LoricaOS/LoricaOS`](https://github.com/LoricaOS/LoricaOS) | The OS: userland, rootfs, ISO/installer, and the herald package manager that installs this `.hpkg`. |
+ 
+ ## What it does
+ 
+-Grounded in `src/main.c`:
++Use the matching development Glyph SDK with `media.h` and `audio_stream_file`.
++The adaptive 632×326 player accepts a file from Files, Ctrl+O, a drop or
++`argv[1]`. A worker thread decodes 16-bit PCM WAV or MP3 and applies the
++user's software volume. The device position drives elapsed time. Invalid
++files and missing audio output are distinct errors.
+ 
+-- **One window.** Connects to lumen and draws a single 460×250 player card: a
+-  vinyl-record album-art tile on the left, and on the right the track title,
+-  format, a seek bar with elapsed/total time, and round transport buttons
+-  (restart + a play/stop toggle).
+-- **Playback via libaudio.** Audio goes through `/dev/audio` using the toolkit's
+-  **libaudio**, which streams with backpressure so a track of any length plays.
+-  The decode/produce side runs in a forked child (`audio_play_file_async`) so
+-  the window stays responsive; the progress bar advances against the track
+-  duration (`audio_duration_ms`).
+-- **Stop and end-of-track.** Stop sends `SIGKILL` to the playback child and
+-  issues `SYS_AUDIO_STOP` (syscall 504) to halt the DMA immediately, with no
+-  drain tail. A `SIGCHLD` distinguishes a user stop from a track that finished
+-  on its own, updating the status line ("Stopped" vs "Finished"). On quit it
+-  stops playback so audio never outlives the window.
+-- **Restart.** libaudio has no seek, so the restart button (and `R`) replays
+-  from the top — it stops any running playback and starts a fresh child from 0.
+-- **Launch on a file.** The file to play is `argv[1]`: the
+-  [file manager](https://github.com/LoricaOS/lumen-filemanager) spawns Tunes on a
+-  `.wav`/`.mp3` and it auto-plays. Launched with no argument it shows a "No
+-  track loaded" prompt.
+-- **Keys.** Space/Enter play-pause toggle, S/Esc stop, R restart, Q/close quit —
+-  or click the round transport buttons.
++Space toggles play/stop, S stops and R restarts from the beginning. Stop
++cancels the producer; buffered audio may still drain. The bar is a progress
++indicator, not a seek control. `+` / `-` adjust the same per-user playback
++level as Video and Settings. Q or Escape closes the player.
+ 
+ ## Capabilities
+ 
+diff --git a/lumen-tunes/src/main.c b/lumen-tunes/src/main.c
+--- a/lumen-tunes/src/main.c
++++ b/lumen-tunes/src/main.c
+@@ -1,420 +1,69 @@
+-/* user/bin/tunes/main.c — Tunes, a minimal WAV/MP3 player (external Lumen client)
+- *
+- * Opens the audio file given as argv[1] (the file manager spawns it on a
+- * .wav/.mp3) and plays it through /dev/audio via libaudio, which streams with
+- * backpressure so a track of any length plays. Playback runs in a forked child
+- * (audio_play_file_async) so the window stays responsive; Stop kills it. A
+- * SIGCHLD tells us when the track finishes on its own.
+- *
+- * Keys: Space/Enter play-pause toggle, S/Esc stop, R restart, Q/close quit.
+- * Or click the round transport buttons.
+- */
+ #define _GNU_SOURCE
+-#include <stdio.h>
+-#include <string.h>
+-#include <strings.h>
++#include <audio.h>
++#include <media.h>
++#include <media_gain.h>
++#include <errno.h>
+ #include <unistd.h>
+-#include <signal.h>
+-#include <stdint.h>
+-#include <time.h>
+-#include <sys/wait.h>
+-#include <sys/syscall.h>
+-
+-#include <glyph.h>
+-#include <lumen_client.h>
+-#include "font.h"
+-#include "audio.h"
+-#include "media_gain.h"
+-
+-#define SYS_AUDIO_STOP 504
+-
+-#define WIN_W   460
+-#define WIN_H   250
+-
+-/* Album-art card on the left; a text + transport column on the right. */
+-#define ART     170
+-#define ART_X   28
+-#define ART_Y   ((WIN_H - ART) / 2)          /* 40 */
+-#define RX      (ART_X + ART + 28)           /* right column x, 226 */
+-#define COLW    (WIN_W - RX - 28)            /* right column width, 206 */
+-
+-#define TITLE_PX 20
+-#define SEEK_Y   124
+-#define SEEK_H   6
+-
+-/* Round transport buttons, centered in the right column. */
+-#define TB_CY    192
+-#define PLAY_CX  (RX + COLW / 2)
+-#define PLAY_R   26
+-#define RST_CX   (PLAY_CX - (PLAY_R + 16 + 17))
+-#define RST_R    17
+-
+-enum { ST_READY, ST_PLAYING, ST_STOPPED, ST_DONE, ST_NOFILE };
+ 
+ typedef struct {
+-    int             lfd;
+-    lumen_window_t *lwin;
+-    surface_t       surf;
+-    int             w, h;
++    glyph_media_job_t *job;
++    int fd, failed;
++    long frames;
++} track_t;
+ 
+-    char            path[512];
+-    char            name[160];
+-    int             has_file;
+-
+-    pid_t           pid;            /* >0 while a playback child runs */
+-    int             status;
+-    int             dur_ms;         /* track length, 0 if unknown */
+-    long            start_ms;       /* monotonic ms at playback start */
+-    int             dirty;
+-} tunes_t;
+-
+-/* Monotonic milliseconds. */
+-static long now_ms(void)
++/* Delay opening the device until the first decoded sample. A bad file and
++ * a missing device should not produce the same error. */
++static int output(void *context,int16_t *pcm,int frames)
+ {
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++    track_t *t=context;
++    if (t->job->cancel) return -1;
++    if (t->fd<0) {
++        t->fd=glyph_media_output();
++        if (t->fd<0) return t->failed=1;
++    }
++    media_gain_apply(pcm,frames);
++    char *p=(char *)pcm;
++    for (int left=frames*4;left;) {
++        if (t->job->cancel) return -1;
++        ssize_t n=write(t->fd,p,left);
++        if (n<0 && errno==EINTR) continue;
++        if (n<=0) return t->failed=1;
++        left-=n; p+=n;
++    }
++    t->frames+=frames;
++    t->job->playing=1;
++    t->job->elapsed=glyph_media_position();
++    return 0;
+ }
+ 
+-static void fmt_time(int ms, char *out, int n)
++static int decode(glyph_media_job_t *job)
+ {
+-    if (ms < 0) ms = 0;
+-    int s = ms / 1000;
+-    snprintf(out, n, "%d:%02d", s / 60, s % 60);
++    track_t t={.job=job,.fd=-1};
++    job->duration=audio_duration_ms(job->path);
++    if (job->cancel) return MEDIA_OK;
++    int result=audio_stream_file(job->path,output,&t);
++    if (t.fd>=0 && close(t.fd)) t.failed=1;
++    if (t.failed) return MEDIA_NO_OUTPUT;
++    if (result || !t.frames) return MEDIA_INVALID;
++    /* Closing queues the tail; it doesn't mean the last sample has played. */
++    long end=t.frames/48, deadline=glyph_media_now()+2000;
++    while (!job->cancel && job->elapsed+20<end) {
++        long position=glyph_media_position();
++        if (position>job->elapsed) deadline=glyph_media_now()+2000;
++        if (glyph_media_now()>deadline) return MEDIA_NO_OUTPUT;
++        job->elapsed=position;
++        usleep(20000);
++    }
++    job->duration=end;
++    job->elapsed=end;
++    return MEDIA_OK;
+ }
+ 
+-static tunes_t g_t;
+-static volatile sig_atomic_t s_term;
+-static volatile sig_atomic_t s_child;       /* a child exited (reap in main) */
+-static volatile sig_atomic_t s_stopping;    /* the exit was a user Stop */
+-
+-static void on_term(int s) { (void)s; s_term = 1; }
+-static void on_chld(int s) { (void)s; s_child = 1; }
+-
+-static void basename_of(const char *p, char *out, int n)
++int main(int argc,char **argv)
+ {
+-    const char *b = p;
+-    for (const char *s = p; *s; s++) if (*s == '/') b = s + 1;
+-    snprintf(out, n, "%s", b);
++    static const glyph_media_client_t client={
++        .kind=GLYPH_MUSIC,.title="Tunes",.tag="TUNES",.formats="WAV and MP3 audio",
++        .width=632,.height=326,.decode=decode
++    };
++    return glyph_media_run(&client,argc>1 ? argv[1] : NULL);
+ }
+-
+-/* ── Rendering ────────────────────────────────────────────────────────────── */
+-
+-static int at_least(int v, int min) { return v < min ? min : v; }
+-
+-/* Larger UI text via the TTF font when available, else the bitmap UI font. */
+-static void text_px(int x, int y, const char *str, uint32_t col, int px)
+-{
+-    if (g_font_ui)
+-        font_draw_text(&g_t.surf, g_font_ui, px, x, y, str, col);
+-    else
+-        draw_text_ui(&g_t.surf, x, y, str, col);
+-}
+-static int text_px_w(const char *str, int px)
+-{
+-    return g_font_ui ? font_text_width(g_font_ui, px, str) : glyph_text_width(str);
+-}
+-
+-/* Trim in place until it fits maxw at the given size. */
+-static void fit(char *buf, int px, int maxw)
+-{
+-    while (buf[0] && text_px_w(buf, px) > maxw)
+-        buf[strlen(buf) - 1] = '\0';
+-}
+-
+-static const char *format_label(const char *name)
+-{
+-    const char *dot = strrchr(name, '.');
+-    if (dot) {
+-        if (!strcasecmp(dot, ".mp3")) return "MP3 audio";
+-        if (!strcasecmp(dot, ".wav")) return "WAV audio";
+-    }
+-    return "Audio";
+-}
+-
+-/* Transport glyphs, centered on (cx,cy). */
+-static void glyph_play(int cx, int cy, int h, uint32_t col)
+-{
+-    int half = h / 2, leftX = cx - h / 3, i;
+-    for (i = 0; i < h; i++) {
+-        int a = i - half, w = half - (a < 0 ? -a : a);
+-        draw_fill_rect(&g_t.surf, leftX, cy - half + i, at_least(w, 1), 1, col);
+-    }
+-}
+-static void glyph_stop(int cx, int cy, int sz, uint32_t col)
+-{
+-    draw_fill_rect(&g_t.surf, cx - sz / 2, cy - sz / 2, sz, sz, col);
+-}
+-static void glyph_restart(int cx, int cy, int h, uint32_t col)
+-{
+-    int half = h / 2, bar = at_least(h / 6, 2);
+-    int lx = cx - half + bar + 1, i;
+-    draw_fill_rect(&g_t.surf, cx - half, cy - half, bar, h, col);   /* |◀ bar */
+-    for (i = 0; i < h; i++) {                                       /* apex left */
+-        int a = i - half, w = half - (a < 0 ? -a : a);
+-        w = at_least(w, 1);
+-        draw_fill_rect(&g_t.surf, lx + (half - w), cy - half + i, w, 1, col);
+-    }
+-}
+-
+-/* A vinyl record as album art — dark disc, grooves, accent center label. */
+-static void draw_album_art(int playing)
+-{
+-    surface_t *s = &g_t.surf;
+-    int cx = ART_X + ART / 2, cy = ART_Y + ART / 2;
+-    int R = ART / 2 - 16, gr;
+-
+-    draw_rounded_rect(s, ART_X, ART_Y, ART, ART, R_LG, THEME_SURFACE_2);
+-    draw_circle_filled(s, cx, cy, R, 0x00151519);          /* the record */
+-    for (gr = R - 8; gr > R / 3; gr -= 8)                  /* grooves */
+-        draw_circle(s, cx, cy, gr, 0x0026262E);
+-    draw_circle_filled(s, cx, cy, R / 3,
+-                       playing ? THEME_ACCENT : 0x003A3A44); /* label */
+-    draw_circle_filled(s, cx, cy, at_least(R / 16, 2), 0x00151519); /* spindle */
+-}
+-
+-static void render(void)
+-{
+-    if (!g_t.dirty) return;
+-    g_t.dirty = 0;
+-    surface_t *s = &g_t.surf;
+-    int playing = (g_t.status == ST_PLAYING);
+-
+-    draw_gradient_v(s, 0, 0, g_t.w, g_t.h,
+-                    glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_TITLE),
+-                    glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+-    draw_album_art(playing);
+-
+-    /* Title + subtitle. */
+-    char title[160];
+-    snprintf(title, sizeof(title), "%s", g_t.has_file ? g_t.name : "No track loaded");
+-    fit(title, TITLE_PX, COLW);
+-    text_px(RX, 52, title, g_t.has_file ? THEME_TEXT : glyph_glass_muted(), TITLE_PX);
+-
+-    /* Subtitle: just the format (the duration already sits at the seek end). */
+-    const char *sub = g_t.has_file ? format_label(g_t.name)
+-                                   : "Open a .wav or .mp3";
+-    draw_text_ui(s, RX, 84, sub, glyph_glass_muted());
+-
+-    /* Seek bar with elapsed / total at the ends. */
+-    int elapsed = playing ? (int)(now_ms() - g_t.start_ms) : 0;
+-    if (g_t.status == ST_DONE) elapsed = g_t.dur_ms;
+-    if (g_t.dur_ms > 0 && elapsed > g_t.dur_ms) elapsed = g_t.dur_ms;
+-
+-    draw_rounded_rect(s, RX, SEEK_Y, COLW, SEEK_H, SEEK_H / 2, THEME_SURFACE_2);
+-    if (g_t.has_file && g_t.dur_ms > 0) {
+-        int fillw = (int)((long long)COLW * elapsed / g_t.dur_ms);
+-        if (fillw > 0)
+-            draw_rounded_rect(s, RX, SEEK_Y, fillw, SEEK_H, SEEK_H / 2, THEME_ACCENT);
+-        if (playing)   /* seek knob */
+-            draw_circle_filled(s, RX + fillw, SEEK_Y + SEEK_H / 2, 5, THEME_ACCENT);
+-    }
+-    char te[12], tt[12];
+-    fmt_time(g_t.has_file ? elapsed : 0, te, sizeof(te));
+-    fmt_time(g_t.has_file ? g_t.dur_ms : 0, tt, sizeof(tt));
+-    draw_text_ui(s, RX, SEEK_Y + SEEK_H + 8, te, glyph_glass_muted());
+-    draw_text_ui(s, RX + COLW - glyph_text_width(tt), SEEK_Y + SEEK_H + 8, tt,
+-                 glyph_glass_muted());
+-
+-    /* Transport: restart + big play/stop toggle. */
+-    uint32_t rst_fg = g_t.has_file ? THEME_TEXT : glyph_glass_muted();
+-    draw_circle_filled(s, RST_CX, TB_CY, RST_R, THEME_SURFACE_2);
+-    glyph_restart(RST_CX, TB_CY, RST_R, rst_fg);
+-
+-    draw_circle_filled(s, PLAY_CX, TB_CY, PLAY_R,
+-                       g_t.has_file ? THEME_ACCENT : THEME_SURFACE_2);
+-    uint32_t play_fg = g_t.has_file ? THEME_TEXT_ON_ACCENT : glyph_glass_muted();
+-    if (playing)
+-        glyph_stop(PLAY_CX, TB_CY, PLAY_R - 6, play_fg);
+-    else
+-        glyph_play(PLAY_CX, TB_CY, PLAY_R - 4, play_fg);
+-
+-    /* A small status line only when there's something worth saying. */
+-    const char *st =
+-        g_t.status == ST_STOPPED ? "Stopped" :
+-        g_t.status == ST_DONE    ? "Finished" :
+-        g_t.status == ST_NOFILE  ? "Nothing to play" : NULL;
+-    if (st) {
+-        int sw = glyph_text_width(st);
+-        draw_text_ui(s, PLAY_CX - sw / 2, TB_CY + PLAY_R + 12, st, glyph_glass_muted());
+-    }
+-
+-    if (g_t.lwin)
+-        lumen_window_present(g_t.lwin);
+-}
+-
+-/* ── Actions ──────────────────────────────────────────────────────────────── */
+-
+-static void do_play(void)
+-{
+-    if (!g_t.has_file || g_t.status == ST_PLAYING) return;
+-    g_t.dur_ms = audio_duration_ms(g_t.path);
+-    pid_t pid = audio_play_filtered_async(g_t.path,media_gain_apply);
+-    if (pid < 0) return;
+-    g_t.pid = pid;
+-    g_t.start_ms = now_ms();
+-    g_t.status = ST_PLAYING;
+-    g_t.dirty = 1;
+-    dprintf(2, "[TUNES] play %s pid=%d dur=%dms\n", g_t.path, (int)pid, g_t.dur_ms);
+-}
+-
+-static void do_stop(void)
+-{
+-    if (g_t.status != ST_PLAYING || g_t.pid <= 0) return;
+-    s_stopping = 1;
+-    kill(g_t.pid, SIGKILL);          /* stop the producer */
+-    syscall(SYS_AUDIO_STOP);         /* halt the DMA now (no drain tail) */
+-    dprintf(2, "[TUNES] stop pid=%d\n", (int)g_t.pid);
+-}
+-
+-/* Replay from the top. libaudio has no seek, so restart == stop + play from 0.
+- * Reap the old child synchronously and clear its pending SIGCHLD so the main
+- * loop's reaper doesn't mistake it for the new playback ending. */
+-static void do_restart(void)
+-{
+-    if (!g_t.has_file) return;
+-    if (g_t.pid > 0) {
+-        kill(g_t.pid, SIGKILL);
+-        syscall(SYS_AUDIO_STOP);
+-        waitpid(g_t.pid, NULL, 0);
+-        g_t.pid = 0;
+-    }
+-    s_child = 0; s_stopping = 0;
+-    g_t.status = ST_STOPPED;
+-    do_play();
+-}
+-
+-/* Play/stop toggle on the big transport button. */
+-static void do_toggle(void)
+-{
+-    if (g_t.status == ST_PLAYING) do_stop();
+-    else                          do_play();
+-}
+-
+-static int in_circle(int mx, int my, int cx, int cy, int r)
+-{
+-    int dx = mx - cx, dy = my - cy;
+-    return dx * dx + dy * dy <= r * r;
+-}
+-
+-/* ── Top-bar menu ─────────────────────────────────────────────────────────── */
+-
+-enum { CMD_PLAYPAUSE = 1, CMD_STOP, CMD_RESTART, CMD_CLOSE };
+-
+-static void publish_menu(void)
+-{
+-    lumen_set_menu_t m;
+-    glyph_menu_reset(&m, g_t.lwin->id);
+-    int p = glyph_menu_add_col(&m, "Playback");
+-    glyph_menu_add_item(&m, p, "Play/Pause", CMD_PLAYPAUSE);
+-    glyph_menu_add_item(&m, p, "Stop", CMD_STOP);
+-    glyph_menu_add_item(&m, p, "Restart", CMD_RESTART);
+-    int f = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, f, "Close", CMD_CLOSE);
+-    lumen_window_set_menu(g_t.lwin, &m);
+-}
+-
+-static void menu_invoke(uint32_t cmd)
+-{
+-    switch (cmd) {
+-    case CMD_PLAYPAUSE: do_toggle();  break;
+-    case CMD_STOP:      do_stop();    break;
+-    case CMD_RESTART:   do_restart(); break;
+-    case CMD_CLOSE:     s_term = 1;   break;
+-    }
+-}
+-
+-/* Returns 0 to quit, 1 to keep running. */
+-static int handle_key(uint8_t k)
+-{
+-    switch (k) {
+-    case 'q': case 'Q':            return 0;
+-    case 0x1B:                     do_stop();    return 1;   /* Esc */
+-    case ' ': case '\r': case '\n': do_toggle(); return 1;
+-    case 's': case 'S':            do_stop();    return 1;
+-    case 'r': case 'R':            do_restart(); return 1;
+-    default:                       return 1;
+-    }
+-}
+-
+-int main(int argc, char **argv)
+-{
+-    if (argc > 1 && argv[1][0]) {
+-        snprintf(g_t.path, sizeof(g_t.path), "%s", argv[1]);
+-        basename_of(g_t.path, g_t.name, sizeof(g_t.name));
+-        g_t.has_file = 1;
+-        g_t.dur_ms = audio_duration_ms(g_t.path);   /* show total before play */
+-        g_t.status = ST_READY;
+-    } else {
+-        g_t.status = ST_NOFILE;
+-    }
+-
+-    g_t.lfd = lumen_connect_retry();
+-    if (g_t.lfd < 0) { dprintf(2, "[TUNES] lumen_connect failed\n"); return 1; }
+-
+-    g_t.lwin = lumen_window_create_ex(g_t.lfd, "Tunes", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+-    if (!g_t.lwin) { dprintf(2, "[TUNES] window_create failed\n"); close(g_t.lfd); return 1; }
+-    g_t.w = g_t.lwin->w; g_t.h = g_t.lwin->h;
+-    g_t.surf = (surface_t){ .buf = (uint32_t *)g_t.lwin->backbuf,
+-                            .w = g_t.w, .h = g_t.h, .pitch = g_t.lwin->stride };
+-
+-    font_init();
+-    publish_menu();
+-    dprintf(2, "[TUNES] connected %dx%d file=%s\n",
+-            g_t.w, g_t.h, g_t.has_file ? g_t.name : "(none)");
+-
+-    struct sigaction sa = {0};
+-    sa.sa_handler = on_term; sigaction(SIGTERM, &sa, NULL);
+-    sa.sa_handler = on_chld; sigaction(SIGCHLD, &sa, NULL);
+-
+-    /* Auto-play when launched on a file (the file-manager open path). */
+-    if (g_t.has_file) do_play();
+-
+-    g_t.dirty = 1;
+-    render();
+-
+-    while (!s_term) {
+-        lumen_event_t ev;
+-        int r = lumen_wait_event(g_t.lfd, &ev, 300);
+-
+-        if (s_child) {                 /* playback child exited */
+-            s_child = 0;
+-            while (waitpid(-1, NULL, WNOHANG) > 0) { }
+-            if (g_t.status == ST_PLAYING) {
+-                g_t.status = s_stopping ? ST_STOPPED : ST_DONE;
+-                g_t.pid = 0;
+-                s_stopping = 0;
+-                g_t.dirty = 1;
+-            }
+-        }
+-
+-        if (r < 0) break;
+-        if (r == 1) {
+-            if (ev.type == LUMEN_EV_THEME) {
+-                glyph_theme_load();
+-                g_t.dirty = 1;
+-            }
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
+-            else if (ev.type == LUMEN_EV_MENU_INVOKE) {
+-                menu_invoke(ev.menu.command);
+-            } else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+-                if (!handle_key((uint8_t)ev.key.keycode)) break;
+-            } else if (ev.type == LUMEN_EV_MOUSE &&
+-                       ev.mouse.evtype == LUMEN_MOUSE_DOWN && (ev.mouse.buttons & 1)) {
+-                if (in_circle(ev.mouse.x, ev.mouse.y, PLAY_CX, TB_CY, PLAY_R))
+-                    do_toggle();
+-                else if (in_circle(ev.mouse.x, ev.mouse.y, RST_CX, TB_CY, RST_R))
+-                    do_restart();
+-            }
+-        }
+-        if (g_t.status == ST_PLAYING)
+-            g_t.dirty = 1;           /* advance the progress bar each tick */
+-        render();
+-    }
+-
+-    do_stop();                         /* don't leave audio playing after quit */
+-    lumen_window_destroy(g_t.lwin);
+-    close(g_t.lfd);
+-    dprintf(2, "[TUNES] exit\n");
+-    return 0;
+-}
+diff --git a/lumen-video/README.md b/lumen-video/README.md
+--- a/lumen-video/README.md
++++ b/lumen-video/README.md
+@@ -10,21 +10,23 @@
+ - **A/V sync** rides the kernel's playback clock. An audio thread decodes and
+   resamples the audio track to 48 kHz/s16/stereo and feeds `/dev/audio`, which
+   paces itself via backpressure and becomes the master clock (`sys_audio_position`,
+-  syscall 505 = ms actually played). The main thread decodes video frames and
+-  presents each one when the clock reaches its timestamp, dropping frames that
+-  fall behind.
++  syscall 505 = ms actually played). A worker decodes and schedules frames.
++  The UI thread remains responsive. Missing or stalled output and a shorter
++  audio track fall back to monotonic time rather than hanging the player.
+ - **The window** is a glyph/Lumen surface: each decoded frame is swscaled into
+   the letterboxed video rect and blitted, with a control bar (play indicator,
+   progress, elapsed/total) underneath.
+ 
+ The audio and video streams are read through two independent `AVFormatContext`s
+ open on the same file, so there is no shared demux or packet queue between the
+-threads — the file is read twice, which is free for local playback.
++threads. The file is read twice.
+ 
+ ## Controls
+ 
+-`Space` play/stop · `q` / `Esc` quit. v1 has no pause or seek (the audio sink
+-has no pause primitive — that's a kernel follow-up).
++Ctrl+O or drop a file to open. Space plays or stops; R restarts. `+` / `-`
++change the shared software gain. Escape or Q closes. Stop cancels decoding,
++not already buffered sound. No pause or seek. Use the development Glyph
++SDK containing `media.h` until the coordinated release.
+ 
+ ## Build
+ 
+@@ -40,8 +42,6 @@
+ sh tools/shot-test.sh <clip.mp4>   # offscreen render check — no compositor needed
+ ```
+ 
+-`video -shot <file> [frame]` renders one frame through the real
+-fit→scale→blit→controls pipeline into an offscreen surface and prints content
+-stats plus a base64 PPM thumbnail. It asserts the video rect carries real image
+-content (luminance variance) and that the controls drew (accent color present),
+-so the render path is verifiable without booting the desktop stack.
++`video -shot <file> [frame]` uses the playback decoder and scaler to emit a
++base64 PPM thumbnail and checks its luminance variance. The desktop glass
++and catalog guest suites cover the window and transport controls.
+diff --git a/lumen-video/src/main.c b/lumen-video/src/main.c
+--- a/lumen-video/src/main.c
++++ b/lumen-video/src/main.c
+@@ -1,502 +1,290 @@
+-/* lumen-video — a video player for LoricaOS.
+- *
+- * Plays a video file (mp4/mkv/…) in a Lumen window: an audio thread decodes +
+- * resamples the audio track and feeds /dev/audio, which becomes the A/V master
+- * clock (kernel syscall 505 = ms actually played); the main thread decodes
+- * video frames, scales each into the window, and presents it when the clock
+- * reaches the frame's timestamp (dropping frames that fall behind). Decode is
+- * FFmpeg (the ported static libs); the UI is glyph/Lumen.
+- *
+- * Two independent AVFormatContexts open the same file — one reads only video,
+- * one only audio — so there is no shared demux and no packet queue between the
+- * threads. The file is read twice; for local playback that is free.
+- *
+- * v1 scope (honest, like Tunes): play through, Stop (back to start), Quit. No
+- * pause/seek — /dev/audio has no pause primitive; adding one is a kernel
+- * follow-up (see the port memory).
+- */
++/* Local playback. The presentation thread belongs to Glyph; the video
++ * worker and optional audio worker each own their demuxer and decoder. */
+ #define _GNU_SOURCE
++#include <media.h>
++#include <media_gain.h>
++#include <libavformat/avformat.h>
++#include <libavcodec/avcodec.h>
++#include <libswscale/swscale.h>
++#include <libswresample/swresample.h>
++#include <errno.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+-#include <fcntl.h>
+-#include <time.h>
+-#include <pthread.h>
+-#include <signal.h>
+-#include <sys/syscall.h>
+-
+-#include <libavformat/avformat.h>
+-#include <libavcodec/avcodec.h>
+-#include <libswscale/swscale.h>
+-#include <libswresample/swresample.h>
+-#include <libavutil/opt.h>
+-#include <libavutil/imgutils.h>
+-#include <libavutil/channel_layout.h>
+-
+-#include "glyph.h"
+-#include "draw.h"
+-#include "font.h"
+-#include "lumen_client.h"
+-#include "media_gain.h"
+-
+-#define SYS_AUDIO_POSITION 505
+-#define SYS_AUDIO_STOP     504
+-
+-#define WIN_W       960
+-#define WIN_H       600
+-#define BAR_H       56                 /* bottom control bar */
+-#define DROP_MS     100                /* drop a frame this far behind the clock */
+-
+-/* ── shared player state ─────────────────────────────────────────────────── */
+-
+-static const char *g_path;
+-static volatile int g_quit;
+-static volatile int g_audio_done;
+-static volatile int g_has_audio;       /* audio thread opened a stream + sink */
+-
+-static long now_ms(void)
+-{
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+-}
+-
+-/* ── audio thread: decode → resample → /dev/audio (drives the clock) ──────── */
+-
+-static void *audio_thread(void *arg)
+-{
+-    (void)arg;
+-    AVFormatContext *fmt = NULL;
+-    if (avformat_open_input(&fmt, g_path, NULL, NULL) < 0 ||
+-        avformat_find_stream_info(fmt, NULL) < 0)
+-        return NULL;
+-    int aidx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+-    if (aidx < 0) { avformat_close_input(&fmt); return NULL; }
+-
+-    const AVCodec *dec = avcodec_find_decoder(fmt->streams[aidx]->codecpar->codec_id);
+-    AVCodecContext *ctx = avcodec_alloc_context3(dec);
+-    avcodec_parameters_to_context(ctx, fmt->streams[aidx]->codecpar);
+-    if (avcodec_open2(ctx, dec, NULL) < 0) { avformat_close_input(&fmt); return NULL; }
+-
+-    AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+-    SwrContext *swr = NULL;
+-    if (swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, 48000,
+-                            &ctx->ch_layout, ctx->sample_fmt, ctx->sample_rate,
+-                            0, NULL) < 0 || swr_init(swr) < 0) {
+-        avcodec_free_context(&ctx); avformat_close_input(&fmt); return NULL;
+-    }
+-
+-    int fd = open("/dev/audio", O_WRONLY);
+-    if (fd < 0) { swr_free(&swr); avcodec_free_context(&ctx); avformat_close_input(&fmt); return NULL; }
+-    g_has_audio = 1;
+-
+-    AVPacket *pkt = av_packet_alloc();
+-    AVFrame  *frm = av_frame_alloc();
+-    static short obuf[48000 * 2];      /* up to 1 s stereo per convert */
+-
+-    while (!g_quit && av_read_frame(fmt, pkt) >= 0) {
+-        if (pkt->stream_index == aidx && avcodec_send_packet(ctx, pkt) >= 0) {
+-            while (avcodec_receive_frame(ctx, frm) >= 0) {
+-                uint8_t *out = (uint8_t *)obuf;
+-                int got = swr_convert(swr, &out, 48000,
+-                                      (const uint8_t **)frm->extended_data,
+-                                      frm->nb_samples);
+-                if (got > 0) {
+-                    media_gain_apply(obuf,got);
+-                    size_t want = (size_t)got * 4, done = 0;
+-                    while (done < want && !g_quit) {
+-                        ssize_t n = write(fd, (char *)obuf + done, want - done);
+-                        if (n <= 0) break;
+-                        done += (size_t)n;   /* /dev/audio backpressure paces us */
+-                    }
+-                }
+-            }
+-        }
+-        av_packet_unref(pkt);
+-    }
+-    close(fd);                          /* drains the tail */
+-    av_packet_free(&pkt); av_frame_free(&frm);
+-    swr_free(&swr); avcodec_free_context(&ctx); avformat_close_input(&fmt);
+-    g_audio_done = 1;
++
++typedef struct {
++    AVFormatContext *format;
++    AVCodecContext *codec;
++    AVPacket *packet;
++    AVFrame *frame;
++    int index, draining;
++} stream_t;
++
++static int open_stream(stream_t *s,const char *path,enum AVMediaType type)
++{
++    if (avformat_open_input(&s->format,path,NULL,NULL)<0 ||
++        avformat_find_stream_info(s->format,NULL)<0) return -1;
++    const AVCodec *decoder=NULL;
++    s->index=av_find_best_stream(s->format,type,-1,-1,&decoder,0);
++    if (s->index<0 || !decoder) return -1;
++    s->codec=avcodec_alloc_context3(decoder);
++    if (!s->codec || avcodec_parameters_to_context(s->codec,s->format->streams[s->index]->codecpar)<0)
++        return -1;
++    s->codec->thread_count=1;
++    s->packet=av_packet_alloc();
++    s->frame=av_frame_alloc();
++    return !s->packet || !s->frame || avcodec_open2(s->codec,decoder,NULL)<0 ? -1 : 0;
++}
++
++static void finish(stream_t *s)
++{
++    av_frame_free(&s->frame);
++    av_packet_free(&s->packet);
++    avcodec_free_context(&s->codec);
++    avformat_close_input(&s->format);
++}
++
++/* Receive everything a packet produced before reading again. Send the
++ * drain marker once, including for delayed frames in very short clips. */
++static int next_frame(stream_t *s, glyph_media_job_t *job)
++{
++    while (!job->cancel) {
++        int rc=avcodec_receive_frame(s->codec,s->frame);
++        if (!rc) return 1;
++        if (rc==AVERROR_EOF) return 0;
++        if (rc!=AVERROR(EAGAIN) || s->draining) return -1;
++        rc=av_read_frame(s->format,s->packet);
++        if (rc==AVERROR_EOF) {
++            s->draining=1;
++            if (avcodec_send_packet(s->codec,NULL)<0) return -1;
++        } else if (rc<0) return -1;
++        else {
++            if (s->packet->stream_index==s->index)
++                rc=avcodec_send_packet(s->codec,s->packet);
++            av_packet_unref(s->packet);
++            if (rc<0) return -1;
++        }
++    }
++    return 0;
++}
++
++typedef struct {
++    glyph_media_job_t *job;
++    int fd;
++    atomic_long frames;
++    atomic_int ended, stop;
++} audio_t;
++
++static void *audio(void *arg)
++{
++    audio_t *a=arg;
++    glyph_media_job_t *j=a->job;
++    stream_t s={0};
++    SwrContext *swr=NULL;
++    AVChannelLayout stereo=AV_CHANNEL_LAYOUT_STEREO;
++    int16_t *pcm=malloc(48000*4);
++    int ok=0;
++    if (!pcm || open_stream(&s,j->path,AVMEDIA_TYPE_AUDIO)) goto out;
++    if (swr_alloc_set_opts2(&swr,&stereo,AV_SAMPLE_FMT_S16,48000,
++                            &s.codec->ch_layout,s.codec->sample_fmt,s.codec->sample_rate,0,NULL)<0 ||
++        swr_init(swr)<0) goto out;
++    while (!j->cancel && !a->stop) {
++        int rc=next_frame(&s,j);
++        if (rc<0) goto out;
++        uint8_t *buf=(uint8_t *)pcm;
++        int n=swr_convert(swr,&buf,48000,rc ? (const uint8_t **)s.frame->extended_data : NULL,
++                          rc ? s.frame->nb_samples : 0);
++        if (n<0) goto out;
++        if (!rc && !n) { ok=a->frames>0; break; }
++        media_gain_apply(pcm,n);
++        for (int left=n*4;left && !j->cancel && !a->stop;) {
++            ssize_t written=write(a->fd,buf,left);
++            if (written<0 && errno==EINTR) continue;
++            if (written<=0) goto out;
++            buf+=written;
++            left-=(int)written;
++            a->frames+=written/4;
++        }
++    }
++out:
++    close(a->fd);
++    if (!ok && !j->cancel) j->silent=1;
++    a->ended=1;
++    free(pcm);
++    swr_free(&swr);
++    finish(&s);
+     return NULL;
+ }
+ 
+-/* ── video ───────────────────────────────────────────────────────────────── */
+-
++/* Follow actual output while it advances. Missing output, a stalled
++ * device, and audio shorter than video must not freeze the last picture. */
+ typedef struct {
+-    lumen_window_t *win;
+-    surface_t       surf;
+-    int             w, h;               /* surface dimensions (window or shot) */
+-    int             vx, vy, vw, vh;     /* letterboxed video rect */
+-    long            dur_ms;
+-    uint32_t       *frame_rgb;          /* vw×vh BGRA, swscaled target */
+-    struct SwsContext *sws;
+-} player_t;
+-
+-/* Fit src_w×src_h into the video area (surface minus the control bar),
+- * preserving aspect; center with letterbox/pillarbox. */
+-static void compute_fit(player_t *p, int src_w, int src_h)
+-{
+-    int area_w = p->w, area_h = p->h - BAR_H;
+-    int fw = area_w, fh = (int)((long)area_w * src_h / src_w);
+-    if (fh > area_h) { fh = area_h; fw = (int)((long)area_h * src_w / src_h); }
+-    if (fw < 1) fw = 1;
+-    if (fh < 1) fh = 1;
+-    p->vw = fw; p->vh = fh;
+-    p->vx = (area_w - fw) / 2;
+-    p->vy = (area_h - fh) / 2;
+-}
+-
+-static void draw_controls(player_t *p, long clock_ms, int playing, int done)
+-{
+-    surface_t *s = &p->surf;
+-    int by = p->h - BAR_H;
+-    draw_fill_rect(s, 0, by, p->w, BAR_H, p->win ? glyph_glass(THEME_SURFACE_2, GLYPH_GLASS_TITLE) : THEME_SURFACE_2);
+-
+-    /* Play/stop glyph on the left. */
+-    int cx = 22, cy = by + BAR_H / 2;
+-    if (playing && !done) {             /* pause-bars icon (shows it's playing) */
+-        draw_fill_rect(s, cx - 6, cy - 8, 4, 16, THEME_TEXT);
+-        draw_fill_rect(s, cx + 2, cy - 8, 4, 16, THEME_TEXT);
+-    } else {                            /* play triangle */
+-        for (int i = 0; i < 16; i++) {
+-            int hh = (8 - abs(i - 8));
+-            draw_fill_rect(s, cx - 6 + i / 2, cy - hh, 1, hh * 2, THEME_TEXT);
+-        }
+-    }
+-
+-    /* Progress bar. */
+-    int px = 48, pw = p->w - 48 - 96, py = cy - 3;
+-    draw_rounded_rect(s, px, py, pw, 6, 3, THEME_SURFACE);
+-    if (p->dur_ms > 0) {
+-        long e = clock_ms; if (e > p->dur_ms) e = p->dur_ms; if (e < 0) e = 0;
+-        int fillw = (int)((long long)pw * e / p->dur_ms);
+-        if (fillw > 0) draw_rounded_rect(s, px, py, fillw, 6, 3, THEME_ACCENT);
+-        draw_circle_filled(s, px + fillw, py + 3, 5, THEME_ACCENT);
+-    }
+-
+-    /* elapsed / total on the right. */
+-    char t[48];
+-    long e = clock_ms < 0 ? 0 : clock_ms;
+-    if (p->dur_ms > 0 && e > p->dur_ms) e = p->dur_ms;
+-    snprintf(t, sizeof(t), "%ld:%02ld / %ld:%02ld",
+-             e / 60000, (e / 1000) % 60,
+-             p->dur_ms / 60000, (p->dur_ms / 1000) % 60);
+-    draw_text_ui(s, p->w - 92, cy - 8, t, glyph_glass_muted());
+-}
+-
+-/* -shot N: render frame N through the real fit→scale→blit→controls pipeline
+- * into an offscreen surface (no compositor), then emit content stats and a
+- * tiny base64 thumbnail. Proves the render path without the desktop stack. */
+-static void emit_b64(const unsigned char *d, int n)
+-{
+-    static const char *b = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+-    for (int i = 0; i < n; i += 3) {
+-        unsigned v = d[i] << 16 | (i+1<n?d[i+1]:0) << 8 | (i+2<n?d[i+2]:0);
+-        putchar(b[v>>18&63]); putchar(b[v>>12&63]);
++    int tracking;
++    long position, anchor;
++} playback_clock_t;
++
++static long clock_ms(playback_clock_t *clock,audio_t *a)
++{
++    long now=glyph_media_now();
++    if (clock->tracking) {
++        long buffered=a->frames/48;
++        long pos=buffered ? glyph_media_position() : 0;
++        if (pos>clock->position && pos<=buffered+50) {
++            clock->position=pos;
++            clock->anchor=now;
++        }
++        if (a->ended && (a->job->silent || clock->position+25>=buffered))
++            clock->tracking=0;
++        else if (now-clock->anchor>1000) {
++            a->job->silent=1;
++            a->stop=1;
++            clock->tracking=0;
++            clock->anchor=now;
++        }
++    }
++    return clock->position+(clock->tracking ? 0 : now-clock->anchor);
++}
++
++static int scale(AVFrame *src,struct SwsContext **ctx,int width,int height,glyph_pixbuf_t *out)
++{
++    if (src->width<=0 || src->height<=0) return -1;
++    int w=width,h=(long)width*src->height/src->width;
++    if (h>height) { h=height; w=(long)height*src->width/src->height; }
++    if (w<1 || h<1) return -1;
++    *ctx=sws_getCachedContext(*ctx,src->width,src->height,src->format,w,h,
++                             AV_PIX_FMT_BGRA,SWS_BILINEAR,NULL,NULL,NULL);
++    if (!*ctx) return -1;
++    uint32_t *pixels=malloc((size_t)w*h*4+64);
++    if (!pixels) return -1;
++    uint8_t *dst[4]={(uint8_t *)pixels};
++    int stride[4]={w*4};
++    if (sws_scale(*ctx,(const uint8_t *const *)src->data,src->linesize,0,src->height,dst,stride)!=h) {
++        free(pixels);
++        return -1;
++    }
++    for (int i=0;i<w*h;i++) pixels[i]&=0xffffff;
++    *out=(glyph_pixbuf_t){pixels,w,h};
++    return 0;
++}
++
++static int decode(glyph_media_job_t *j)
++{
++    stream_t video={0};
++    struct SwsContext *scaler=NULL;
++    audio_t a={.job=j};
++    pthread_t thread;
++    int started=0, result=MEDIA_INVALID;
++    if (open_stream(&video,j->path,AVMEDIA_TYPE_VIDEO)) goto out;
++    AVStream *stream=video.format->streams[video.index];
++    j->duration=video.format->duration>0 ? video.format->duration/1000 : 0;
++    if (next_frame(&video,j)!=1) goto out;
++    if (av_find_best_stream(video.format,AVMEDIA_TYPE_AUDIO,-1,-1,NULL,0)>=0) {
++        a.fd=glyph_media_output();
++        if (a.fd>=0) {
++            pthread_attr_t attr;
++            pthread_attr_init(&attr);
++            pthread_attr_setstacksize(&attr,1024*1024);
++            started=!pthread_create(&thread,&attr,audio,&a);
++            pthread_attr_destroy(&attr);
++            if (!started) close(a.fd);
++        }
++        if (!started) j->silent=1;
++    }
++    playback_clock_t clock={.tracking=started,.anchor=glyph_media_now()};
++    int64_t origin=video.frame->best_effort_timestamp;
++    int frames=0, dropped=0, synced=0, rc;
++    long last=0, max_lag=0;
++    AVRational fps=av_guess_frame_rate(video.format,stream,NULL);
++    long step=fps.num>0 ? 1000L*fps.den/fps.num : 40;
++    do {
++        int64_t stamp=video.frame->best_effort_timestamp;
++        long pts=stamp==AV_NOPTS_VALUE || origin==AV_NOPTS_VALUE ? (frames ? last+step : 0) :
++            av_rescale_q(stamp-origin,stream->time_base,(AVRational){1,1000});
++        last=pts;
++        long now=0;
++        while (!j->cancel && (j->frame_ready || (now=clock_ms(&clock,&a))<pts)) usleep(4000);
++        if (j->cancel) break;
++        if (frames && now>pts+100) { dropped++; continue; }
++        if (scale(video.frame,&scaler,j->width,j->height,&j->frame)) goto out;
++        now=clock_ms(&clock,&a);
++        if (clock.tracking && a.frames && now>0) {
++            synced++;
++            if (now-pts>max_lag) max_lag=now-pts;
++        }
++        j->elapsed=now;
++        j->frame_ready=1;
++        j->playing=1;
++        frames++;
++    } while ((rc=next_frame(&video,j))>0);
++    if (!j->cancel && !rc && frames) {
++        while (!j->cancel && (j->frame_ready || clock.tracking)) {
++            j->elapsed=clock_ms(&clock,&a);
++            usleep(10000);
++        }
++        if (!j->duration) j->duration=last+step;
++        j->elapsed=j->duration;
++        result=MEDIA_OK;
++    }
++    dprintf(2,"[VIDEO] frames=%d dropped=%d audio-clock=%d max-lag=%ldms last-pts=%ldms\n",
++            frames,dropped,synced,max_lag,last);
++out:
++    if (started) {
++        if (result!=MEDIA_OK) a.stop=1;
++        pthread_join(thread,NULL);
++    }
++    sws_freeContext(scaler);
++    finish(&video);
++    return result;
++}
++
++/* Keep the existing off-screen smoke-test entry point and base64 PPM. */
++static int shot(const char *path,int index)
++{
++    stream_t s={0};
++    glyph_media_job_t j={0};
++    struct SwsContext *ctx=NULL;
++    glyph_pixbuf_t img={0};
++    int ok=0;
++    if (open_stream(&s,path,AVMEDIA_TYPE_VIDEO)) goto out;
++    for (int i=0;i<=index;i++) if (next_frame(&s,&j)!=1) goto out;
++    if (scale(s.frame,&ctx,160,90,&img)) goto out;
++    unsigned char ppm[32+160*90*3];
++    int n=sprintf((char *)ppm,"P6\n%d %d\n255\n",img.w,img.h);
++    unsigned long sum=0,squares=0;
++    for (int i=0;i<img.w*img.h;i++) {
++        unsigned pixel=img.px[i];
++        unsigned luma=0;
++        for (int shift=16;shift>=0;shift-=8) { ppm[n]=(pixel>>shift)&255; luma+=ppm[n++]; }
++        luma/=3;
++        sum+=luma; squares+=luma*luma;
++    }
++    const char *b="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    for (int i=0;i<n;i+=3) {
++        unsigned v=ppm[i]<<16 | (i+1<n?ppm[i+1]<<8:0) | (i+2<n?ppm[i+2]:0);
++        putchar(b[v>>18]); putchar(b[v>>12&63]);
+         putchar(i+1<n?b[v>>6&63]:'='); putchar(i+2<n?b[v&63]:'=');
+     }
+     putchar('\n');
+-}
+-
+-static int shot(const char *path, int target_frame)
+-{
+-    AVFormatContext *fmt = NULL;
+-    if (avformat_open_input(&fmt, path, NULL, NULL) < 0 ||
+-        avformat_find_stream_info(fmt, NULL) < 0) {
+-        fprintf(stderr, "[VIDEO] shot: FAIL open\n"); return 1;
+-    }
+-    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+-    if (vidx < 0) { fprintf(stderr, "[VIDEO] shot: FAIL no video\n"); return 1; }
+-    const AVCodec *dec = avcodec_find_decoder(fmt->streams[vidx]->codecpar->codec_id);
+-    AVCodecContext *ctx = avcodec_alloc_context3(dec);
+-    avcodec_parameters_to_context(ctx, fmt->streams[vidx]->codecpar);
+-    if (avcodec_open2(ctx, dec, NULL) < 0) { fprintf(stderr, "[VIDEO] shot: FAIL codec\n"); return 1; }
+-
+-    player_t p = {0};
+-    p.w = WIN_W; p.h = WIN_H;
+-    p.dur_ms = fmt->duration > 0 ? fmt->duration / 1000 : 0;
+-    p.surf = (surface_t){ .buf = calloc((size_t)p.w * p.h, 4), .w = p.w, .h = p.h, .pitch = p.w };
+-    compute_fit(&p, ctx->width, ctx->height);
+-    p.frame_rgb = malloc((size_t)p.vw * p.vh * 4);
+-    p.sws = sws_getContext(ctx->width, ctx->height, ctx->pix_fmt, p.vw, p.vh,
+-                           AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+-
+-    AVPacket *pkt = av_packet_alloc();
+-    AVFrame  *frm = av_frame_alloc();
+-    int n = 0, have = 0;
+-    while (av_read_frame(fmt, pkt) >= 0) {
+-        if (pkt->stream_index == vidx && avcodec_send_packet(ctx, pkt) >= 0) {
+-            while (avcodec_receive_frame(ctx, frm) >= 0)
+-                if (n++ >= target_frame) { have = 1; break; }
+-        }
+-        av_packet_unref(pkt);
+-        if (have) break;
+-    }
+-    if (!have) { fprintf(stderr, "[VIDEO] shot: FAIL frame %d not reached\n", target_frame); return 1; }
+-
+-    uint8_t *dst[4] = { (uint8_t *)p.frame_rgb };
+-    int dstride[4] = { p.vw * 4 };
+-    sws_scale(p.sws, (const uint8_t * const *)frm->data, frm->linesize,
+-              0, ctx->height, dst, dstride);
+-    draw_fill_rect(&p.surf, 0, 0, p.w, p.h - BAR_H, 0xFF000000u);
+-    draw_blit(&p.surf, p.vx, p.vy, p.frame_rgb, p.vw, p.vh);
+-    draw_controls(&p, 3210, 1, 0);
+-
+-    /* Content assertion: variance over the video rect (real image != flat), and
+-     * whether the accent color appears in the control bar (controls drew). */
+-    uint32_t *buf = p.surf.buf;
+-    unsigned long sum = 0, sum2 = 0, cnt = 0;
+-    for (int y = p.vy; y < p.vy + p.vh; y += 4)
+-        for (int x = p.vx; x < p.vx + p.vw; x += 4) {
+-            uint32_t px = buf[y * p.w + x];
+-            unsigned lum = ((px>>16&255) + (px>>8&255) + (px&255)) / 3;
+-            sum += lum; sum2 += lum * lum; cnt++;
+-        }
+-    unsigned mean = cnt ? sum / cnt : 0;
+-    unsigned var = cnt ? sum2 / cnt - mean * mean : 0;
+-    uint32_t accent = THEME_ACCENT & 0xFFFFFF;
+-    int accent_hit = 0;
+-    for (int x = 0; x < p.w; x++)
+-        if ((buf[(p.h - BAR_H/2) * p.w + x] & 0xFFFFFF) == accent) { accent_hit = 1; break; }
+-
+-    fprintf(stderr, "[VIDEO] shot: frame=%d %dx%d fit=%dx%d@%d,%d mean=%u var=%u accent=%d\n",
+-            target_frame, ctx->width, ctx->height, p.vw, p.vh, p.vx, p.vy, mean, var, accent_hit);
+-
+-    /* Downscale to a 160-wide thumbnail and base64 it as a PPM for eyeballing. */
+-    int tw = 160, th = p.h * tw / p.w;
+-    unsigned char *ppm = malloc(64 + (size_t)tw * th * 3);
+-    int hlen = sprintf((char *)ppm, "P6\n%d %d\n255\n", tw, th);
+-    unsigned char *q = ppm + hlen;
+-    for (int y = 0; y < th; y++)
+-        for (int x = 0; x < tw; x++) {
+-            uint32_t px = buf[(y * p.h / th) * p.w + (x * p.w / tw)];
+-            *q++ = px>>16&255; *q++ = px>>8&255; *q++ = px&255;
+-        }
+-    fprintf(stderr, "[VIDEO] shot: thumb %dx%d ppm b64:\n", tw, th);
+-    emit_b64(ppm, (int)(q - ppm));
+-
+-    if (var < 50 || !accent_hit) {
+-        fprintf(stderr, "[VIDEO] shot: FAIL (flat image or controls missing)\n");
+-        return 1;
+-    }
+-    fprintf(stderr, "[VIDEO] shot: PASS\n");
+-    return 0;
+-}
+-
+-static long clock_now(long wall_start)
+-{
+-    if (g_has_audio) return (long)syscall(SYS_AUDIO_POSITION);
+-    return now_ms() - wall_start;
+-}
+-
+-/* Top-bar menu: one item per real action (Stop, Close). No pause/seek in v1. */
+-enum { CMD_STOP = 1, CMD_CLOSE = 2 };
+-
+-static void publish_menu(lumen_window_t *win, int has_video)
+-{
+-    lumen_set_menu_t m;
+-    glyph_menu_reset(&m, win->id);
+-    if (has_video) {
+-        int pb = glyph_menu_add_col(&m, "Playback");
+-        glyph_menu_add_item(&m, pb, "Stop", CMD_STOP);
+-    }
+-    int f = glyph_menu_add_col(&m, "File");
+-    glyph_menu_add_item(&m, f, "Close", CMD_CLOSE);
+-    lumen_window_set_menu(win, &m);
+-}
+-
+-static void draw_idle(player_t *p)
+-{
+-    draw_fill_rect(&p->surf, 0, 0, p->w, p->h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
+-    draw_text_ui(&p->surf, 40, 48, "Open a video from Files", THEME_TEXT);
+-    draw_text_ui(&p->surf, 40, 76,
+-                 "Select a video file to start playback.", glyph_glass_muted());
+-    lumen_window_present(p->win);
+-}
+-
+-int main(int argc, char **argv)
+-{
+-    /* -shot <file> [frame]: offscreen render smoke test (no compositor). */
+-    if (argc >= 3 && strcmp(argv[1], "-shot") == 0) {
+-        font_init();
+-        return shot(argv[2], argc > 3 ? atoi(argv[3]) : 30);
+-    }
+-
+-    /* With no path, open an idle player instead of flashing a dead launcher. */
+-    if (argc >= 2 && argv[1][0]) {
+-        g_path = argv[1];
+-    } else if (access("/usr/share/video/autoplay.mp4", R_OK) == 0) {
+-        g_path = "/usr/share/video/autoplay.mp4";
+-    } else g_path = NULL;
+-
+-    int lfd = lumen_connect_retry();
+-    if (lfd < 0) { dprintf(2, "[VIDEO] lumen_connect failed\n"); return 1; }
+-
+-    player_t p = {0};
+-    p.win = lumen_window_create_ex(lfd, "Video", WIN_W, WIN_H, LUMEN_WIN_FLAG_GLASS);
+-    if (!p.win) { dprintf(2, "[VIDEO] window_create failed\n"); close(lfd); return 1; }
+-    p.w = p.win->w; p.h = p.win->h;
+-    p.surf = (surface_t){ .buf = (uint32_t *)p.win->backbuf,
+-                          .w = p.win->w, .h = p.win->h, .pitch = p.win->stride };
+-    font_init();
+-    publish_menu(p.win, g_path != NULL);
+-
+-    if (!g_path) {
+-        draw_idle(&p);
+-        dprintf(2, "[VIDEO] idle — waiting for a file\n");
+-        while (!g_quit) {
+-            lumen_event_t ev;
+-            int r = lumen_wait_event(lfd, &ev, -1);
+-            if (r == 1 && ev.type == LUMEN_EV_THEME) { glyph_theme_load(); draw_idle(&p); }
+-            if (r < 0 || (r == 1 &&
+-                (ev.type == LUMEN_EV_CLOSE_REQUEST ||
+-                 (ev.type == LUMEN_EV_MENU_INVOKE &&
+-                  ev.menu.command == CMD_CLOSE))))
+-                break;
+-        }
+-        lumen_window_destroy(p.win);
+-        close(lfd);
+-        return 0;
+-    }
+-
+-    /* Video decode context. */
+-    AVFormatContext *fmt = NULL;
+-    if (avformat_open_input(&fmt, g_path, NULL, NULL) < 0 ||
+-        avformat_find_stream_info(fmt, NULL) < 0) {
+-        dprintf(2, "[VIDEO] cannot open %s\n", g_path);
+-        lumen_window_destroy(p.win); close(lfd); return 1;
+-    }
+-    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+-    if (vidx < 0) { dprintf(2, "[VIDEO] no video stream\n"); return 1; }
+-    const AVCodec *dec = avcodec_find_decoder(fmt->streams[vidx]->codecpar->codec_id);
+-    AVCodecContext *ctx = avcodec_alloc_context3(dec);
+-    avcodec_parameters_to_context(ctx, fmt->streams[vidx]->codecpar);
+-    ctx->thread_count = 4;
+-    if (avcodec_open2(ctx, dec, NULL) < 0) { dprintf(2, "[VIDEO] codec open failed\n"); return 1; }
+-
+-    p.dur_ms = fmt->duration > 0 ? fmt->duration / 1000 : 0;
+-    compute_fit(&p, ctx->width, ctx->height);
+-    p.frame_rgb = malloc((size_t)p.vw * p.vh * 4);
+-    p.sws = sws_getContext(ctx->width, ctx->height, ctx->pix_fmt,
+-                           p.vw, p.vh, AV_PIX_FMT_BGRA,
+-                           SWS_BILINEAR, NULL, NULL, NULL);
+-    AVRational tb = fmt->streams[vidx]->time_base;
+-
+-    /* Signals: SIGTERM/SIGPIPE clean exit. */
+-    signal(SIGPIPE, SIG_IGN);
+-
+-    /* Start audio. */
+-    pthread_t ath;
+-    int have_athread = (pthread_create(&ath, NULL, audio_thread, NULL) == 0);
+-
+-    AVPacket *pkt = av_packet_alloc();
+-    AVFrame  *frm = av_frame_alloc();
+-    long wall_start = now_ms();
+-    int playing = 1, done = 0;
+-
+-    /* Paint an initial black frame + controls so the window isn't garbage. */
+-    draw_fill_rect(&p.surf, 0, 0, p.win->w, p.win->h, 0xFF000000u);
+-    draw_controls(&p, 0, playing, done);
+-    lumen_window_present(p.win);
+-
+-    while (!g_quit) {
+-        /* Drain Lumen events (non-blocking-ish; short timeout keeps us live). */
+-        lumen_event_t ev;
+-        while (lumen_poll_event(lfd, &ev) == 1) {
+-            if (ev.type == LUMEN_EV_THEME) glyph_theme_load();
+-            if (ev.type == LUMEN_EV_CLOSE_REQUEST) { g_quit = 1; break; }
+-            if (ev.type == LUMEN_EV_MENU_INVOKE) {
+-                if (ev.menu.command == CMD_STOP) {
+-                    if (playing) { syscall(SYS_AUDIO_STOP); playing = 0; }
+-                } else if (ev.menu.command == CMD_CLOSE) {
+-                    g_quit = 1; break;
+-                }
+-            }
+-            if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
+-                uint8_t k = (uint8_t)ev.key.keycode;
+-                if (k == 'q' || k == 'Q' || k == 0x1B) { g_quit = 1; break; }
+-                if (k == ' ') {
+-                    /* Toggle: stop restarts from 0 (no pause primitive). */
+-                    if (playing) { syscall(SYS_AUDIO_STOP); playing = 0; }
+-                    else {
+-                        /* restart: relaunch from the top. */
+-                        g_quit = 1;   /* v1: relaunch is out of scope; just stop */
+-                    }
+-                }
+-            }
+-        }
+-        if (g_quit) break;
+-
+-        if (!playing || done) {
+-            long c = clock_now(wall_start);
+-            draw_controls(&p, c, playing, done);
+-            lumen_window_present(p.win);
+-            struct timespec ts = { 0, 60 * 1000000L }; nanosleep(&ts, NULL);
+-            continue;
+-        }
+-
+-        /* Decode the next video frame. */
+-        int got = 0;
+-        while (!got) {
+-            int rr = av_read_frame(fmt, pkt);
+-            if (rr < 0) {                 /* EOF: drain decoder, then done */
+-                avcodec_send_packet(ctx, NULL);
+-                if (avcodec_receive_frame(ctx, frm) >= 0) { got = 1; break; }
+-                done = 1; break;
+-            }
+-            if (pkt->stream_index == vidx && avcodec_send_packet(ctx, pkt) >= 0) {
+-                if (avcodec_receive_frame(ctx, frm) >= 0) got = 1;
+-            }
+-            av_packet_unref(pkt);
+-        }
+-        if (done) continue;
+-
+-        long pts_ms = 0;
+-        int64_t ts = frm->best_effort_timestamp;
+-        if (ts != AV_NOPTS_VALUE) pts_ms = (long)(ts * av_q2d(tb) * 1000.0);
+-
+-        /* Sync to the clock: drop if late, wait (while polling events) if early. */
+-        long c = clock_now(wall_start);
+-        if (c > pts_ms + DROP_MS) continue;      /* behind — skip this frame */
+-        while (!g_quit) {
+-            c = clock_now(wall_start);
+-            if (c >= pts_ms) break;
+-            long wait = pts_ms - c; if (wait > 30) wait = 30;
+-            struct timespec twait = { 0, wait * 1000000L };
+-            nanosleep(&twait, NULL);
+-            lumen_event_t e2;
+-            while (lumen_poll_event(lfd, &e2) == 1) {
+-                if (e2.type == LUMEN_EV_THEME) glyph_theme_load();
+-                if (e2.type == LUMEN_EV_CLOSE_REQUEST ||
+-                    (e2.type == LUMEN_EV_KEY && e2.key.pressed &&
+-                     ((uint8_t)e2.key.keycode == 'q' || (uint8_t)e2.key.keycode == 0x1B)))
+-                    g_quit = 1;
+-            }
+-        }
+-        if (g_quit) break;
+-
+-        /* Scale the frame into the video rect and present. */
+-        uint8_t *dst[4] = { (uint8_t *)p.frame_rgb };
+-        int dstride[4] = { p.vw * 4 };
+-        sws_scale(p.sws, (const uint8_t * const *)frm->data, frm->linesize,
+-                  0, ctx->height, dst, dstride);
+-        /* black surround (letterbox), then the frame, then controls. */
+-        draw_fill_rect(&p.surf, 0, 0, p.win->w, p.win->h - BAR_H, 0xFF000000u);
+-        /* Decoder alpha is not window transmission. */
+-        for (size_t i = 0; i < (size_t)p.vw * p.vh; ++i) p.frame_rgb[i] &= 0xffffff;
+-        draw_blit(&p.surf, p.vx, p.vy, p.frame_rgb, p.vw, p.vh);
+-        draw_controls(&p, clock_now(wall_start), playing, done);
+-        lumen_window_present(p.win);
+-    }
+-
+-    g_quit = 1;
+-    syscall(SYS_AUDIO_STOP);
+-    if (have_athread) pthread_join(ath, NULL);
+-    av_packet_free(&pkt); av_frame_free(&frm);
+-    sws_freeContext(p.sws); free(p.frame_rgb);
+-    avcodec_free_context(&ctx); avformat_close_input(&fmt);
+-    lumen_window_destroy(p.win); close(lfd);
+-    return 0;
+-}
++    unsigned long mean=sum/(img.w*img.h);
++    ok=squares/(img.w*img.h)>mean*mean+50;
++out:
++    fprintf(stderr,"[VIDEO] shot: %s\n",ok?"PASS":"FAIL");
++    glyph_pixbuf_free(&img);
++    sws_freeContext(ctx);
++    finish(&s);
++    return !ok;
++}
++
++int main(int argc,char **argv)
++{
++    if (argc>=3 && !strcmp(argv[1],"-shot")) return shot(argv[2],argc>3 ? atoi(argv[3]) : 30);
++    static const glyph_media_client_t client={
++        .kind=GLYPH_VIDEO,.title="Video",.tag="VIDEO",.formats="MP4, MOV, MKV, WebM and AVI",
++        .width=960,.height=600,.decode=decode
++    };
++    const char *path=argc>1 ? argv[1] : NULL;
++    if (!path && !access("/usr/share/video/autoplay.mp4",R_OK)) path="/usr/share/video/autoplay.mp4";
++    return glyph_media_run(&client,path);
++}

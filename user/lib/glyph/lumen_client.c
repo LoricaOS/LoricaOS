@@ -94,9 +94,9 @@ int lumen_connect(void)
         lumen_diag( "[LUMEN-CLI] read reply: rc=%ld errno=%d\n", (long)rn, errno);
         close(fd); return -EIO;
     }
-    if (reply.magic != LUMEN_MAGIC || reply.status != 0) {
-        lumen_diag( "[LUMEN-CLI] bad reply magic=0x%x status=%u\n",
-                reply.magic, reply.status);
+ if (!lumen_hello_supported(reply.magic, reply.version) || reply.status != 0) {
+     lumen_diag("[LUMEN-CLI] bad hello magic=0x%x version=%u status=%u\n",
+                reply.magic, reply.version, reply.status);
         close(fd); return -EPROTO;
     }
 
@@ -153,6 +153,9 @@ static int recv_event(int fd, lumen_event_t *ev)
         ev->window_id = c.window_id;
         break;
     }
+    case LUMEN_EV_THEME:
+        if (hdr.len != 0) { errno = EPROTO; return -1; }
+        break;
     case LUMEN_EV_FOCUS: {
         lumen_focus_event_t f;
         if (lumen_read_full(fd, &f, sizeof(f)) != 0) return -1;
@@ -329,7 +332,9 @@ lumen_window_t *lumen_panel_create(int fd, int w, int h)
 {
     lumen_msg_hdr_t hdr = { LUMEN_OP_CREATE_PANEL,
                              sizeof(lumen_create_panel_t) };
-    lumen_create_panel_t req = { (uint16_t)w, (uint16_t)h };
+    lumen_create_panel_t req = {
+        .width = (uint16_t)w, .height = (uint16_t)h, .anchor = LUMEN_PANEL_BOTTOM
+    };
 
     if (write(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
         lumen_diag("[LUMEN-CLI] panel_create: write hdr errno=%d\n", errno);

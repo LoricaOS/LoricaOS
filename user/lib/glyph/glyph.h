@@ -62,7 +62,8 @@ struct glyph_window {
     int visible;
     int closeable;
     int focused_window; /* 1 if this is the compositor's focused window */
-    int frosted;        /* 1 = frosted glass compositing (blur+tint, keyed blit) */
+    int frosted;        /* allow a blurred backdrop under this window */
+    int glass_pixels;   /* client paints explicit Glyph materials, not v1 keys */
     int chromeless;     /* 1 = no titlebar/border — surface IS the client area */
     int admin;          /* 1 = elevated admin session → red titlebar (danger) */
     int resizable;      /* 1 = green maximize button + snap/maximize enabled */
@@ -99,10 +100,8 @@ struct glyph_window {
      * blurred backdrop under this frosted window so a frame that changes only
      * the window's OWN content reuses the blur instead of recomputing the box
      * blur over the whole footprint. The compositor clears blur_cache_valid
-     * whenever the backdrop behind the window changed (see
-     * comp_update_blur_validity). Allocated lazily on first blur; freed in
-     * glyph_window_destroy — co-located with window teardown so it never
-     * outlives the window and there is exactly one free site. */
+     * whenever the backdrop behind the window changed. Allocated lazily
+     * on first blur; released at resize or window teardown. */
     uint32_t *blur_cache;
     int blur_cache_x, blur_cache_y;   /* clamped footprint origin at fill time */
     int blur_cache_w, blur_cache_h;   /* clamped footprint dims at fill time */

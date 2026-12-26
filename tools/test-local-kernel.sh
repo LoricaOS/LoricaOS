@@ -72,7 +72,7 @@ cd "$TMP/repo"
 # Use the actual Makefile kernel rule, plus a focused downstream consumer.
 cat >> Makefile <<'EOF'
 
-build/consumer: build/aegis-stripped.elf
+build/consumer: build/aegis-stripped.elf build/lorica-release
 	cp "$<" "$@"
 EOF
 select_local() {
@@ -83,6 +83,8 @@ select_local() {
     grep -Fx 'kind=local-unpublished' build/.kernel-local
     grep -Fx "source=$1" build/.kernel-local
     grep -Fx "sha256=$(hash "$1")" build/.kernel-local
+    grep -Fx "local-$(hash "$1" | cut -c1-16)" build/kernel-identity
+    grep -Fx "KERNEL_VERSION=$(cat build/kernel-identity)" build/lorica-release
     [ ! -e build/.kernel-version ]
 }
 select_local "$FIRST" "$H1"
@@ -132,6 +134,8 @@ make --no-print-directory build/consumer
 cmp "$TEST_RELEASE" build/aegis-stripped.elf
 cmp "$TEST_RELEASE" build/consumer
 grep -Fx test-release build/.kernel-version
+cmp KERNEL_VERSION build/kernel-identity
+grep -Fx 'KERNEL_VERSION=test-release' build/lorica-release
 [ ! -e build/.kernel-local ]
 [ "$(wc -l < "$TEST_CURL_LOG")" -eq 1 ]
 

@@ -1,0 +1,31 @@
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -32,22 +32,12 @@
+ void load_picture(void)
+ {
+     reload_custom();
+-    FILE *fp = fopen("/usr/share/wallpaper.raw","rb");
+-    if (!fp) return;
+-    uint32_t size[2];
+-    if (fread(size,4,2,fp) == 2 && size[0] && size[1] && size[0] <= 4096 && size[1] <= 4096) {
+-        size_t count = (size_t)size[0]*size[1];
+-        picture = malloc(count*4);
+-        if (picture && fread(picture,4,count,fp) == count) {
+-            picture_w = size[0];
+-            picture_h = size[1];
+-        } else {
+-            free(picture);
+-            picture = NULL;
+-        }
+-    }
+-    fclose(fp);
++    glyph_pixbuf_t wallpaper;
++    if (glyph_pixbuf_load_file("/usr/share/wallpaper.png",&wallpaper)) return;
++    picture = wallpaper.px;
++    picture_w = wallpaper.w;
++    picture_h = wallpaper.h;
+ }
+ 
+ void release_picture(void)
+ {

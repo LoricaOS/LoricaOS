@@ -1,0 +1,96 @@
+--- a/host/lsa
++++ b/host/lsa
+@@ -14,6 +14,9 @@
+ #   lsa stop                    terminate any running micro-VM
+ #   lsa version | help
+ #
++# LSA_BACKEND=qemu selects offline QEMU microvm (TCG, no KVM required).
++# Firecracker remains the default.
++#
+ # State (override with $LSA_HOME, default ~/.lsa):
+ #   firecracker                 the VMM binary
+ #   default                     name of the default distribution
+@@ -89,6 +92,9 @@
+ # No persistent VM: each `lsa` boots a fresh micro-VM (~0.3s). `stop` just
+ # terminates any VM still running (a hung command, or a shell you disconnected).
+ cmd_stop() {
++    if [ "${LSA_BACKEND:-firecracker}" = qemu ]; then
++        die "interrupt the foreground QEMU process instead"
++    fi
+     if pkill -f "$FC" 2>/dev/null; then echo "[lsa] stopped running micro-VM(s)"
+     else echo "[lsa] no micro-VM running"; fi
+ }
+@@ -134,8 +140,16 @@
+ cmd_boot() {
+     distro="$1"; shift
+     require_distro "$distro"
+-    [ -x "$FC" ] || die "firecracker not found at $FC — run setup.sh"
+-    [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "/dev/kvm not accessible (add yourself to the 'kvm' group)"
++    backend="${LSA_BACKEND:-firecracker}"
++    case "$backend" in
++        firecracker)
++            [ -x "$FC" ] || die "firecracker not found at $FC — run setup.sh"
++            [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "/dev/kvm not accessible (add yourself to the 'kvm' group)" ;;
++        qemu)
++            command -v qemu-system-x86_64 >/dev/null || die "install qemu-system-x86_64"
++            LSA_NET=0 ;;
++        *) die "expected LSA_BACKEND=firecracker or qemu" ;;
++    esac
+     dir="$(distro_dir "$distro")"
+ 
+     version=""; mem_mib=512; vcpus=1; boot_args="boot=text"; net=1
+@@ -165,8 +179,17 @@
+         netcfg='"network-interfaces": [ { "iface_id": "net0", "host_dev_name": "fc0", "guest_mac": "02:00:00:00:00:15" } ],'
+     fi
+ 
+-    cfg="$(mktemp)"; trap 'rm -f "$cfg"' EXIT
+-    cat > "$cfg" <<JSON
++    if [ "$backend" = qemu ]; then
++        disk=$(printf '%s' "$dir/rootfs.img" | sed 's/,/,,/g')
++        set -- qemu-system-x86_64 -machine microvm -accel tcg \
++            -global virtio-mmio.force-legacy=false -nodefaults -no-reboot \
++            -kernel "$dir/kernel.elf" -append "$boot_args" \
++            -drive "id=root,file=$disk,format=raw,if=none" \
++            -device virtio-blk-device,drive=root -device virtio-rng-device \
++            -display none -serial stdio -m "$mem_mib" -smp "$vcpus"
++    else
++        cfg="$(mktemp)"; trap 'rm -f "$cfg"' EXIT
++        cat > "$cfg" <<JSON
+ {
+   "boot-source": { "kernel_image_path": "$dir/kernel.elf", "boot_args": "$boot_args" },
+   "drives": [ { "drive_id": "rootfs", "path_on_host": "$dir/rootfs.img",
+@@ -176,9 +199,9 @@
+ }
+ JSON
+ 
+-    # The VMM is launched directly, or (net on) inside the rootless netns helper.
+-    if [ "$net" = 1 ]; then set -- "$HERE/lsa-netns-run" "$FC" "$SLIRP" "$cfg"
+-    else                    set -- "$FC" --no-api --config-file "$cfg"; fi
++        if [ "$net" = 1 ]; then set -- "$HERE/lsa-netns-run" "$FC" "$SLIRP" "$cfg"
++        else                    set -- "$FC" --no-api --config-file "$cfg"; fi
++    fi
+ 
+     if [ "$run" = 0 ]; then
+         exec "$@"                                          # interactive shell
+@@ -190,13 +213,16 @@
+     # early, or the guest gets SIGPIPE mid-reboot and never exits). A timeout
+     # guards against a command that never returns.
+     rcf="$(mktemp)"
+-    timeout "${LSA_RUN_TIMEOUT:-120}" "$@" 2>/dev/null | awk -v rcf="$rcf" '
+-        /__LSA_END__/    { print $2 > rcf; close(rcf); done=1; next }
++    trap 'rm -f "$rcf"; if [ "$backend" = firecracker ]; then rm -f "$cfg"; fi' EXIT
++    timeout "${LSA_RUN_TIMEOUT:-120}" "$@" | awk -v rcf="$rcf" '
++        { sub(/\r$/, "") }
++        started && /^__LSA_END__ [0-9]+$/ { print $2 > rcf; close(rcf); done=1; next }
+         done             { next }
+         started          { print }
+-        /__LSA_BEGIN__/  { started=1 }'
+-    rc="$(cat "$rcf" 2>/dev/null)"; rm -f "$rcf" "$cfg"
+-    exit "${rc:-1}"
++        /^__LSA_BEGIN__$/ { started=1 }'
++    rc="$(cat "$rcf")"
++    [ -n "$rc" ] || die "VM exited without a guest status"
++    exit "$rc"
+ }
+ 
+ # ── argument dispatch (WSL-like) ─────────────────────────────────────────────

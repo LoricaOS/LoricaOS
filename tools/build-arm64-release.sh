@@ -7,37 +7,28 @@
 #   loricaos-<ver>-arm64-desktop.iso    graphical UEFI ISO
 #   SHA256SUMS                          checksums over the three above
 #
-# Versions come from the VERSION files (loricaos → ISO ver, aegis → kernel ver),
-# so this stays reproducible and git-independent like the rest of the build.
+# The kernel in the release set must be the one in both ISOs.
 # Runs on CT117; needs the mirrored component source + arm64 toolchain (same as
 # build-arm64-{server,desktop}.sh).
 set -euo pipefail
-REPO="${REPO:-/root/loricaos}"
-AEGIS="${AEGIS:-/root/aegis}"
+REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 export PATH="/usr/local/bin:$PATH"
 VER="$(cat "$REPO/VERSION")"
-KVER="$(cat "$AEGIS/VERSION")"
+KVER="$(cat "$REPO/KERNEL_VERSION")"
 OUT="${OUT:-$HOME/loricaos-$VER-arm64}"
 log(){ echo "[arm64-release] $*"; }
 
-rm -rf "$OUT"; mkdir -p "$OUT"
-
-# 1. Kernel: build the ISO tree (gives isodir/boot/aegis.elf the ISO scripts
-#    copy) + the stripped release artifact.
-log "== kernel v$KVER =="
-( cd "$AEGIS" && make -f Makefile.arm64 iso dist >/dev/null )
-cp "$AEGIS/build/arm64/dist/aegis-arm64-$KVER.elf" "$OUT/"
-
-# 2. Server ISO (text). 3. Desktop ISO (graphical). The desktop build re-runs the
-# server rootfs build internally, so the two ISOs never cross-contaminate.
-# ponytail: that's a redundant server-rootfs build; fold it in only if release
-# time actually hurts.
-log "== server ISO =="
-ISO="$OUT/loricaos-$VER-arm64-server.iso"  bash "$REPO/tools/build-arm64-server.sh"  >/dev/null
-log "== desktop ISO =="
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+[[ -z $(ls -A "$OUT") ]] || { log "OUT must be new or empty"; exit 1; }
+log "== server and desktop ISOs =="
+SERVER_ISO="$OUT/loricaos-$VER-arm64-server.iso" \
 ISO="$OUT/loricaos-$VER-arm64-desktop.iso" bash "$REPO/tools/build-arm64-desktop.sh" >/dev/null
+kernel="$REPO/build/arm64-server/isodir/boot/aegis.elf"
+cmp "$kernel" "$REPO/build/arm64-desktop/isodir/boot/aegis.elf"
+cp "$kernel" "$OUT/aegis-arm64-$KVER.elf"
 
-# 4. Checksums (filenames only, stable order).
+# Checksums (filenames only, stable order).
 ( cd "$OUT" && sha256sum "aegis-arm64-$KVER.elf" \
       "loricaos-$VER-arm64-server.iso" "loricaos-$VER-arm64-desktop.iso" > SHA256SUMS )
 log "release artifacts (loricaos v$VER / kernel v$KVER):"

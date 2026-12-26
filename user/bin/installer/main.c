@@ -1,197 +1,158 @@
-/* user/bin/installer/main.c — LoricaOS text-mode installer
- *
- * Thin UI shell over libinstall.a.  Collects disk choice and
- * credentials from the user via stdin prompts, then hands off to
- * install_run_all() which does the actual work.
- *
- * The UI layer (this file) owns:
- *   - Welcome banner
- *   - Disk enumeration + confirmation
- *   - Interactive password entry (read_password with TTY raw mode)
- *   - Printf-based progress callbacks
- *
- * libinstall (../../lib/libinstall) owns:
- *   - GPT writing, rootfs copy, ESP install
- *   - grub.cfg, test binary strip, /etc/passwd writer
- *   - Password hashing
- */
+/* LoricaOS console installer. Keep output readable on serial, VGA and PTYs. */
 #define _GNU_SOURCE
+#include "libinstall.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
+#include <strings.h>
 #include <termios.h>
+#include <unistd.h>
 
-#include "libinstall.h"
+static struct termios original;
+static int tty;
 
-/* ── Progress callbacks ─────────────────────────────────────────────── */
-
-static void tui_on_step(const char *label, void *ctx)
+static void restore(void)
 {
-    (void)ctx;
-    printf("\n%s... ", label);
-    fflush(stdout);
+    if (tty) tcsetattr(0, TCSANOW, &original);
 }
 
-static void tui_on_progress(int pct, void *ctx)
+/* Always consume the line terminator, including on overflow. A prefix of
+ * a disk name or a truncated password must never become a valid answer. */
+static int prompt(const char *label, char *out, size_t cap, int hidden)
 {
-    (void)ctx;
-    if (pct == 100)
-        printf("done (100%%)\n");
-    else if (pct % 10 == 0)
-        printf("%d%% ", pct);
+    printf("  %s", label);
     fflush(stdout);
-}
-
-static void tui_on_error(const char *msg, void *ctx)
-{
-    (void)ctx;
-    printf("\nERROR: %s\n", msg);
-}
-
-/* ── Password entry (TUI-only) ──────────────────────────────────────── */
-
-/* read_password — read password with asterisk echo using termios raw
- * mode. Handles backspace. Returns length of password. */
-static int read_password(const char *prompt, char *buf, int bufsize)
-{
-    struct termios orig, raw;
-    int pi = 0;
-    char c;
-
-    tcgetattr(0, &orig);
-    raw = orig;
-    raw.c_lflag &= ~(unsigned)(ECHO | ICANON);
-    tcsetattr(0, TCSANOW, &raw);
-
-    printf("%s", prompt);
-    fflush(stdout);
-
-    while (pi < bufsize - 1) {
-        int n = (int)read(0, &c, 1);
-        if (n <= 0) break;
-        if (c == '\n' || c == '\r') break;
-        if (c == '\b' || c == 127) {
-            if (pi > 0) {
-                pi--;
-                write(1, "\b \b", 3);
+    size_t n = 0;
+    int invalid = 0;
+    for (;;) {
+        unsigned char ch;
+        ssize_t r = read(0, &ch, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r != 1 || ch == 3 || ch == 4 || ch == 27) {
+            puts("");
+            return -1;
+        }
+        if (ch == '\n' || ch == '\r') break;
+        if (ch == 8 || ch == 127) {
+            if (n && !invalid) {
+                out[--n] = 0;
+                if (tty) write(1, "\b \b", 3);
             }
             continue;
         }
-        buf[pi++] = c;
-        write(1, "*", 1);
-    }
-    buf[pi] = '\0';
-    write(1, "\n", 1);
-
-    tcsetattr(0, TCSANOW, &orig);
-    return pi;
-}
-
-/* read_line — read a line with echo. Returns length. */
-static int read_line(const char *prompt, char *buf, int bufsize)
-{
-    int i = 0;
-    char c;
-    printf("%s", prompt);
-    fflush(stdout);
-    while (i < bufsize - 1 && read(0, &c, 1) == 1) {
-        if (c == '\n' || c == '\r') break;
-        if (c == '\b' || c == 127) {
-            if (i > 0) { i--; write(1, "\b \b", 3); }
+        if (ch < 32 || ch > 126 || n + 1 >= cap) {
+            invalid = 1;
             continue;
         }
-        buf[i++] = c;
-        write(1, &c, 1);
+        if (!invalid) {
+            out[n++] = (char)ch;
+            if (tty) write(1, hidden ? "*" : (char *)&ch, 1);
+        }
     }
-    buf[i] = '\0';
-    printf("\n");
-    return i;
+    out[n] = 0;
+    puts("");
+    if (invalid) {
+        printf("  Invalid input. Use up to %zu printable ASCII characters.\n", cap - 1);
+        return -1;
+    }
+    return 0;
 }
 
-/* collect_credentials — prompt for the primary user account and hash the
- * password. LoricaOS has no "root": this user IS uid 0 (the first uid). The
- * admin-elevation credential defaults to the same password (sudo-style), but
- * the user may choose a separate one; *admin_hash is left empty ("") when
- * they don't. Returns 0 on success, -1 on cancel or mismatch. */
-static int collect_credentials(char *username, int username_sz,
-                               char *user_hash, int user_hash_sz,
-                               char *admin_hash, int admin_hash_sz,
-                               char *root_pw, int root_pw_sz)
+static int yes_no(const char *label, int default_yes, int *yes)
 {
-    char pw[64], confirm[64], account_pw[64], answer[8];
-    int rc = -1;
-
-    printf("\n--- Create your account ---\n");
-    printf("This user is uid 0 — the first user. LoricaOS has no separate root;\n");
-    printf("admin actions are authorized by the admin password (sudo-style).\n");
-    if (read_line("Username: ", username, username_sz) == 0) {
-        printf("ERROR: username cannot be empty\n");
-        goto out;
-    }
-    if (!install_username_valid(username)) {
-        printf("ERROR: username must be a-z/0-9/_/- (max 31, start a-z or _)\n");
-        goto out;
-    }
-    if (read_password("Password: ", pw, sizeof(pw)) == 0) {
-        printf("ERROR: password cannot be empty\n");
-        goto out;
-    }
-    if (read_password("Confirm password: ", confirm, sizeof(confirm)) == 0) {
-        printf("ERROR: confirmation failed\n");
-        goto out;
-    }
-    if (strcmp(pw, confirm) != 0) {
-        printf("ERROR: passwords do not match\n");
-        goto out;
-    }
-    if (install_hash_password(pw, user_hash, user_hash_sz) < 0) {
-        printf("ERROR: crypt() failed\n");
-        goto out;
-    }
-    memcpy(account_pw,pw,sizeof(account_pw));
-
-    /* Optional separate admin password (changeable later with `adminpw`). */
-    admin_hash[0] = '\0';
-    printf("\n--- Admin password ---\n");
-    printf("Authorizes admin actions (installer, disk access, system config).\n");
-    printf("Press Enter to use your account password.\n");
-    if (read_password("Admin password (Enter = account password): ",
-                      pw, sizeof(pw)) > 0) {
-        if (read_password("Confirm admin password: ",
-                          confirm, sizeof(confirm)) == 0 ||
-            strcmp(pw, confirm) != 0) {
-            printf("ERROR: admin passwords do not match\n");
-            goto out;
+    char answer[8];
+    for (;;) {
+        if (prompt(label, answer, sizeof(answer), 0)) return -1;
+        if (!*answer) { *yes=default_yes; return 0; }
+        if (!strcasecmp(answer, "y") || !strcasecmp(answer, "yes")) {
+            *yes = 1;
+            return 0;
         }
-        if (install_hash_password(pw, admin_hash, admin_hash_sz) < 0) {
-            printf("ERROR: crypt() failed\n");
-            goto out;
+        if (!strcasecmp(answer, "n") || !strcasecmp(answer, "no")) {
+            *yes = 0;
+            return 0;
         }
-        printf("Separate admin password configured.\n");
-    } else {
-        printf("Admin password = account password.\n");
+        puts("  Please enter yes or no.");
     }
-
-    printf("User '%s' configured (uid 0).\n", username);
-    root_pw[0]='\0';
-    if(read_line("Encrypt root filesystem with the account password? [Y/n] ",answer,sizeof(answer))==0||
-       (answer[0]!='n'&&answer[0]!='N')){
-        strncpy(root_pw,account_pw,(size_t)root_pw_sz-1);root_pw[root_pw_sz-1]='\0';
-        printf("Encrypted root enabled. You will enter this password at boot.\n");
-    }
-    rc = 0;
-out:
-    /* Don't leave plaintext passwords on the stack after we return. */
-    memset(pw, 0, sizeof(pw));
-    memset(confirm, 0, sizeof(confirm));
-    memset(account_pw,0,sizeof(account_pw));
-    memset(answer,0,sizeof(answer));
-    return rc;
 }
 
-/* ── Main ───────────────────────────────────────────────────────────── */
+static int choose_disk(install_target_t *target)
+{
+    for (;;) {
+        const char *error;
+        install_target_t disks[INSTALL_MAX_DEVICES];
+        int n = install_targets(disks, &error);
+        if (error) printf("  %s\n", error);
+        if (n < 0) return -1;
+        for (int i = 0; i < n; ++i) {
+            install_target_t *t = &disks[i];
+            char size[32];
+            install_size(size, sizeof(size), t->disk.block_count * t->disk.block_size);
+            printf("  %d. %-10s %10s  %s\n", i + 1, t->disk.name, size,
+                   t->unavailable ? t->unavailable : t->existing ? "Existing LoricaOS" : "");
+        }
+        char answer[16];
+        if (prompt("Disk number (r = rescan, Enter = cancel): ", answer, sizeof(answer), 0)
+            || !*answer) return -1;
+        if (!strcasecmp(answer, "r")) continue;
+        char *end;
+        long index = strtol(answer, &end, 10);
+        if (*answer < '1' || *answer > '9' || *end || index < 1 || index > n ||
+            disks[index - 1].unavailable) {
+            puts("  Choose an available disk by number.");
+            continue;
+        }
+        *target = disks[index - 1];
+        return 0;
+    }
+}
+
+static int account(install_account_t *a)
+{
+    for (;;) {
+        install_wipe(a, sizeof(*a));
+        if (prompt("Username: ", a->username, sizeof(a->username), 0) || !*a->username)
+            return -1;
+        if (!install_username_valid(a->username)) {
+            puts("  Use a-z, 0-9, _ or -; start with a letter or underscore.");
+            continue;
+        }
+        if (prompt("Account password: ", a->password, sizeof(a->password), 1) ||
+            prompt("Confirm password: ", a->confirm, sizeof(a->confirm), 1) ||
+            prompt("Separate admin password (Enter = same): ", a->admin, sizeof(a->admin), 1) ||
+            (a->admin[0] && prompt("Confirm admin password: ", a->admin_confirm,
+                                   sizeof(a->admin_confirm), 1))) return -1;
+        const char *error = install_validate_account(a);
+        if (!error) break;
+        printf("  %s Please try again.\n", error);
+    }
+    puts("\n  Encryption uses this account password at every boot.\n"
+         "  Changing your login password later will not change the unlock key.");
+    if (yes_no("Encrypt the system partition? [Y/n] ",1,&a->encrypted)) return -1;
+    return yes_no("Use an experimental ext3 journal instead of ext2? [y/N] ",0,&a->journaled);
+}
+
+static void on_step(const char *label, void *ctx)
+{
+    (void)ctx;
+    printf("  %-43s ", label);
+    fflush(stdout);
+}
+
+static void on_progress(int percent, void *ctx)
+{
+    (void)ctx;
+    if (percent == 100) puts("done");
+    else if (percent && percent % 25 == 0) printf("%d%% ", percent);
+    fflush(stdout);
+}
+
+static void on_error(const char *message, void *ctx)
+{
+    (void)ctx;
+    printf("\n  %s\n", message);
+}
 
 int main(int argc, char **argv)
 {
@@ -199,128 +160,63 @@ int main(int argc, char **argv)
         fprintf(stderr, "installer: administrator authorization failed\n");
         return 1;
     }
-    /* Restore cooked mode — stsh leaves the terminal in raw mode */
-    struct termios cooked;
-    tcgetattr(0, &cooked);
-    cooked.c_lflag |= (unsigned)(ECHO | ICANON | ISIG);
-    tcsetattr(0, TCSANOW, &cooked);
-
-    printf("\n=== LoricaOS Installer ===\n\n");
-    printf("This will install LoricaOS to your NVMe disk.\n");
-    printf("WARNING: All data on the disk will be destroyed!\n\n");
-
-    install_blkdev_t devs[8];
-    int ndevs = install_list_blkdevs(devs, 8);
-    if (ndevs < 0) {
-        /* The disk-list syscall refused us — almost always -ENOCAP because this
-         * process lacks CAP_KIND_DISK_ADMIN (admin elevation didn't take). Say so
-         * plainly instead of the ambiguous "cannot enumerate" below. */
-        printf("ERROR: admin capability (DISK_ADMIN) required to install.\n");
-        printf("Administrator authorization did not grant disk access.\n");
-        printf("Aborting — no changes were made.\n");
-        return 1;
-    }
-    if (ndevs == 0) {
-        printf("ERROR: cannot enumerate block devices\n");
-        return 1;
-    }
-
-    /* Build the list of eligible target disks (raw disks — skip ramdisks
-     * and partition devices). Present them numbered so multi-disk machines
-     * can choose, instead of silently targeting the last-enumerated one. */
-    int eligible[8];
-    int neligible = 0;
-    printf("Available disks:\n");
-    int i;
-    for (i = 0; i < ndevs && neligible < 8; i++) {
-        if (strncmp(devs[i].name, "ramdisk", 7) == 0) continue;
-        if (strchr(devs[i].name, 'p') != NULL) continue;
-        printf("  [%d] %s: %llu sectors (%llu MB)%s\n",
-               neligible,
-               devs[i].name,
-               (unsigned long long)devs[i].block_count,
-               (unsigned long long)devs[i].block_count *
-                   devs[i].block_size / (1024 * 1024),
-               install_disk_has_aegis(devs[i].name)
-                   ? "  [existing LoricaOS install — will be erased]" : "");
-        eligible[neligible++] = i;
-    }
-    if (neligible == 0) {
-        printf("\nNo suitable disk found.\n");
-        return 1;
-    }
-
-    int target;
-    char respbuf[16] = {0};
-    int ri = 0; char rc;
-    if (neligible == 1) {
-        target = eligible[0];
-        printf("\nInstall to %s? [y/N] ", devs[target].name);
-        fflush(stdout);
-        while (ri < (int)sizeof(respbuf) - 1 && read(0, &rc, 1) == 1) {
-            if (rc == '\n' || rc == '\r') break;
-            respbuf[ri++] = rc;
+    tty = tcgetattr(0, &original) == 0;
+    if (tty) {
+        struct termios raw = original;
+        raw.c_lflag &= ~(ECHO | ICANON | ISIG);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(0, TCSANOW, &raw) || atexit(restore)) {
+            restore();
+            return 1;
         }
-        printf("\n");
-        if (respbuf[0] != 'y' && respbuf[0] != 'Y') {
-            printf("Aborted.\n");
-            return 0;
-        }
-    } else {
-        printf("\nSelect disk to install to [0-%d] (Enter to abort): ",
-               neligible - 1);
-        fflush(stdout);
-        while (ri < (int)sizeof(respbuf) - 1 && read(0, &rc, 1) == 1) {
-            if (rc == '\n' || rc == '\r') break;
-            respbuf[ri++] = rc;
-        }
-        printf("\n");
-        int sel = respbuf[0] - '0';   /* single digit: at most 8 disks */
-        if (respbuf[0] < '0' || respbuf[0] > '9' || sel >= neligible) {
-            printf("Aborted.\n");
-            return 0;
-        }
-        target = eligible[sel];
-        printf("Installing to %s — ALL DATA WILL BE DESTROYED.\n",
-               devs[target].name);
     }
-
-    /* Collect credentials BEFORE destructive disk ops so a cancel is
-     * still safe. */
-    char username[64]    = "";
-    char user_hash[256]  = "";
-    char admin_hash[256] = "";
-    char root_pw[64]      = "";
-    if (collect_credentials(username, sizeof(username),
-                            user_hash, sizeof(user_hash),
-                            admin_hash, sizeof(admin_hash),
-                            root_pw, sizeof(root_pw)) < 0) {
-        printf("Credential collection failed. Aborting.\n");
-        return 1;
-    }
-
-    install_progress_t prog = {
-        .on_step     = tui_on_step,
-        .on_progress = tui_on_progress,
-        .on_error    = tui_on_error,
-        .ctx         = NULL,
+    puts("\n  LoricaOS  /  Installation\n"
+         "  ------------------------------------------------------------\n"
+         "  Requires UEFI. Only the disk you confirm will be erased.\n"
+         "  Press Esc to cancel before installation starts.\n"
+         "\n  1 / 4    Choose a disk");
+    install_target_t target;
+    install_account_t a = {0};
+    if (choose_disk(&target)) goto cancel;
+    puts("\n  2 / 4    Create your account");
+    if (account(&a)) goto cancel;
+    char size[32], answer[16];
+    install_size(size, sizeof(size), target.disk.block_count * target.disk.block_size);
+    printf("\n  3 / 4    Review and confirm\n"
+           "  ------------------------------------------------------------\n"
+           "  Erase disk      %s  (%s)%s\n"
+           "  Boot            UEFI required, GPT with 8 MiB EFI partition\n"
+           "  Filesystem      %s up to 2 TiB; excess space is unused\n"
+           "  Account         %s\n"
+           "  Administrator   %s\n"
+           "  Encryption      %s\n\n"
+           "  ALL DATA ON %s WILL BE LOST. This cannot be undone.\n",
+           target.disk.name, size, target.existing ? "  Existing LoricaOS" : "",
+           a.journaled ? "ext3 (journaled)" : "ext2",
+           a.username, a.admin[0] ? "Separate password" : "Account password",
+           a.encrypted ? "On - keep the original account password for boot" : "Off",
+           target.disk.name);
+    if (prompt("Type the exact disk name to erase it: ", answer, sizeof(answer), 0) ||
+        !install_confirmed(&target, answer)) goto cancel;
+    puts("\n  4 / 4    Installing LoricaOS\n  Keep the computer powered on.\n");
+    int encrypted = a.encrypted;
+    install_progress_t progress = {
+        .on_step = on_step, .on_progress = on_progress, .on_error = on_error
     };
-
-    if (install_run_all(devs[target].name,
-                        devs[target].block_count,
-                        devs[target].block_size,
-                        username,
-                        user_hash,
-                        admin_hash,
-                        root_pw,
-                        &prog) < 0) {
-        memset(root_pw,0,sizeof(root_pw));
-        printf("\n=== Installation FAILED ===\n");
+    if (install_run_all(&target, answer, &a, &progress)) {
+        printf("\n  Installation failed. %s\n", progress.writes_started ?
+               "The disk may be incomplete. Do not boot it." : "No disk was changed.");
         return 1;
     }
-    memset(root_pw,0,sizeof(root_pw));
-
-    printf("\n=== Installation complete! ===\n");
-    printf("Remove the ISO and reboot to start LoricaOS from disk.\n\n");
+    install_size(size, sizeof(size), progress.filesystem_bytes);
+    printf("\n  Installation complete on %s. System filesystem: %s.\n"
+           "  Remove the live media, then boot this disk in UEFI mode.\n",
+           target.disk.name, size);
+    if (encrypted) puts("  Unlock the disk with the account password you just chose.");
     return 0;
+cancel:
+    install_wipe(&a, sizeof(a));
+    puts("\n  Installation cancelled. No disk was changed.");
+    return 1;
 }

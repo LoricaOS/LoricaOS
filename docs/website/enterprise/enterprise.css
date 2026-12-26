@@ -1,0 +1,56 @@
+:root { --sun: #a6ebdb; }
+.brand span { font-weight: 550; font-size: .92rem; letter-spacing: -.025em; color: var(--sun); padding-left: .85rem; border-left: 1px solid #ffffff47; }
+.invitation { display: grid; grid-template-columns: 1.13fr 1fr; padding-block: 3.8rem 6.8rem; gap: 6%; align-items: center; }
+.invitation h1 { font-size: clamp(2.5rem, 5.45vw, 5rem); }
+.invitation .lede { color: var(--soft); font-size: clamp(1rem, 1.34vw, 1.17rem); }
+.availability {
+  position: relative;
+  display: flex;
+  align-items: end;
+  min-height: 36rem;
+  border: 1px solid #ffffff29;
+  border-radius: 1.7rem;
+  overflow: hidden;
+}
+.availability::before {
+  position: absolute;
+  content: "";
+  inset: 0;
+  background: linear-gradient(transparent 30%, #0b112c 80%), url("assets/ridge.webp") 83% center / cover;
+  filter: hue-rotate(-32deg);
+}
+.availability div { position: relative; padding: clamp(1.4rem, 3.15vw, 2.7rem); }
+.availability h2 { font-size: clamp(1.45rem, 2vw, 1.85rem); letter-spacing: -.03em; line-height: 1.2; margin-bottom: .8rem; }
+.availability p { color: #e5eafa; }
+.text-link { margin-top: 1.5rem; color: var(--sun); }
+.button.primary:hover { background: #c5fff0; }
+dl { counter-reset: row; margin: 3.5rem 0 0; }
+dl div, .model { display: grid; grid-template-columns: .9fr 1.1fr; gap: 3rem; }
+dl div { border-top: 1px solid var(--line); padding-block: 2.1rem; counter-increment: row; }
+dl div:last-child { padding-bottom: 0; }
+dt { font-size: 1.42rem; line-height: 1.5; font-weight: 610; letter-spacing: -.035em; }
+dt::before { content: "0" counter(row); color: var(--sun); font: .95rem "Lorica Mono", ui-monospace, monospace; margin-right: 1.4rem; }
+dd { margin: 0; color: var(--soft); font-size: 1.08rem; }
+.model p { font-size: 1.1rem; }
+.model p + p { margin-top: 1rem; }
+#contact { text-align: center; }
+#contact .summary { margin: 0 auto 2rem; max-width: 40rem; }
+#contact .button { width: fit-content; margin: auto; }
+@media (max-width: 62rem) {
+  .invitation { grid-template-columns: 1fr 1fr; gap: 1.8rem; }
+  .invitation .button { padding-inline: 1rem; font-size: .93rem; }
+  .invitation .actions { gap: .5rem; }
+}
+@media (max-width: 53rem) {
+  .invitation, dl div, .model { grid-template-columns: 1fr; gap: 1rem; }
+  .invitation { padding-block: 2.8rem 4rem; gap: 3rem; }
+  .invitation h1 { font-size: clamp(2.4rem, 9vw, 4.4rem); }
+  .invitation .lede { max-width: 34rem; }
+  .availability { min-height: 29rem; }
+  .brand img { max-width: 7rem; }
+  .brand { gap: .55rem; }
+  .brand span { padding-left: .6rem; font-size: .81rem; }
+  .menu { padding-inline: .75rem; }
+  dt { font-size: 1.24rem; }
+  #contact .button { padding-inline: 1rem; font-size: .92rem; }
+}

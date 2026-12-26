@@ -101,8 +101,17 @@ void glyph_cursor_hide(void)
 
 void glyph_cursor_show(int x, int y)
 {
+    glyph_cursor_show_from(x,y,NULL);
+}
+
+void glyph_cursor_show_from(int x, int y, const surface_t *scene)
+{
     if (!s_fb)
         return;
+    if (!scene || !scene->buf || scene->w != s_fb->w || scene->h != s_fb->h ||
+        scene->pitch < scene->w)
+        scene = s_fb;
+    if (x >= s_fb->w || y >= s_fb->h || x <= -CW || y <= -CH) return;
     s_x = x;
     s_y = y;
 
@@ -112,10 +121,10 @@ void glyph_cursor_show(int x, int y)
     int x1 = x + CW > s_fb->w ? s_fb->w : x + CW;
     int y1 = y + CH > s_fb->h ? s_fb->h : y + CH;
 
-    /* Save pixels under cursor */
+    /* Save pixels under cursor, including the background for the shadow. */
     for (int py = y0; py < y1; py++) {
         int sr = py - y;
-        uint32_t *fb_row = &s_fb->buf[py * s_fb->pitch];
+        const uint32_t *fb_row = &scene->buf[py * scene->pitch];
         uint32_t *sv_row = &s_save[sr * CW];
         int sc0 = x0 - x;
         memcpy(&sv_row[sc0], &fb_row[x0], (unsigned)(x1 - x0) * sizeof(uint32_t));
@@ -134,7 +143,7 @@ void glyph_cursor_show(int x, int y)
             if (a == 0xFF) {
                 fb_row[px] = sp & 0x00FFFFFF;
             } else {
-                uint32_t bg = fb_row[px];
+                uint32_t bg = s_save[sr * CW + sc];
                 uint32_t inv = 255 - a;
                 uint32_t r = (((sp >> 16) & 0xFF) * a + ((bg >> 16) & 0xFF) * inv) / 255;
                 uint32_t g = (((sp >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * inv) / 255;

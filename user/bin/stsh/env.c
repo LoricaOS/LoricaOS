@@ -1,7 +1,7 @@
 #include "stsh.h"
 
-/* KEY=VALUE storage — 64 entries, 256 bytes each */
-static char s_env_store[ENV_MAX][256];
+/* Leave room for OLDPWD= in front of a full kernel path. */
+static char s_env_store[ENV_MAX][256 + sizeof("OLDPWD=") - 1];
 static char *s_env_ptrs[ENV_MAX + 1]; /* NULL-terminated for execve */
 static int  s_env_count;
 

@@ -3,7 +3,7 @@
 # instead of vendoring ~4 MB of bootloader blobs in git.
 #
 # Limine ships a prebuilt binary bundle with each release; we take the
-# x86_64 BIOS+UEFI subset Aegis needs for its ISO + installer ESP, plus the
+# x86 BIOS+UEFI and ARM64 UEFI files for our ISOs and installer ESP, plus the
 # host deploy-tool source (limine.c). The version is pinned in tools/limine/VERSION
 # (version and SHA-256). Cached under vendor/ like fetch-kernel.sh.
 set -eu
@@ -14,7 +14,7 @@ read -r VER EXPECTED < "$DEST/VERSION"
 URL="https://github.com/limine-bootloader/limine/releases/download/$VER/limine-binary.tar.xz"
 CACHE="vendor/limine-$VER"
 ARCHIVE="vendor/limine-$VER.tar.xz"
-FILES="BOOTX64.EFI BOOTIA32.EFI limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin limine-bios-hdd.h limine.c LICENSE"
+FILES="BOOTX64.EFI BOOTIA32.EFI BOOTAA64.EFI limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin limine-bios-hdd.h limine.c LICENSE"
 
 if [ ! -f "$ARCHIVE" ]; then
     echo "[fetch-limine] downloading Limine $VER"

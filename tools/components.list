@@ -1,11 +1,13 @@
 # Desktop component packages LoricaOS fetches to assemble the desktop image.
-# One line: <herald-id> <version>. Each is downloaded from
+# One line: <herald-id> <version> <payload-sha256>. Each is downloaded from
 #   https://github.com/LoricaOS/<id>/releases/download/v<version>/<id>.hpkg
 # and unpacked into the desktop rootfs. The `desktop` meta-package (depends on
 # all of these) is generated from this list by tools/make-desktop-meta.sh.
 #
-# gui-installer is NOT here — it is the live-ISO installer, built in-tree and
-# auto-removed on installed systems.
+# Also the required source build set for both architectures. The hashes
+# are for the released x86_64 payloads, NOT cross builds or local candidates.
+# Additional catalog-only packages live in catalog-extras.list.
+# gui-installer is live-only, built in-tree and removed on installed systems.
 lumen 1.3.1 366506cce91711c895067e24361dc3a0c508f92db213d0bbb6efd2bc75589349
 bastion 1.2.0 13289907f64f82e87694dee3d6305ea7411d9da91078ffcc07ea756e55bd3ce1
 citadel-dock 1.2.2 413b1fcdefacea7cfb62085b6715120f7eb0eef771ce7275f9dc7c7302c17744

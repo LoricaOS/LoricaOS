@@ -30,12 +30,17 @@ class ShellTests(unittest.TestCase):
             subprocess.run(cc + flags + [
                 f'-DSTSH_PATH="{cls.shell}"', "-Dfork=test_fork", "-Dpipe=test_pipe",
                 "-Dopen=test_open", "-Dwrite=test_write", "-Dread=test_read",
-                "-Ddup2=test_dup2", "-Dsetpgid=test_setpgid",
+                "-Ddup2=test_dup2", "-Dsetpgid=test_setpgid", "-Dgetpgid=test_getpgid",
                 "-Dfopen=test_fopen", "-c", str(SOURCE / (name + ".c")), "-o", str(obj)],
                 check=True)
             objects.append(str(obj))
         subprocess.run(cc + flags + objects + [str(SOURCE / "tests/host_shim.c"),
                                                "-o", str(cls.shell)], check=True)
+        cls.interactive = cls.root / "interactive"
+        subprocess.run(cc + flags + objects + ["-DSTSH_REAL_EDITOR",
+            str(SOURCE / "tests/host_shim.c"), str(SOURCE / "editor.c"),
+            str(SOURCE / "history.c"), str(SOURCE / "complete.c"),
+            "-o", str(cls.interactive)], check=True)
         cls.fallback = cls.root / "shell"
         fallback_obj = cls.root / "fallback.o"
         subprocess.run(cc + flags + ["-Dfork=test_fork", "-Dpipe=test_pipe",
@@ -88,6 +93,128 @@ class ShellTests(unittest.TestCase):
 
     def read(self, path):
         return (self.cwd / path).read_text()
+
+    def test_directory_changes_and_environment(self):
+        root = self.cwd.resolve()
+        home = root / "My Home"
+        (home / "a/b").mkdir(parents=True)
+        env = {"HOME": str(home), "PWD": "/stale"}
+        result = self.run_sh(
+            'echo "$PWD"; cd ~/a/b; cd ..; pwd; echo "$OLDPWD"; '
+            'cd ./b/../.; pwd; cd; cd -; cd -; cd /; cd ..; pwd; '
+            'echo "~" \'~\'', env=env)
+        self.assertEqual(result.stdout.splitlines(), list(map(str, [
+            root, home / "a", home / "a/b", home / "a", home / "a", home, "/", "~ ~"])))
+        result = self.run_sh(
+            'cd; cd missing || echo "$PWD" "$OLDPWD"; cd -; '
+            'cd a b || echo "$PWD"; unset OLDPWD; cd -', status=1, env=env)
+        self.assertEqual(result.stdout.splitlines(), [f"{home} {root}", str(root), str(root)])
+        self.assertIn("OLDPWD", result.stderr)
+
+    def editor_session(self, commands, home=None):
+        """Use the actual raw editor, history and completion behind a PTY."""
+        pid, master = pty.fork()
+        if not pid:
+            os.chdir(self.cwd)
+            os.execve(str(self.interactive), [str(self.interactive)], {
+                "HOME": str(home or self.cwd.resolve()), "USER": "river",
+                "PATH": f"{self.cwd.resolve()}/bin:/bin:/usr/bin"})
+        replies = []
+        try:
+            for command in [None] + commands:
+                if command is not None:
+                    os.write(master, command + b"\r")
+                output = bytearray()
+                deadline = time.monotonic() + 3
+                while True:
+                    if time.monotonic() > deadline:
+                        self.fail(f"No prompt after {command!r}: {output[-300:]!r}")
+                    if not select.select([master], [], [], .05)[0]:
+                        continue
+                    data = os.read(master, 4096)
+                    self.assertTrue(data, output)
+                    output.extend(data)
+                    if output.split(b"\n")[-1].startswith(b"river@loricaos:") and output.endswith(b"$ "):
+                        break
+                replies.append(bytes(output))
+            os.write(master, b"\x04")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    pid = 0
+                    self.assertEqual(status, 0, replies[-1])
+                    return replies
+                time.sleep(.01)
+            self.fail("Ctrl-D did not exit")
+        finally:
+            if pid:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(master)
+
+    def test_editor_history_and_drafts(self):
+        (self.cwd / "alpha").mkdir()
+        (self.cwd / "beta").mkdir()
+        out = self.editor_session([
+            b"cd alpha", b"cd ..", b"cd beta", b"cd ..",
+            b"cd bta\x1b[D\x1b[D\x1b[A\x1b[Be",   # draft and cursor
+            b"cd ..", b"\x12cd alpha", b"cd ..",  # reverse search
+            b"cd beta\x12alpha\x07", b"cd ..",   # cancel restores draft
+            b"\x1b[A\x1b[A", b"cd ..", b"\x1b[Bcd ~",
+        ])
+        for i, path in [(5, "beta"), (7, "alpha"), (9, "beta"), (11, "beta"), (13, "")]:
+            prompt = "river@loricaos:~" + ("/" + path if path else "") + "$ "
+            self.assertTrue(out[i].endswith(prompt.encode()), out[i])
+        history = self.read(".stsh_history").splitlines()
+        self.assertNotIn("", history)
+        self.assertEqual(history[-2:], ["cd ..", "cd ~"])
+        out = self.editor_session([b"\x12cd beta"])
+        self.assertTrue(out[-1].endswith(b"river@loricaos:~/beta$ "))
+
+    def test_editor_completion_and_word_motion(self):
+        (self.cwd / "My Folder/sub").mkdir(parents=True)
+        (self.cwd / "bin").mkdir()
+        command = self.cwd / "bin/zxy-local"
+        command.touch()
+        command.chmod(0o755)
+        out = self.editor_session([
+            b"cd My\tsu\t", b"cd ~", b"cd ./My\tsu\t", b"cd ~",
+            b"cd ~/My\tsu\t", b"cd ~", b"cd \"My\tsu\t\"",
+            b"cd ~", b"cd xx\x1b[1;5D\x0bMy\t", b"cd ~",
+            b"zxy-\t\x15cd ~", b"cd My; true\x01" + b"\x06"*5 + b"\t",
+        ])
+        for i in (1, 3, 5, 7):
+            self.assertTrue(out[i].endswith(b"river@loricaos:~/My Folder/sub$ "), out[i])
+        self.assertIn(b"zxy-local ", out[11])
+        for i in (9,12):
+            self.assertTrue(out[i].endswith(b"river@loricaos:~/My Folder$ "), out[i])
+
+    def test_history_rollover_multiline_and_search(self):
+        (self.cwd / "first").mkdir()
+        (self.cwd / "second").mkdir()
+        (self.cwd / ".stsh_history").write_text(
+            "".join(f": cmd{i}\n" for i in range(70)) +
+            "if true; then\ncd first\nfi\ncd second\n")
+        out = self.editor_session([
+            b"\x12cd \x12",                    # previous match is the entire if
+            b"cd ~", b"cd ~",                  # suppress adjacent duplicate
+            b"cd second\x12no-match\x07",      # keep the draft
+            b"cd ~\x1b[3~",                    # Delete at EOL is a no-op
+        ])
+        self.assertTrue(out[1].endswith(b"river@loricaos:~/first$ "), out[1])
+        self.assertTrue(out[4].endswith(b"river@loricaos:~/second$ "), out[4])
+        history = self.read(".stsh_history")
+        self.assertTrue(history.startswith(": cmd12\n"), history)
+        self.assertEqual(history.count("if true; then\ncd first\nfi\n"), 2)
+        self.assertNotIn("cd ~\ncd ~\n", history)
+
+    def test_prompt_shortens_only_whole_home_components(self):
+        home = self.cwd / "river"
+        home.mkdir()
+        (self.cwd / "riverbank").mkdir()
+        out = self.editor_session([b"cd riverbank"], home=home.resolve())
+        self.assertTrue(out[-1].endswith(f"{self.cwd.resolve()}/riverbank$ ".encode()), out[-1])
 
     def test_parent_opens_and_append(self):
         (self.cwd / "in").write_text("hello\n")
@@ -158,6 +285,33 @@ echo background >wrapped &
         self.assertEqual(r.stdout, "WRAPPER direct\nWRAPPER pipe\nWRAPPER capture\n")
         self.assertEqual(self.read("wrapped"), "WRAPPER background\n")
 
+    def test_interactive_heredocs(self):
+        text = ("cat <<'end' | cat >one\nif 'literal\n\nend\n"
+                "cat <<a <<-b >two\nfirst\na\n\tsecond\n\tb\n"
+                "echo '<<not-a-redirection' >three # <<ignored\n"
+                "cat <<unfinished >never\n")
+        r = subprocess.run([str(self.shell)], cwd=self.cwd, env={"PATH": "/bin:/usr/bin"},
+                           text=True, input=text, capture_output=True, timeout=8)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("one"), "if 'literal\n\n")
+        self.assertEqual(self.read("two"), "second\n")
+        self.assertEqual(self.read("three"), "<<not-a-redirection\n")
+        self.assertFalse((self.cwd / "never").exists())
+        self.run_sh("cat <<unfinished\n", status=2)
+
+    def test_pty_exit_reports_unfinished_children(self):
+        for end in ("", "exit 0\n"):
+            with self.subTest(end=end):
+                run = subprocess.run([str(self.shell), "--pty-session"], cwd=self.cwd,
+                                     env={"PATH": "/bin:/usr/bin"}, text=True,
+                                     input="/bin/sleep 1 >/dev/null 2>/dev/null &\n" + end,
+                                     capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 124, run)
+        clean = subprocess.run([str(self.shell), "--pty-session"], cwd=self.cwd,
+                               input="exit 124\n", text=True, capture_output=True, timeout=5)
+        self.assertEqual(clean.returncode, 0, clean)
+        self.run_sh("exit 37",status=37)
+
     def test_interactive_state_jobs_survive_ctrl_c_and_restore_terminal(self):
         pid, master = pty.fork()
         if pid == 0:
@@ -217,6 +371,78 @@ echo background >wrapped &
                 pass
             os.close(master)
             os.waitpid(pid, 0)
+
+    def test_console_fallback_is_only_for_missing_process_groups(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for reason in ("unsupported", "denied"):
+            with self.subTest(reason=reason):
+                env = {"PATH": "/bin:/usr/bin", "STSH_TEST_GETPGID": reason}
+                with subprocess.Popen([str(self.shell)], cwd=self.cwd, env=env, stdin=slave,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      start_new_session=True) as proc:
+                    try:
+                        if reason == "unsupported":
+                            os.write(master, b"/bin/echo fallback > witness\nexit 0\n")
+                        _, errors = proc.communicate(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                    if reason == "unsupported":
+                        self.assertEqual(proc.returncode, 0, errors)
+                        self.assertIn(b"no job control", errors)
+                        self.assertEqual(self.read("witness"), "fallback\n")
+                    else:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(b"controlling terminal", errors)
+                        self.assertNotIn(b"no job control", errors)
+
+    def test_spawned_shell_claims_inherited_slave(self):
+        # Like Glyph: open the PTY before starting the new session. pty.fork()
+        # would attach the slave for us, masking the missing TIOCSCTTY.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        with subprocess.Popen([str(self.shell)], cwd=self.cwd, env={"PATH": "/bin:/usr/bin"},
+                              stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True) as proc:
+            transcript = bytearray()
+
+            def expect(marker):
+                deadline = time.monotonic() + 4
+                while marker not in transcript and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        transcript.extend(os.read(master, 4096))
+                    elif proc.poll() is not None:
+                        break
+                self.assertIn(marker, transcript)
+                self.assertNotIn(b"stsh: ", transcript)
+                transcript.clear()
+
+            try:
+                expect(b"[HOST] prompt")
+                self.assertEqual(os.tcgetpgrp(master), proc.pid)
+                os.write(master, b"/bin/sleep 15 | /bin/cat\n")
+                deadline = time.monotonic() + 2
+                while os.tcgetpgrp(master) == proc.pid and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertNotEqual(os.tcgetpgrp(master), proc.pid)
+                os.write(master, b"\x03")
+                expect(b"[HOST] prompt")
+                self.assertEqual(os.tcgetpgrp(master), proc.pid)
+                os.write(master, b"/bin/echo STATUS:$?\n")
+                expect(b"STATUS:130\r\n")
+                os.write(master, b"echo $(/bin/echo restored)\n")
+                expect(b"\r\nrestored\r\n")
+            finally:
+                try:
+                    fg = os.tcgetpgrp(master)
+                    if fg > 1 and fg != proc.pid:
+                        os.killpg(fg, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.kill()
 
     def test_literal_heredoc_and_short_writes(self):
         r = self.run_sh("cat <<'END'\n$x 'quoted'\nEND\n",

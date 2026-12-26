@@ -1,0 +1,5 @@
+# Additional source packages for the catalog, never desktop dependencies.
+lumen-feeds
+lumen-2048
+lumen-snake
+lumen-minesweeper

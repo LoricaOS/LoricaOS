@@ -3,8 +3,7 @@
 static char s_entries[HIST_SIZE][LINE_SIZE];
 static int  s_head;       /* next write slot */
 static int  s_count;      /* total entries stored */
-static int  s_cursor;     /* navigation position (offset from head) */
-static int  s_privileged; /* if 1, never persist to disk */
+static int  s_privileged = 1; /* no disk writes before interactive init */
 
 static void
 hist_path(char *buf, int buflen)
@@ -23,7 +22,6 @@ hist_init(int privileged)
 {
     s_head       = 0;
     s_count      = 0;
-    s_cursor     = 0;
     s_privileged = privileged;
 
     if (privileged)
@@ -36,19 +34,24 @@ hist_init(int privileged)
     if (!f)
         return;
 
-    char line[LINE_SIZE];
-    while (fgets(line, sizeof(line), f)) {
-        int len = (int)strlen(line);
-        if (len > 0 && line[len - 1] == '\n')
-            line[len - 1] = '\0';
-        if (line[0] == '\0')
+    /* Use the REPL's own continuation rules to reload a compound command as
+     * a single entry. Ignore an interrupted final record. */
+    char line[LINE_SIZE + 1];
+    size_t used = 0;
+    while (fgets(line + used, sizeof(line) - used, f)) {
+        used += strlen(line + used);
+        if (used == LINE_SIZE && line[used - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            used = 0;
             continue;
-
-        strncpy(s_entries[s_head], line, LINE_SIZE - 1);
-        s_entries[s_head][LINE_SIZE - 1] = '\0';
-        s_head = (s_head + 1) % HIST_SIZE;
-        if (s_count < HIST_SIZE)
-            s_count++;
+        }
+        if (sh_incomplete(line)) {
+            if (used == LINE_SIZE) used = 0;
+            continue;
+        }
+        hist_add(line);
+        used = 0;
     }
     fclose(f);
 }
@@ -59,52 +62,26 @@ hist_init(int privileged)
 void
 hist_add(const char *line)
 {
-    if (!line || !line[0])
-        return;
+    /* The parser includes a terminating newline, the editor and history
+     * file supply their own. Never recall the truncated start of a command. */
+    size_t len = strlen(line);
+    if (len && line[len - 1] == '\n') --len;
+    if (!len || len >= LINE_SIZE) return;
+    const char *last = hist_get(1);
+    if (last && strlen(last) == len && !memcmp(last, line, len)) return;
 
-    /* Suppress consecutive duplicates */
-    if (s_count > 0) {
-        int prev = (s_head - 1 + HIST_SIZE) % HIST_SIZE;
-        if (strcmp(s_entries[prev], line) == 0)
-            return;
-    }
-
-    strncpy(s_entries[s_head], line, LINE_SIZE - 1);
-    s_entries[s_head][LINE_SIZE - 1] = '\0';
+    memcpy(s_entries[s_head], line, len);
+    s_entries[s_head][len] = '\0';
     s_head = (s_head + 1) % HIST_SIZE;
-    if (s_count < HIST_SIZE)
-        s_count++;
-
-    s_cursor = 0;
+    if (s_count < HIST_SIZE) ++s_count;
 }
 
-/*
- * hist_prev — navigate backward (up arrow). Returns NULL if at oldest.
- */
+/* 1 is the most recent completed command. Offset zero is the editor draft. */
 const char *
-hist_prev(void)
+hist_get(int offset)
 {
-    if (s_cursor >= s_count)
-        return NULL;
-    s_cursor++;
-    int idx = (s_head - s_cursor + HIST_SIZE) % HIST_SIZE;
-    return s_entries[idx];
-}
-
-/*
- * hist_next — navigate forward (down arrow). Returns NULL if at newest
- * (empty line).
- */
-const char *
-hist_next(void)
-{
-    if (s_cursor <= 0)
-        return NULL;
-    s_cursor--;
-    if (s_cursor == 0)
-        return NULL; /* back to empty/current line */
-    int idx = (s_head - s_cursor + HIST_SIZE) % HIST_SIZE;
-    return s_entries[idx];
+    if (offset < 1 || offset > s_count) return NULL;
+    return s_entries[(s_head + HIST_SIZE - offset) % HIST_SIZE];
 }
 
 /*
@@ -130,13 +107,4 @@ hist_save(void)
         fprintf(f, "%s\n", s_entries[idx]);
     }
     fclose(f);
-}
-
-/*
- * hist_reset_cursor — reset navigation position to most recent.
- */
-void
-hist_reset_cursor(void)
-{
-    s_cursor = 0;
 }

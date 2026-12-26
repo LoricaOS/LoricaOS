@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Try LoricaOS in your browser</title>
+  <meta name="description" content="Boot LoricaOS 2.0.0 Alpha 1 or 1.6.2 “Stable” in an offline virtual machine in this tab. Nothing to install.">
+  <link rel="canonical" href="https://loricaos.org/try/">
+  <link rel="icon" href="../assets/mark.png">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="try.css">
+  <script defer src="try.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a href="../" class="brand"><img src="../assets/logo.svg" width="160" height="30" alt="LoricaOS home"></a>
+      <a class="back" id="download" href="https://github.com/LoricaOS/LoricaOS/releases/tag/v2.0.0-alpha.1">Get the ISO <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <div>
+        <p class="eyebrow">Live desktop · x86-64</p>
+        <h1>Try LoricaOS<span>.</span></h1>
+      </div>
+      <p>The desktop runs offline in this tab. Use a keyboard and mouse.
+        Stopping the session discards your work.</p>
+    </div>
+    <section id="console" aria-label="Virtual machine">
+      <div class="toolbar">
+        <fieldset id="versions" hidden>
+          <legend>Desktop version</legend>
+          <label>
+            <input type="radio" name="version" value="2.0.0-alpha.1" data-size="43" checked>
+            <span>2.0.0 Alpha 1</span>
+          </label>
+          <label>
+            <input type="radio" name="version" value="1.6.2" data-size="49">
+            <span>1.6.2 “Stable”</span>
+          </label>
+        </fieldset>
+        <span id="state" role="status">Ready to boot</span>
+        <div class="controls" hidden>
+          <button type="button" id="expand">Fullscreen</button>
+          <button type="button" id="stop">Stop</button>
+        </div>
+      </div>
+      <div class="viewport" id="viewport">
+        <div id="idle">
+          <img id="poster" src="../assets/demo-2.0.0-alpha.1.webp" alt="" width="1024" height="768">
+          <div class="launch">
+            <button type="button" class="button primary" id="boot" hidden>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 4a1.5 1.5 0 0 1 2.3-1.25l13 8a1.48 1.48 0 0 1 0 2.5l-13 8A1.5 1.5 0 0 1 5 20Z"/></svg>Boot LoricaOS
+            </button>
+            <span id="size" hidden></span>
+            <noscript>Enable JavaScript and WebAssembly to boot, or download
+              <a href="https://github.com/LoricaOS/LoricaOS/releases/tag/v2.0.0-alpha.1">Alpha 1</a>
+              or <a href="../#download">1.6.2 “Stable”</a>.</noscript>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div class="instructions">
+      <section>
+        <h2>Open a terminal</h2>
+        <p>Click inside the desktop. Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd> or open Terminal from the dock. Type <code>pwd</code> and press Enter. Look for <code>/home/live</code>.</p>
+      </section>
+      <section>
+        <h2>Return to the browser</h2>
+        <p>Press <kbd>Esc</kbd> to release the mouse, or <kbd>Shift</kbd> + <kbd>Esc</kbd> to focus Stop. Stop to switch versions or start fresh. Don’t enter secrets.</p>
+      </section>
+    </div>
+  </main>
+  <footer class="wrap">
+    <a id="release" href="https://github.com/LoricaOS/LoricaOS/releases/tag/v2.0.0-alpha.1">2.0.0 Alpha 1 release notes</a>
+    <span><a href="https://github.com/portlandhodl/v86_64">v86_64</a> (<a href="V86-LICENSE.txt">license</a>)</span>
+    <span><a href="https://github.com/coreboot/seabios/tree/rel-1.16.2">SeaBIOS</a> (<a href="SEABIOS-LICENSE.txt">license</a>)</span>
+  </footer>
+</body>
+</html>

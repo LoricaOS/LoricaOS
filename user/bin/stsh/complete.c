@@ -2,231 +2,161 @@
 
 #define MAX_CANDIDATES 64
 
-/*
- * is_first_token — returns 1 if pos is within the first token (command name).
- */
-static int
-is_first_token(const char *buf, int pos)
+struct matches {
+    char *name[MAX_CANDIDATES];
+    int n, more;
+};
+
+static void
+add(struct matches *m, const char *name)
 {
-    for (int i = 0; i < pos; i++) {
-        if (buf[i] == ' ' || buf[i] == '\t')
-            return 0;
+    for (int i = 0; i < m->n; ++i)
+        if (!strcmp(m->name[i], name)) return;
+    if (m->n == MAX_CANDIDATES || !(m->name[m->n] = strdup(name)))
+        m->more = 1;
+    else
+        ++m->n;
+}
+
+static void
+scan(struct matches *m, const char *dir, const char *base, int commands)
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t n = strlen(base);
+    struct dirent *ent;
+    while (!m->more && (ent = readdir(d))) {
+        const char *name = ent->d_name;
+        if (strncmp(name, base, n) || (*name == '.' && *base != '.') ||
+            !strcmp(name, ".") || !strcmp(name, "..") || strpbrk(name, "\n\r\t"))
+            continue;
+        if (commands) {
+            char path[512];
+            struct stat st;
+            if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)
+                || stat(path, &st) || !S_ISREG(st.st_mode) || access(path, X_OK))
+                continue;
+        }
+        add(m, name);
     }
-    return 1;
+    closedir(d);
 }
 
-/*
- * extract_prefix — extract the word being completed at cursor position.
- * Returns start index of the word in buf.
- */
 static int
-extract_prefix(const char *buf, int pos, char *prefix, int plen)
+compare_names(const void *a, const void *b)
 {
-    int start = pos;
-    while (start > 0 && buf[start - 1] != ' ' && buf[start - 1] != '\t')
-        start--;
-
-    int wlen = pos - start;
-    if (wlen >= plen)
-        wlen = plen - 1;
-    memcpy(prefix, &buf[start], wlen);
-    prefix[wlen] = '\0';
-    return start;
+    return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
-/*
- * find_last_slash — find directory prefix and base name from a path.
- * Returns pointer to base name within prefix string.
- */
-static const char *
-split_dir_base(const char *prefix, char *dir, int dirlen)
-{
-    const char *slash = strrchr(prefix, '/');
-    if (!slash) {
-        strncpy(dir, ".", dirlen);
-        dir[dirlen - 1] = '\0';
-        return prefix;
-    }
-
-    int dlen = (int)(slash - prefix) + 1;
-    if (dlen >= dirlen)
-        dlen = dirlen - 1;
-    memcpy(dir, prefix, dlen);
-    dir[dlen] = '\0';
-    return slash + 1;
-}
-
-/*
- * longest_common_prefix — find length of longest common prefix among
- * candidates.
- */
-static int
-longest_common_prefix(char **cands, int ncands)
-{
-    if (ncands <= 0)
-        return 0;
-
-    int lcp = (int)strlen(cands[0]);
-    for (int i = 1; i < ncands; i++) {
-        int j = 0;
-        while (j < lcp && cands[i][j] && cands[0][j] == cands[i][j])
-            j++;
-        lcp = j;
-    }
-    return lcp;
-}
-
-/*
- * complete — perform tab completion on buf at position *pos.
- * Modifies buf, *pos, *len in place.
- */
+/* Track escaped whitespace and separators without expanding the command.
+ * Never evaluate substitutions just because the user pressed Tab. */
 void
-complete(char *buf, int *pos, int *len, const char *prompt)
+complete(char *buf, int *pos, int *len, int capacity)
 {
-    char prefix[256];
-    int word_start = extract_prefix(buf, *pos, prefix, sizeof(prefix));
-    int plen = (int)strlen(prefix);
-    int first_token = is_first_token(buf, *pos);
-
-    char *candidates[MAX_CANDIDATES];
-    int ncands = 0;
-
-    if (first_token) {
-        /* Builtin completion */
-        static const char *builtins[] = {
-            "cd", "exit", "help", "export", "env",
-            "caps", "sandbox", "grant", NULL
-        };
-        for (int bi = 0; builtins[bi] && ncands < MAX_CANDIDATES; bi++) {
-            if (plen == 0 || strncmp(builtins[bi], prefix, plen) == 0) {
-                candidates[ncands] = strdup(builtins[bi]);
-                if (candidates[ncands])
-                    ncands++;
-            }
+    int first = 1, used = 0, quote = 0;
+    char word[LINE_SIZE];
+    for (int i = 0; i < *pos; ++i) {
+        int c = buf[i];
+        if (c == '\\' && quote != '\'' && i + 1 < *pos) {
+            word[used++] = buf[++i];
+        } else if (quote) {
+            if (c == quote) quote = 0;
+            else word[used++] = c;
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (c == ' ' || c == '\t') {
+            if (used) first = 0;
+            used = 0;
+        } else if (strchr("|;&<>", c)) {
+            used = 0;
+            first = c != '<' && c != '>';
+        } else {
+            word[used++] = c;
         }
-
-        /* Command completion — scan /bin */
-        DIR *d = opendir("/bin");
-        if (!d)
-            goto done_first;
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL && ncands < MAX_CANDIDATES) {
-            if (ent->d_name[0] == '.')
-                continue;
-            if (plen == 0 || strncmp(ent->d_name, prefix, plen) == 0) {
-                candidates[ncands] = strdup(ent->d_name);
-                if (candidates[ncands])
-                    ncands++;
-            }
-        }
-        closedir(d);
-    done_first: ;
-    } else {
-        /* File completion */
-        char dir[256];
-        const char *base = split_dir_base(prefix, dir, sizeof(dir));
-        int blen = (int)strlen(base);
-        int show_hidden = (base[0] == '.');
-
-        DIR *d = opendir(dir);
-        if (!d)
-            return;
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL && ncands < MAX_CANDIDATES) {
-            /* Skip hidden files unless prefix starts with . */
-            if (ent->d_name[0] == '.' && !show_hidden)
-                continue;
-            /* Skip . and .. */
-            if (strcmp(ent->d_name, ".") == 0 ||
-                strcmp(ent->d_name, "..") == 0)
-                continue;
-            if (blen == 0 || strncmp(ent->d_name, base, blen) == 0) {
-                candidates[ncands] = strdup(ent->d_name);
-                if (candidates[ncands])
-                    ncands++;
-            }
-        }
-        closedir(d);
     }
-
-    if (ncands == 0)
-        return;
-
-    if (ncands == 1) {
-        /* Single match — complete inline with trailing space */
-        const char *match = candidates[0];
-        int mlen = (int)strlen(match);
-        int insert_len;
-
-        if (first_token) {
-            insert_len = mlen - plen;
-        } else {
-            /* For file completion, base was the part after last slash */
-            char dir[256];
-            const char *base = split_dir_base(prefix, dir, sizeof(dir));
-            int blen = (int)strlen(base);
-            insert_len = mlen - blen;
-        }
-
-        /* Check if the completed item is a directory */
-        char fullpath[512];
-        if (first_token) {
-            snprintf(fullpath, sizeof(fullpath), "/bin/%s", match);
-        } else {
-            char dir[256];
-            split_dir_base(prefix, dir, sizeof(dir));
-            snprintf(fullpath, sizeof(fullpath), "%s%s", dir, match);
-        }
-
-        struct stat st;
-        int is_dir = (stat(fullpath, &st) == 0 && S_ISDIR(st.st_mode));
-        char suffix = is_dir ? '/' : ' ';
-
-        /* Make room and insert */
-        int to_insert = insert_len + 1; /* +1 for suffix */
-        if (*len + to_insert < LINE_SIZE) {
-            memmove(&buf[*pos + to_insert], &buf[*pos], *len - *pos);
-            memcpy(&buf[*pos], &match[mlen - insert_len], insert_len);
-            buf[*pos + insert_len] = suffix;
-            *pos += to_insert;
-            *len += to_insert;
-            buf[*len] = '\0';
+    word[used] = '\0';
+    struct matches m = {0};
+    char dir[LINE_SIZE] = ".";
+    char *slash = strrchr(word, '/');
+    const char *base = slash ? slash + 1 : word;
+    int blen = (int)strlen(base);
+    int commands = first && !slash;
+    if (commands) {
+        for (int i = 0; sh_builtins[i]; ++i)
+            if (!strncmp(sh_builtins[i], base, blen)) add(&m, sh_builtins[i]);
+        const char *path = env_get("PATH");
+        if (!path || !*path) path = "/bin:/usr/bin";
+        while (*path && !m.more) {
+            size_t n = strcspn(path, ":");
+            if (n && n < sizeof(dir)) {
+                memcpy(dir, path, n);
+                dir[n] = '\0';
+                scan(&m, dir, base, 1);
+            }
+            path += n;
+            if (*path) ++path;
         }
     } else {
-        /* Multiple matches — find longest common prefix and show candidates */
-        int lcp = longest_common_prefix(candidates, ncands);
-        int base_offset;
-
-        if (first_token) {
-            base_offset = plen;
-        } else {
-            char dir[256];
-            const char *base = split_dir_base(prefix, dir, sizeof(dir));
-            base_offset = (int)strlen(base);
-        }
-
-        if (lcp > base_offset) {
-            /* Complete to common prefix */
-            int insert_len = lcp - base_offset;
-            if (*len + insert_len < LINE_SIZE) {
-                memmove(&buf[*pos + insert_len], &buf[*pos], *len - *pos);
-                memcpy(&buf[*pos], &candidates[0][base_offset], insert_len);
-                *pos += insert_len;
-                *len += insert_len;
-                buf[*len] = '\0';
+        if (slash) {
+            int n = (int)(slash - word);
+            if (!n) strcpy(dir, "/");
+            else if (!quote && word[0] == '~' && word[1] == '/') {
+                const char *home = env_get("HOME");
+                if (!home || snprintf(dir, sizeof(dir), "%s%.*s", home, n-1, word+1)
+                    >= (int)sizeof(dir)) return;
+            } else {
+                memcpy(dir, word, n);
+                dir[n] = '\0';
             }
         }
+        scan(&m, dir, base, 0);
+    }
+    if (!m.n) return;
+    qsort(m.name, m.n, sizeof(m.name[0]), compare_names);
+    const char *match = m.name[0];
+    int common = blen;
+    while (!m.more && match[common] && match[common] == m.name[m.n-1][common])
+        ++common;
 
-        /* Display all candidates below the prompt */
+    if (m.n > 1 && common == blen) {
+        /* Show choices only when Tab couldn't extend the prefix. */
         write(STDOUT_FILENO, "\n", 1);
-        for (int i = 0; i < ncands; i++) {
-            write(STDOUT_FILENO, candidates[i], strlen(candidates[i]));
+        for (int i = 0; i < m.n; ++i) {
+            write(STDOUT_FILENO, m.name[i], strlen(m.name[i]));
             write(STDOUT_FILENO, "  ", 2);
         }
+        if (m.more) write(STDOUT_FILENO, "...", 3);
         write(STDOUT_FILENO, "\n", 1);
+    } else if (!m.more) {
+        char insert[LINE_SIZE * 2 + 2];
+        int n = 0;
+        for (int i = blen; i < common; ++i) {
+            char c = match[i];
+            if (quote == '\'' && c == '\'') goto done;
+            if ((!quote && strchr(" \\'\"$`*?[]|;&()<>#~", c)) ||
+                (quote == '"' && strchr("\\\"$`", c))) insert[n++] = '\\';
+            insert[n++] = c;
+        }
+        if (m.n == 1) {
+            char path[LINE_SIZE + 256];
+            struct stat st;
+            int is_dir = !commands &&
+                snprintf(path, sizeof(path), "%s/%s", dir, match) < (int)sizeof(path)
+                && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+            if (is_dir) {
+                if (buf[*pos] != '/') insert[n++] = '/';
+            } else if (!buf[*pos]) {
+                if (quote) insert[n++] = (char)quote;
+                insert[n++] = ' ';
+            }
+        }
+        if (*len + n < capacity) {
+            memmove(buf + *pos + n, buf + *pos, *len - *pos + 1);
+            memcpy(buf + *pos, insert, n);
+            *pos += n;
+            *len += n;
+        }
     }
-
-    /* Free candidates */
-    for (int i = 0; i < ncands; i++)
-        free(candidates[i]);
+done:
+    for (int i = 0; i < m.n; ++i) free(m.name[i]);
 }

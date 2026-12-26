@@ -1,0 +1,107 @@
+diff --git a/lumen-editor/src/main.c b/lumen-editor/src/main.c
+--- a/lumen-editor/src/main.c
++++ b/lumen-editor/src/main.c
+@@ -1078,10 +1078,10 @@
+     glyph_menu_reset(&m,ed.win->id);
+-    int f = glyph_menu_add_col(&m,"File");
+-    glyph_menu_add_item(&m,f,"Save",SAVE);
+-    glyph_menu_add_item(&m,f,"Save As…",SAVE_AS);
++    int f = glyph_menu_add_col(&m,"Editor");
++    glyph_menu_add_item(&m,f,"Save   Ctrl+S",SAVE);
++    glyph_menu_add_item(&m,f,"Save As…   Ctrl+G",SAVE_AS);
+     glyph_menu_add_item(&m,f,"Keep Draft   Ctrl+D",DRAFT);
+     glyph_menu_add_item(&m,f,"Keep and Close   Ctrl+K",KEEP);
+     glyph_menu_add_sep(&m,f);
+-    glyph_menu_add_item(&m,f,"Open…",OPEN);
+-    glyph_menu_add_item(&m,f,"New",NEW);
++    glyph_menu_add_item(&m,f,"Open…   Ctrl+O",OPEN);
++    glyph_menu_add_item(&m,f,"New   Ctrl+N",NEW);
+     glyph_menu_add_item(&m,f,"Close",CLOSE);
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -41,4 +41,5 @@
+ static const item_t file[] = {
+-    {FOLDER,"New Folder…"}, {DOCUMENT,"New Document…"}, {CHOOSE,"Open…"},
+-    {TERMINAL,"Open Terminal Here"}, {RENAME,"Rename…"}, {REMOVE,"Delete…"}, {CLOSE,"Close"}
++    {FOLDER,"New Folder…   Ctrl+N"}, {DOCUMENT,"New Document…   Ctrl+E"}, {CHOOSE,"Open…   Ctrl+O"},
++    {TERMINAL,"Open Terminal Here   Ctrl+T"}, {RENAME,"Rename…   Ctrl+R"},
++    {REMOVE,"Delete…   Ctrl+D"}, {CLOSE,"Close"}
+ };
+@@ -1196,3 +1197,3 @@
+ } while (0)
+-    GROUP("File",file); GROUP("Edit",edit); GROUP("Go",go); GROUP("View",view); GROUP("Tabs",tabs);
++    GROUP("Files",file); GROUP("Edit",edit); GROUP("Go",go); GROUP("View",view); GROUP("Tabs",tabs);
+ #undef GROUP
+diff --git a/lumen-filemanager/test/client_test.c b/lumen-filemanager/test/client_test.c
+--- a/lumen-filemanager/test/client_test.c
++++ b/lumen-filemanager/test/client_test.c
+@@ -135,3 +135,3 @@
+     frame(LUMEN_OP_SET_MENU,&menu,sizeof(menu));
+-    assert(!strcmp(menu.cols[0].title,"File") && menu.cols[0].items[0].command == FOLDER);
++    assert(!strcmp(menu.cols[0].title,"Files") && menu.cols[0].items[0].command == FOLDER);
+     handle(&(lumen_event_t){.type=LUMEN_EV_MENU_INVOKE,.menu={FOLDER}});
+diff --git a/lumen-run/src/main.c b/lumen-run/src/main.c
+--- a/lumen-run/src/main.c
++++ b/lumen-run/src/main.c
+@@ -57,3 +57,3 @@
+     glyph_menu_reset(&m, g_st.lwin->id);
+-    int f = glyph_menu_add_col(&m, "File");
++    int f = glyph_menu_add_col(&m, "Run");
+     glyph_menu_add_item(&m, f, "Close", CMD_CLOSE);
+diff --git a/lumen-calendar/src/main.c b/lumen-calendar/src/main.c
+--- a/lumen-calendar/src/main.c
++++ b/lumen-calendar/src/main.c
+@@ -427,3 +427,3 @@
+     glyph_menu_reset(&m,cal.win->id);
+-    int file=glyph_menu_add_col(&m,"File");
++    int file=glyph_menu_add_col(&m,"Calendar");
+     glyph_menu_add_item(&m,file,"Save note   Ctrl+S",SAVE);
+diff --git a/lumen-sysmon/src/main.c b/lumen-sysmon/src/main.c
+--- a/lumen-sysmon/src/main.c
++++ b/lumen-sysmon/src/main.c
+@@ -281,3 +281,3 @@
+     glyph_menu_reset(&m,app.win->id);
+-    int file = glyph_menu_add_col(&m,"File");
++    int file = glyph_menu_add_col(&m,"System Monitor");
+     glyph_menu_add_item(&m,file,"Copy details   Ctrl+C",COPY);
+diff --git a/lumen-netman/src/main.c b/lumen-netman/src/main.c
+--- a/lumen-netman/src/main.c
++++ b/lumen-netman/src/main.c
+@@ -781,3 +781,3 @@
+     glyph_menu_reset(&m,app.win->id);
+-    int c = glyph_menu_add_col(&m,"Network");
++    int c = glyph_menu_add_col(&m,"Network Manager");
+     glyph_menu_add_item(&m,c,"Refresh   R",REFRESH);
+diff --git a/lumen-feeds/src/main.c b/lumen-feeds/src/main.c
+--- a/lumen-feeds/src/main.c
++++ b/lumen-feeds/src/main.c
+@@ -896,3 +896,3 @@
+     glyph_menu_reset(&m, A.lwin->id);
+-    int file = glyph_menu_add_col(&m, "File");
++    int file = glyph_menu_add_col(&m, "Feeds");
+     glyph_menu_add_item(&m, file, "Close", CMD_CLOSE);
+diff --git a/lumen-2048/src/main.c b/lumen-2048/src/main.c
+--- a/lumen-2048/src/main.c
++++ b/lumen-2048/src/main.c
+@@ -316,3 +316,3 @@
+     glyph_menu_reset(&m, g.lwin->id);
+-    int col = glyph_menu_add_col(&m, "Game");
++    int col = glyph_menu_add_col(&m, "2048");
+     glyph_menu_add_item(&m, col, "New Game", CMD_NEW);
+diff --git a/lumen-snake/src/main.c b/lumen-snake/src/main.c
+--- a/lumen-snake/src/main.c
++++ b/lumen-snake/src/main.c
+@@ -319,3 +319,3 @@
+     glyph_menu_reset(&m, g.lwin->id);
+-    int col = glyph_menu_add_col(&m, "Game");
++    int col = glyph_menu_add_col(&m, "Snake");
+     glyph_menu_add_item(&m, col, "New Game", CMD_NEW);
+diff --git a/lumen-minesweeper/src/main.c b/lumen-minesweeper/src/main.c
+--- a/lumen-minesweeper/src/main.c
++++ b/lumen-minesweeper/src/main.c
+@@ -440,3 +440,3 @@
+     glyph_menu_reset(&m, g.lwin->id);
+-    int col = glyph_menu_add_col(&m, "Game");
++    int col = glyph_menu_add_col(&m, "Minesweeper");
+     glyph_menu_add_item(&m, col, "New Game", CMD_NEW);

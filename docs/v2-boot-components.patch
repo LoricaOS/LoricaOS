@@ -1,0 +1,692 @@
+diff --git a/glyph/lib/glyph/brand.c b/glyph/lib/glyph/brand.c
+index 229fd71..e1d4b01 100644
+--- a/glyph/lib/glyph/brand.c
++++ b/glyph/lib/glyph/brand.c
+@@ -1,6 +1,8 @@
+ #include "brand.h"
++#include "image_load.h"
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+
+ uint32_t *glyph_read_raw(const char *path, int *w, int *h)
+ {
+@@ -25,8 +27,18 @@ uint32_t *glyph_read_raw(const char *path, int *w, int *h)
+ int glyph_draw_wordmark(surface_t *s, const char *path, int x, int y, int width)
+ {
+     int w, h;
+-    uint32_t *pixels = glyph_read_raw(path, &w, &h);
+-    if (!pixels) return 0;
++    uint32_t *pixels;
++    const char *ext = path ? strrchr(path, '.') : NULL;
++    if (ext && !strcmp(ext, ".png")) {
++        glyph_pixbuf_t image;
++        if (glyph_pixbuf_load_icon(path, &image)) return 0;
++        pixels = image.px;
++        w = image.w;
++        h = image.h;
++    } else {
++        pixels = glyph_read_raw(path, &w, &h);
++        if (!pixels) return 0;
++    }
+     int height = width > 0 && width <= 4096 && h <= w ? width*h/w : 0;
+     if (height && width < w) {
+         draw_resample_argb(pixels, width, height, pixels, w, h);
+diff --git a/glyph/lib/glyph/brand.h b/glyph/lib/glyph/brand.h
+index 5003993..a8b4d8f 100644
+--- a/glyph/lib/glyph/brand.h
++++ b/glyph/lib/glyph/brand.h
+@@ -7,7 +7,7 @@
+ /* Packed XRGB/ARGB with a little-endian width and height. Caller frees. */
+ uint32_t *glyph_read_raw(const char *path, int *w, int *h);
+
+-/* Paint the horizontal lockup once into a cached backdrop. Returns zero
++/* Paint a .png or packed raw wordmark into a cached backdrop. Returns zero
+  * when the asset is missing or invalid, so the caller can use plain text. */
+ int glyph_draw_wordmark(surface_t *s, const char *path, int x, int y, int width);
+
+diff --git a/glyph/lib/glyph/brand_test.c b/glyph/lib/glyph/brand_test.c
+index c52fe13..00fc07a 100644
+--- a/glyph/lib/glyph/brand_test.c
++++ b/glyph/lib/glyph/brand_test.c
+@@ -33,6 +33,12 @@ static void check_icons(const char *path)
+         assert(img.px[0] == (alpha ? 0xff000000 : 0));
+         assert(img.px[1] == (alpha ? 0x80ff1100 : 0xffff1100));
+         assert((img.px[2] >> 24) == (alpha ? 0 : 255));
++        uint32_t expected[] = {0x102030, 0x405060, 0x708090}, actual[3];
++        memcpy(actual, expected, sizeof(actual));
++        surface_t reference = {expected, 3, 1, 3}, output = {actual, 3, 1, 3};
++        draw_blit_alpha_scaled(&reference, 0, 0, 3, 1, img.px, 3, 1);
++        assert(glyph_draw_wordmark(&output, path, 0, 0, 3));
++        assert(!memcmp(actual, expected, sizeof(actual)));
+         uint32_t reduced;
+         draw_resample_argb(&reduced, 1, 1, img.px, 3, 1);
+         glyph_pixbuf_free(&img);
+@@ -50,7 +56,10 @@ static void check_icons(const char *path)
+ int main(int argc, char **argv)
+ {
+     assert(argc == 2);
+-    check_icons(argv[1]);
++    char png[strlen(argv[1]) + sizeof(".png")];
++    snprintf(png, sizeof(png), "%s.png", argv[1]);
++    check_icons(png);
++    assert(!remove(png));
+     /* White coverage, not transparent RGB, must determine the edge color. */
+     uint32_t straight[] = {0xffffffff, 0x00ff0000, 0x0000ff00, 0x000000ff};
+     draw_resample_argb(straight, 1, 1, straight, 2, 2);
+diff --git a/glyph/lib/glyph/draw.c b/glyph/lib/glyph/draw.c
+index c649490..6938305 100644
+--- a/glyph/lib/glyph/draw.c
++++ b/glyph/lib/glyph/draw.c
+@@ -402,6 +402,42 @@ static uint32_t cover_mix(uint32_t a, uint32_t b, unsigned weight)
+     return ((rb >> 8) & 0xff00ff) | ((g >> 8) & 0xff00);
+ }
+
++/* The first light travels up from the lake, then recedes to the exact
++ * wallpaper. Work from the clean frame every time, even if frames drop.
++ * Eight-pixel spans share a tint. Neither scanout reads nor a second
++ * wallpaper decode are needed. */
++void draw_sunrise(surface_t *dst, const surface_t *src, unsigned ms)
++{
++    if (src->w <= 0 || src->h <= 0 || src->w != dst->w || src->h != dst->h) return;
++    int t = (ms < GLYPH_DAWN_MS ? ms : GLYPH_DAWN_MS);
++    int sun = src->w*69/100;
++    for (int y = 0; y < src->h; ++y) {
++        uint32_t *out = dst->buf + y*dst->pitch;
++        const uint32_t *in = src->buf + y*src->pitch;
++        int dy = y*1024/src->h - 570;
++        if (dy < 0) dy = -dy;
++        for (int x = 0; x < src->w; x += 8) {
++            int dx = (x-sun)*1024/src->w;
++            if (dx < 0) dx = -dx;
++            int edge = dx/2 + dy*3/4;
++            int phase = t - edge;
++            int shade = 0;
++            uint32_t tint = 0x090f34;
++            if (phase < 0) {
++                shade = (-phase)*128/(edge+128);
++            } else if (phase < 816) {
++                int light = phase < 272 ? phase : (816-phase)/2;
++                int strength = 72 - dx/12 - dy/16;
++                if (strength > 0) shade = strength*light/272;
++                tint = 0xffd499;
++            }
++            int end = x+8 < src->w ? x+8 : src->w;
++            for (int i = x; i < end; ++i)
++                out[i] = shade ? cover_mix(in[i],tint,shade) : in[i];
++        }
++    }
++}
++
+ void draw_cover(surface_t *dst, const uint32_t *src, int sw, int sh)
+ {
+     int w = dst->w, h = dst->h;
+diff --git a/glyph/lib/glyph/draw.h b/glyph/lib/glyph/draw.h
+index a20ab73..347a0d7 100644
+--- a/glyph/lib/glyph/draw.h
++++ b/glyph/lib/glyph/draw.h
+@@ -25,6 +25,9 @@ void draw_blit(surface_t *dst, int dx, int dy, const uint32_t *src, int sw, int
+ /* Opaque, tightly packed wallpaper. Fill the target with a centered,
+  * aspect-preserving crop, sampling at pixel centers. */
+ void draw_cover(surface_t *dst, const uint32_t *src, int sw, int sh);
++/* Timed light over a cached scene. Same-size src and dst may alias. */
++enum { GLYPH_DAWN_MS = 1600 };
++void draw_sunrise(surface_t *dst, const surface_t *src, unsigned elapsed_ms);
+ void draw_line(surface_t *s, int x0, int y0, int x1, int y1, uint32_t color);
+ void draw_circle(surface_t *s, int cx, int cy, int r, uint32_t color);
+ void draw_circle_filled(surface_t *s, int cx, int cy, int r, uint32_t color);
+diff --git a/glyph/lib/glyph/draw_test.c b/glyph/lib/glyph/draw_test.c
+index f95b659..4e2d31e 100644
+--- a/glyph/lib/glyph/draw_test.c
++++ b/glyph/lib/glyph/draw_test.c
+@@ -262,6 +262,26 @@ int main(int argc, char **argv)
+     assert(out);
+     if (*argv[1]) { g_font_ui = font_load(argv[1]); assert(g_font_ui); }
+     if (*argv[2]) { g_font_mono = font_load(argv[2]); assert(g_font_mono); }
++    /* Dark outside the horizon at entry, warm at the light crest, exact
++     * resting image at completion. Check both the compositor and greeter
++     * paths, including their final partial span and unequal pitches. */
++    uint32_t pixels[20*16], other[22*16], live[20*16];
++    surface_t original = {pixels,19,16,20}, shown = {other,19,16,22};
++    surface_t desktop = {live,19,16,20};
++    for (int i=0;i<20*16;i++) pixels[i] = 0x607080;
++    for (unsigned t=0; t<=GLYPH_DAWN_MS; t+=100) {
++        memset(other,0xcc,sizeof(other));
++        memcpy(live,pixels,sizeof(pixels));
++        draw_sunrise(&shown,&original,t);
++        draw_sunrise(&desktop,&desktop,t);
++        for (int i=0;i<16;i++) {
++            assert(!memcmp(other+i*22,live+i*20,19*4));
++            assert(other[i*22+19] == 0xcccccccc && live[i*20+19] == 0x607080);
++            if (t == GLYPH_DAWN_MS) assert(!memcmp(other+i*22,pixels+i*20,19*4));
++        }
++        if (!t) assert(other[0] < pixels[0]);
++        if (t == 400) assert(other[9*22+15] > pixels[9*20+15]);
++    }
+     check_blur();
+     for (int i = 0; i < 64*64; ++i) {
+         int dx = i%64-32, dy = i/64-32, d = dx*dx+dy*dy;
+diff --git a/glyph/lib/glyph/image_load.c b/glyph/lib/glyph/image_load.c
+index a9431cc..21aee06 100644
+--- a/glyph/lib/glyph/image_load.c
++++ b/glyph/lib/glyph/image_load.c
+@@ -81,22 +81,21 @@ load_pixels(const char *path, glyph_pixbuf_t *out, int icon)
+         return -EINVAL;
+     }
+
+-    uint32_t *px = malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+-    if (!px) { stbi_image_free(rgba); return -ENOMEM; }
+-
++    /* stb returned four bytes per pixel from STBI_MALLOC (malloc). Repack
++     * in place so decoding a wallpaper does not allocate a second frame.
++     * Read all four channels before overwriting the source pixel. */
++    uint32_t *px = (uint32_t *)(void *)rgba;
+     int has_alpha = comp == 2 || comp == 4;
+     long n = (long)w * h;
+     for (long i = 0; i < n; i++) {
+         unsigned char r = rgba[i * 4 + 0];
+         unsigned char g = rgba[i * 4 + 1];
+         unsigned char b = rgba[i * 4 + 2];
+-        px[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+-        if (icon) {
+-            uint32_t alpha = has_alpha ? rgba[i * 4 + 3] : (px[i] ? 255 : 0);
+-            px[i] |= alpha << 24;
+-        }
++        uint32_t rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
++        uint32_t alpha = 0;
++        if (icon) alpha = has_alpha ? rgba[i * 4 + 3] : (rgb ? 255 : 0);
++        px[i] = rgb | (alpha << 24);
+     }
+-    stbi_image_free(rgba);
+
+     out->px = px;
+     out->w  = w;
+diff --git a/lumen/Makefile b/lumen/Makefile
+index 1cf8b0a..78c61b3 100644
+--- a/lumen/Makefile
++++ b/lumen/Makefile
+@@ -38,7 +38,7 @@ $(SDK): | toolkit/.ready
+ lumen.elf: $(SRCS) $(wildcard src/*.h) VERSION toolkit/.ready $(wildcard toolkit/include/*.h toolkit/lib/*.a)
+ 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -lglyph
+
+-lumen.hpkg: lumen.elf tools/pack.sh tools/pack-wallpaper.py pkg/caps.d/lumen assets/LoricaOS.png assets/wallpaper.raw assets/logo.raw \
++lumen.hpkg: lumen.elf tools/pack.sh tools/pack-wallpaper.py pkg/caps.d/lumen assets/LoricaOS.png assets/wallpaper.raw assets/logo.raw assets/logo.png \
+             assets/afterglow.png assets/dawn.png assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf
+ 	sh tools/pack.sh
+
+@@ -53,7 +53,7 @@ test:
+ 	g="$(GLYPH_SRC)/lib/glyph"; \
+ 	python3 tools/pack-wallpaper.py assets/wallpaper.raw "$$t/wallpaper.png"; \
+ 	$(HOSTCC) $(TEST_CFLAGS) -I"$$g" tests/wallpaper.c "$$g"/image_load.c -lm -o "$$t/wallpaper"; \
+-	"$$t/wallpaper" assets/wallpaper.raw "$$t/wallpaper.png" assets/afterglow.png assets/dawn.png; \
++	"$$t/wallpaper" assets/wallpaper.raw "$$t/wallpaper.png" assets/afterglow.png assets/dawn.png assets/logo.raw assets/logo.png; \
+ 	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" -I"$(GLYPH_SRC)/lib/citadel" \
+ 	    tests/desktop.c src/compositor.c src/scene.c src/switcher.c src/about.c \
+ 	    src/error_viewer.c "$$g"/launch.c \
+diff --git a/lumen/src/compositor.h b/lumen/src/compositor.h
+index eed36a4..58df07c 100644
+--- a/lumen/src/compositor.h
++++ b/lumen/src/compositor.h
+@@ -93,6 +93,7 @@ typedef struct {
+
+     /* Wallpaper (optional) */
+     wallpaper_t wallpaper;
++    unsigned long long dawn_started;
+
+     /* Global window ids + a dirty flag so the dock gets an updated window list
+      * (open/minimized/focused) once per frame when the set or its state changes. */
+diff --git a/lumen/src/main.c b/lumen/src/main.c
+index f9f8a1f..c1a290b 100644
+--- a/lumen/src/main.c
++++ b/lumen/src/main.c
+@@ -448,6 +448,12 @@ main(int argc, char **argv)
+     load_wallpaper(&comp.wallpaper);
+     comp_fit_wallpaper(&comp);
+     boot_mark("lumen-wallpaper");
++    if (getenv("LUMEN_SUNRISE")) {
++        struct timespec ts;
++        unsetenv("LUMEN_SUNRISE");
++        if (glyph_theme_animations() && !clock_gettime(CLOCK_MONOTONIC,&ts))
++            comp.dawn_started = ts.tv_sec*1000ULL + ts.tv_nsec/1000000;
++    }
+
+     comp_composite(&comp);
+     boot_mark("lumen-composited");
+diff --git a/lumen/src/scene.c b/lumen/src/scene.c
+index 73a2823..ea6afcd 100644
+--- a/lumen/src/scene.c
++++ b/lumen/src/scene.c
+@@ -128,6 +128,12 @@ int comp_has_anim(compositor_t *c)
+ {
+     unsigned long long now = now_ms();
+     int active = 0;
++    if (c->dawn_started) {
++        c->full_redraw = 1; /* also replace the very last tinted frame */
++        if (!glyph_theme_animations() || now-c->dawn_started >= GLYPH_DAWN_MS)
++            c->dawn_started = 0;
++        else active = 1;
++    }
+     if (c->focus_glow) {
+         int show = glyph_theme_animations() && c->focused && !c->drag_win &&
+                    !c->frame && !switcher_active();
+@@ -941,6 +947,8 @@ static int repaint_stack(compositor_t *c, glyph_window_t *under)
+     if (!c->ndirty) return 0;
+     for (int i = 0; i < c->ndirty; ++i)
+         background(c,c->dirty_rects[i]);
++    if (c->dawn_started)
++        draw_sunrise(&c->back,&c->back,now_ms()-c->dawn_started);
+     for (int i = 0; i < c->nwindows; ++i) {
+         glyph_window_t *w = c->windows[i];
+         if (!paint[i]) continue;
+diff --git a/lumen/tests/wallpaper.c b/lumen/tests/wallpaper.c
+index a4f9274..8b6c6e8 100644
+--- a/lumen/tests/wallpaper.c
++++ b/lumen/tests/wallpaper.c
+@@ -4,15 +4,15 @@
+ #include <image_load.h>
+ #include <stdio.h>
+
+-int main(int argc, char **argv)
++static void compare_raw(const char *original, const char *png, int icon)
+ {
+-    assert(argc == 5);
+-    FILE *raw = fopen(argv[1], "rb");
++    FILE *raw = fopen(original, "rb");
+     assert(raw);
+     uint32_t dims[2];
+     assert(fread(dims, sizeof(dims), 1, raw) == 1);
+     glyph_pixbuf_t image;
+-    assert(glyph_pixbuf_load_file(argv[2], &image) == 0);
++    assert((icon ? glyph_pixbuf_load_icon(png, &image)
++                 : glyph_pixbuf_load_file(png, &image)) == 0);
+     assert(dims[0] == (uint32_t)image.w && dims[1] == (uint32_t)image.h);
+     for (int y = 0; y < image.h; ++y) {
+         for (int x = 0; x < image.w; ++x) {
+@@ -24,6 +24,15 @@ int main(int argc, char **argv)
+     assert(fgetc(raw) == EOF && !ferror(raw));
+     fclose(raw);
+     glyph_pixbuf_free(&image);
++}
++
++int main(int argc, char **argv)
++{
++    assert(argc == 7);
++    compare_raw(argv[1], argv[2], 0);
++    /* The fast greeter path must preserve every raw pixel, including alpha. */
++    compare_raw(argv[5], argv[6], 1);
++    glyph_pixbuf_t image;
+     uint32_t sky[2];
+     for (int i = 0; i < 2; ++i) {
+         assert(glyph_pixbuf_load_file(argv[3+i], &image) == 0);
+diff --git a/lumen/tools/pack.sh b/lumen/tools/pack.sh
+index 9b3467c..90a0d3d 100755
+--- a/lumen/tools/pack.sh
++++ b/lumen/tools/pack.sh
+@@ -7,7 +7,7 @@
+ #   bin/lumen                       the compositor (stripped)
+ #   etc/aegis/caps.d/lumen          its least-privilege compositor policy
+ #   usr/share/fonts/                Lorica Sans and Lorica Mono
+-#   usr/share/logo.raw, wallpaper.png, dawn.png, ridge.png
++#   usr/share/logo.png, logo.raw, wallpaper.png, dawn.png, ridge.png
+ #   usr/share/icons/lorica/LoricaOS.png    shell and Welcome badge
+ set -eu
+ cd "$(dirname "$0")/.."
+@@ -30,7 +30,7 @@ cp pkg/caps.d/lumen "$STAGE/etc/aegis/caps.d/lumen"
+ install -m 0644 assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf "$STAGE/usr/share/fonts/"
+ mkdir -p "$STAGE/usr/share/icons/lorica"
+ cp assets/LoricaOS.png "$STAGE/usr/share/icons/lorica/"
+-cp assets/logo.raw "$STAGE/usr/share/"
++cp assets/logo.png assets/logo.raw "$STAGE/usr/share/"
+ install -m 0644 assets/afterglow.png "$STAGE/usr/share/wallpaper.png"
+ install -m 0644 assets/dawn.png "$STAGE/usr/share/dawn.png"
+ python3 tools/pack-wallpaper.py assets/wallpaper.raw "$STAGE/usr/share/ridge.png"
+diff --git a/bastion/README.md b/bastion/README.md
+index cf73092..04f07d3 100644
+--- a/bastion/README.md
++++ b/bastion/README.md
+@@ -18,8 +18,11 @@ compositor. It is a standalone component of the Lumen desktop, distributed as a
+   does not resolve to graphical mode.
+ - The `greeter` policy runs one Bastion per login. Only Vigil's initial
+   `--boot` launch consults `/proc/cmdline` for `bastion_autologin=USER` or
+-  `/etc/aegis/autologin` and plays the startup sound. `--manual` after
+-  sign-out, failure or service restart always presents the empty greeter.
++  `/etc/aegis/autologin`. On this launch a background player starts
++  `/usr/share/startup.mp3` with the first greeter frame, or with Lumen's
++  first desktop frame for automatic sign-in. Missing audio is silent.
++  Locking and unlocking never replay the sound. `--manual` after sign-out,
++  failure or service restart presents the empty greeter silently.
+ - On successful authentication it binds the verified uid/gid, changes group
+   and user, and spawns the compositor with the account's home. This is not
+   administrator authorization.
+diff --git a/bastion/src/greeter.c b/bastion/src/greeter.c
+index 96c9457..416ce81 100644
+--- a/bastion/src/greeter.c
++++ b/bastion/src/greeter.c
+@@ -32,7 +32,9 @@ static void backdrop(greeter_t *g, const char *wallpaper, const char *logo)
+     int width = glyph_px(&g->ui, 176);
+     int y = (s->h - glyph_px(&g->ui, HEIGHT)) / 4 - width * 3 / 32;
+     if (y > s->h/14) y = s->h/14;
+-    if (y >= SP_2 && !glyph_draw_wordmark(s, logo, g->x, y, width))
++    /* Older desktop packages only ship the raw wordmark. */
++    if (y >= SP_2 && !glyph_draw_wordmark(s, logo, g->x, y, width) &&
++        !glyph_draw_wordmark(s, "/usr/share/logo.raw", g->x, y, width))
+         draw_text_ui(s, g->x, y, "LoricaOS", 0xffffff);
+ }
+
+diff --git a/bastion/src/main.c b/bastion/src/main.c
+index f40d678..4e8cbe5 100644
+--- a/bastion/src/main.c
++++ b/bastion/src/main.c
+@@ -3,7 +3,6 @@
+ #define _GNU_SOURCE
+ #include "greeter.h"
+ #include "session.h"
+-#include <audio.h>
+ #include <auth.h>
+ #include <font.h>
+ #include <glyph_cursor.h>
+@@ -23,7 +22,7 @@
+ #include <unistd.h>
+
+ extern char **environ;
+-enum { SYS_FB_MAP = 513, SYS_PRESENT = 515, AUDIO_SR = 48000 };
++enum { SYS_FB_MAP = 513, SYS_PRESENT = 515 };
+
+ typedef struct {
+     uint64_t addr;
+@@ -36,49 +35,45 @@ typedef struct __attribute__((packed)) {
+ } mouse_event_t;
+
+ static surface_t fb;
+-static int diagnostics, live;
++static int diagnostics, live, sunrise;
+ static char username[64], home[256];
+ static int session_uid, session_gid;
+
+-static void gen_chime(int fd)
++/* Start the worker before the greeter opens the mouse or collects input.
++ * A single byte releases it on the first presented frame. A failed launch
++ * closes the pipe without a cue, and Lumen cannot keep the writer alive. */
++static int startup_fd = -1;
++
++static int prepare_startup_sound(int display)
+ {
+-    int total = AUDIO_SR * 35 / 100;
+-    int attack = AUDIO_SR / 50;
+-    int16_t chunk[256 * 2];
+-    int i = 0;
+-    while (i < total) {
+-        int n = 0;
+-        for (; n < 256 && i < total; n++, i++) {
+-            int freq = (i < total / 2) ? 523 : 698;
+-            int period = AUDIO_SR / freq;
+-            int half = period / 2;
+-            int ph = i % period;
+-            int v = (ph < half) ? (-7000 + (2 * 7000 * ph) / half)
+-                                : (7000 - (2 * 7000 * (ph - half)) / half);
+-            int env = 256;
+-            if (i < attack) env = i * 256 / attack;
+-            else if (i > total - attack) env = (total - i) * 256 / attack;
+-            chunk[n*2] = chunk[n*2+1] = (int16_t)(v * env / 256);
+-        }
+-        write(fd, chunk, (size_t)n * 2 * sizeof(int16_t));
++    int cue[2];
++    if (pipe2(cue,O_CLOEXEC)) return -1;
++    pid_t child = fork();
++    if (child != 0) {
++        close(cue[0]);
++        if (child < 0) { close(cue[1]); return -1; }
++        /* Only reap the intermediary. Vigil reaps the player. */
++        while (waitpid(child,NULL,0) < 0 && errno == EINTR) {}
++        return cue[1];
+     }
++    close(display);
++    close(cue[1]);
++    if (fork() != 0) _exit(0);
++    /* A fork alone cannot play audio on Aegis. Exec a fixed, ordinary
++     * userland player with no display, input devices or session policy. */
++    if (dup2(cue[0],STDIN_FILENO) != STDIN_FILENO) _exit(1);
++    close(cue[0]);
++    char *args[] = {"startup-chime",NULL};
++    execve("/bin/startup-chime",args,environ);
++    _exit(1);
+ }
+
+-/* Keep audio playback off the first paint path. */
+-static void play_startup_sound(int display)
++static void play_startup_sound(void)
+ {
+-    pid_t c = fork();
+-    if (c < 0) return;
+-    if (c > 0) { waitpid(c, NULL, 0); return; }
+-    close(display);
+-    if (fork() != 0) _exit(0);
+-    int fd = open("/dev/audio", O_WRONLY);
+-    if (fd >= 0) {
+-        if (audio_play_file(fd, "/usr/share/startup.mp3") != 0)
+-            gen_chime(fd);
+-        close(fd);
+-    }
+-    _exit(0);
++    if (startup_fd < 0) return;
++    while (write(startup_fd,"R",1) < 0 && errno == EINTR) {}
++    close(startup_fd);
++    startup_fd = -1;
+ }
+
+ /* Keep the authenticated identity transition in the process that performed
+@@ -136,6 +131,8 @@ static pid_t spawn_lumen(int *request, int *resume, int display)
+         if (setenv("PATH", "/bin", 1) || setenv("HOME", home, 1) ||
+             setenv("USER", username, 1) || setenv("TERM", "dumb", 1) ||
+             chdir(home)) _exit(127);
++        /* Only a first-frame autologin skips prompt() above. */
++        if (sunrise) setenv("LUMEN_SUNRISE","1",1);
+         char *args[] = {"lumen", "--bastion", write_fd, read_fd, display_fd, NULL};
+         execve("/bin/lumen", args, environ);
+         _exit(127);
+@@ -175,6 +172,13 @@ static int move(int pos, int delta, int limit)
+     return pos < 0 ? 0 : pos >= limit ? limit-1 : pos;
+ }
+
++static uint64_t now_ms(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC,&ts)) return 0;
++    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
+ /* Release all screen-sized storage before giving Lumen the display. */
+ static int prompt(int session_fd)
+ {
+@@ -182,8 +186,12 @@ static int prompt(int session_fd)
+     configure_input();
+     /* Cover the previous frame before loading assets, even if allocation
+      * fails. Never fade a user's open documents into the lock screen. */
+-    draw_fill_rect(&fb, 0,0,fb.w,fb.h,0x101320);
+-    syscall(SYS_PRESENT, 0L);
++    int first = sunrise && !locked;
++    sunrise = 0;
++    if (!first) {
++        draw_fill_rect(&fb, 0,0,fb.w,fb.h,0x101320);
++        syscall(SYS_PRESENT, 0L);
++    }
+     size_t bytes = (size_t)fb.pitch*fb.h*4;
+     surface_t back = fb;
+     back.buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+@@ -193,8 +201,9 @@ static int prompt(int session_fd)
+     glyph_cursor_init(&fb);
+     greeter_t view;
+     greeter_open(&view, &back, locked ? username : NULL,
+-                 glyph_theme_wallpaper_path(0,glyph_theme_light()), "/usr/share/logo.raw");
++                 glyph_theme_wallpaper_path(0,glyph_theme_light()), "/usr/share/logo.png");
+     view.live = live;
++    uint64_t dawn = first && glyph_theme_animations() ? now_ms() : 0;
+     char diagnostic[96] = "";
+     int show_diag = diagnostics && !locked, announced = 0, result = 0;
+     while (!result) {
+@@ -205,11 +214,18 @@ static int prompt(int session_fd)
+                 view.dirty = 1;
+             }
+         }
+-        if (greeter_draw(&view, time(NULL), show_diag ? diagnostic : NULL)) {
++        if (greeter_draw(&view, time(NULL), show_diag ? diagnostic : NULL) || dawn) {
+             glyph_cursor_hide();
+-            memcpy(fb.buf,back.buf,bytes);
++            uint64_t elapsed = dawn ? now_ms() - dawn : 0;
++            if (dawn && elapsed < GLYPH_DAWN_MS) {
++                draw_sunrise(&fb,&back,elapsed);
++            } else {
++                dawn = 0;
++                memcpy(fb.buf,back.buf,bytes);
++            }
+             if (cursor) glyph_cursor_show(x,y);
+             syscall(SYS_PRESENT, 0L);
++            if (!locked && !announced) play_startup_sound();
+         }
+         if (!announced) {
+             dprintf(2,"[BASTION] %s ready\n",locked ? "lock" : "greeter");
+@@ -229,12 +245,18 @@ static int prompt(int session_fd)
+         int count = 1;
+         if (mouse >= 0) fds[count++] = (struct pollfd){mouse,POLLIN,0};
+         if (locked) fds[count++] = (struct pollfd){session_fd,POLLIN,0};
+-        int n = poll(fds, count, show_diag ? 500 : 250);
++        int n = poll(fds, count, dawn ? 20 : show_diag ? 500 : 250);
+         if (n < 0 && errno == EINTR) continue;
+         if (n < 0 || (locked && fds[count-1].revents)) {
+             result = -1; /* No unlock if Lumen went away while locked. */
+             break;
+         }
++        /* Input finishes the reveal on the next paint. Never consume
++         * the first keystroke or make the user wait for an animation. */
++        if (dawn && n > 0) {
++            view.dirty = 1;
++            dawn = 0;
++        }
+         unsigned char key;
+         while (read(0,&key,1) == 1) {
+             if (show_diag) {
+@@ -295,6 +317,7 @@ int main(int argc, char **argv)
+         dprintf(2,"[BASTION] display bind failed: errno=%d\n",errno);
+         return 1;
+     }
++    sunrise = boot && strstr(cmd,"splash=sunrise");
+     diagnostics = strstr(cmd,"greeter_diag") != NULL;
+     live = strstr(cmd,"aegis_live=1") != NULL;
+     /* Only Vigil's first launch may consult live/test autologin policy. */
+@@ -310,8 +333,8 @@ int main(int argc, char **argv)
+         info.width < 320 || info.height < 320 || info.pitch/4 < info.width) return 1;
+     fb = (surface_t){(uint32_t *)(uintptr_t)info.addr,info.width,info.height,info.pitch/4};
+     font_init();
+-    if (boot) play_startup_sound(display);
+     signal(SIGPIPE, SIG_IGN);
++    if (boot) startup_fd = prepare_startup_sound(display);
+
+     int ready = 0;
+     if (*automatic && strlen(automatic) < sizeof(username)) {
+@@ -324,7 +347,7 @@ int main(int argc, char **argv)
+     pid_t pid = spawn_lumen(&request, &resume, display);
+     close(display);
+     if (pid < 0) return 1;
+-    int result = bastion_session(pid,request,resume,prompt);
++    int result = bastion_session(pid,request,resume,prompt,play_startup_sound);
+     if (result == BASTION_DRAIN) {
+         dprintf(2,"[BASTION] reviewed logout needs scope drain\n");
+         return BASTION_DRAIN;
+diff --git a/bastion/src/session.c b/bastion/src/session.c
+index fde18bb..e28ce2f 100644
+--- a/bastion/src/session.c
++++ b/bastion/src/session.c
+@@ -24,7 +24,8 @@ static long long now_ms(void)
+     return (long long)t.tv_sec*1000 + t.tv_nsec/1000000;
+ }
+
+-int bastion_session(pid_t pid, int request, int resume, int (*lock)(int))
++int bastion_session(pid_t pid, int request, int resume, int (*lock)(int),
++                    void (*presented)(void))
+ {
+     struct pollfd pipe = {request,POLLIN,0};
+     int ready = 0, draining = 0, signed_out = 0;
+@@ -49,6 +50,7 @@ int bastion_session(pid_t pid, int request, int resume, int (*lock)(int))
+         if (n != 1) break;
+         if (!ready && byte == 'R') {
+             ready = 1;
++            presented();
+         } else if (draining) {
+             if (byte != 'S') draining = 0;
+             else signed_out = 1;
+diff --git a/bastion/src/session.h b/bastion/src/session.h
+index 6dff9c5..add6ef1 100644
+--- a/bastion/src/session.h
++++ b/bastion/src/session.h
+@@ -6,6 +6,8 @@
+ #define BASTION_DRAIN 124
+ /* Takes both pipe ends and is the sole waiter for this child. Return
+  * zero for a reviewed sign-out and clean wait, BASTION_DRAIN for an
+- * explicit handoff, and -1 for a failed session. */
+-int bastion_session(pid_t pid, int request, int resume, int (*lock)(int));
++ * explicit handoff, and -1 for a failed session. Call presented once
++ * when Lumen reports its first frame, before any lock requests. */
++int bastion_session(pid_t pid, int request, int resume, int (*lock)(int),
++                    void (*presented)(void));
+ #endif
+diff --git a/bastion/tests/session.c b/bastion/tests/session.c
+index 49761ab..82d8bf4 100644
+--- a/bastion/tests/session.c
++++ b/bastion/tests/session.c
+@@ -7,11 +7,17 @@
+ #include <sys/wait.h>
+ #include <unistd.h>
+
+-static int prompts, allow;
++static int prompts, allow, frames;
++static void presented(void)
++{
++    assert(!frames && !prompts);
++    ++frames;
++}
++
+ static int entered[2];
+ static int prompt(int fd)
+ {
+-    assert(fd >= 0);
++    assert(fd >= 0 && frames == 1);
+     ++prompts;
+     if (allow == 2) {
+         /* The manager entered its lock prompt, then the desktop went
+@@ -28,7 +34,7 @@ static void check(const char *bytes, int code, int unlock, int expected)
+ {
+     int request[2], resume[2], observed[2];
+     assert(!pipe(request) && !pipe(resume) && !pipe(observed) && !pipe(entered));
+-    prompts = 0;
++    prompts = frames = 0;
+     allow = unlock;
+     pid_t child = fork();
+     assert(child >= 0);
+@@ -59,7 +65,8 @@ static void check(const char *bytes, int code, int unlock, int expected)
+     close(resume[0]);
+     close(observed[1]);
+     close(entered[0]);
+-    assert(bastion_session(child,request[0],resume[1],prompt) == expected);
++    assert(bastion_session(child,request[0],resume[1],prompt,presented) == expected);
++    assert(frames == (bytes[0] == 'R'));
+     close(entered[1]);
+     char ok;
+     assert(read(observed[0],&ok,1) == 1 && ok == 'Y');
+@@ -74,6 +81,7 @@ static void stalled_drain(void)
+ {
+     int request[2], resume[2], release[2];
+     assert(!pipe(request) && !pipe(resume) && !pipe(release));
++    prompts = frames = 0;
+     pid_t child = fork();
+     assert(child >= 0);
+     if (!child) {
+@@ -89,7 +97,8 @@ static void stalled_drain(void)
+     close(request[1]);
+     close(resume[0]);
+     close(release[0]);
+-    assert(bastion_session(child,request[0],resume[1],prompt) == -1);
++    assert(bastion_session(child,request[0],resume[1],prompt,presented) == -1);
++    assert(frames == 1);
+     assert(waitpid(child,NULL,WNOHANG) == 0);
+     assert(write(release[1],"x",1) == 1);
+     close(release[1]);

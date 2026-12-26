@@ -66,6 +66,14 @@ int test_setpgid(pid_t pid, pid_t group)
     return setpgid(pid,group);
 }
 
+pid_t test_getpgid(pid_t pid)
+{
+    const char *error = getenv("STSH_TEST_GETPGID");
+    if (!error) return getpgid(pid);
+    errno = !strcmp(error, "unsupported") ? ENOSYS : EPERM;
+    return -1;
+}
+
 void caps_init(void) {}
 int has_cap_delegate(void) { return 0; }
 int caps_builtin(int n, char **v) { (void)n;(void)v; if(capless)_exit(124); puts("fresh-caps"); return 0; }
@@ -73,6 +81,7 @@ int grant_builtin(int n, char **v) { (void)n;(void)v; return 1; }
 int sandbox_builtin(int n, char **v, char **e) { (void)n;(void)v;(void)e; return 1; }
 int admin_builtin(int n, char **v) { (void)n;(void)v; return 1; }
 int deadmin_builtin(void) { return 0; }
+#ifndef STSH_REAL_EDITOR
 void hist_init(int n) { (void)n; }
 void hist_add(const char *s) { (void)s; }
 void hist_save(void) {}
@@ -92,3 +101,4 @@ int editor_readline(const char *p, char *buf, int n)
     if (len && buf[len-1]=='\n') buf[--len]='\0';
     return len;
 }
+#endif

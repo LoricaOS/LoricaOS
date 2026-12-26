@@ -1,15 +1,18 @@
 MUSL_DIR   = ../../../build/musl-dynamic
 CC         = $(MUSL_DIR)/usr/bin/musl-gcc
 CFLAGS     = -O2 -fno-pie -no-pie -Wall -Wl,--build-id=none \
-             -I../../lib/glyph \
+             -I../../lib/glyph -I../../lib/glyph/audio \
              -I../../lib/libinstall
 TARGET     = gui-installer.elf
 GLYPH      = ../../lib/glyph/libglyph.a
 LIBINSTALL = ../../lib/libinstall/libinstall.a
 BEARSSL    = ../../../build/bearssl-install
 
-$(TARGET): main.c $(GLYPH) $(LIBINSTALL)
-	$(CC) $(CFLAGS) -o $@ main.c \
+AUDIO = ../../lib/glyph/audio
+SRCS = main.c scene.c music.c $(AUDIO)/audio.c
+
+$(TARGET): $(SRCS) scene.h music.h $(wildcard $(AUDIO)/*.h) $(GLYPH) $(LIBINSTALL) Makefile
+	$(CC) $(CFLAGS) -o $@ $(SRCS) \
 	    -L../../lib/libinstall -linstall \
 	    -L../../lib/glyph -lglyph \
 	    -L$(BEARSSL)/lib -lbearssl -lcrypt

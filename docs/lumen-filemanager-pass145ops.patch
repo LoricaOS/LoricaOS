@@ -1,0 +1,1639 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -63,16 +63,69 @@
+ filter, selection and scroll position. A folder's context menu also offers
+ Open in New Tab. Each tab refreshes from disk when activated.
+ 
+-Ctrl+R renames; Ctrl+D deletes with confirmation. Ctrl+C/X/V use the
++Ctrl+R renames; Ctrl+D offers Trash. Ctrl+C/X/V use the
+ session clipboard. Pasting into the source directory offers Copy As.
+ Dragging to a folder moves the item; dropping onto Editor opens it.
+ Right-click or M opens the context menu. Open With can remember an
+ extension for Editor, Images, Tunes or Video in `$HOME/.openwith`.
+ Without an override, MP4, MOV, M4V, MKV, AVI, WebM and M2TS open in Video.
+ 
+-This development branch includes recursive copy, move and delete. The
+-published 1.2.0 archive does not support copying folders. Tree operations
+-reject merges and are not transactions: failures can leave partial trees.
++## Transfers and cancellation
++
++Long operations show items and bytes processed, not an estimated total.
++Click Cancel or press Esc to stop. Files checks between entries and 16 KiB
++chunks, not inside a blocking syscall. Brief operations, including a
++same-volume rename, normally finish before the panel appears. A copy
++will not merge directories. On a name conflict cancel to skip, or choose
++another name and retry. Only a regular-file copy offers **Replace**; it
++writes and syncs a temporary file before replacing the confirmed target.
++Cancel is the default. Tab selects Replace; Tab twice selects Copy as.
++
++Tree operations are not transactions. On failure or cancellation check
++both folders: completed files and folders may remain, and cancelling
++permanent deletion cannot bring back removed entries. A cross-device
++move only unlinks a regular source after a successful synced copy,
++identity checks and a final cancellation point. Across devices a folder
++or symlink is **copied, not removed**; verify the destination before
++choosing what to do with the original. Paths are limited to 255 bytes,
++recursion to 32 levels. Directory links are not traversed. No snapshots
++or locks protect against other processes changing paths or contents
++concurrently; avoid concurrent writers and unplugging active media.
++
++## Trash and permanent deletion
++
++* **Ctrl+D → Tab → Enter** moves one eligible file to Trash. No automatic
++  fallback to permanent deletion. **Go → Trash** (`Y`) rereads the store,
++  including after a restart. Browse with the arrows; each entry shows its
++  original path, unique ID and size. Enter opens the restore confirmation;
++  Tab then Enter restores. For an occupied name choose **Restore as** (Tab
++  twice from Cancel) and type another leaf in the same folder. No existing
++  name is replaced. Recreate a missing parent yourself before restoring.
++* **Files → Delete forever** (`Ctrl+K`) bypasses Trash. This is a separate
++  confirmation, including for folders and their entire contents. In the
++  Trash browser it permanently deletes **only the selected entry**. Enter
++  alone cancels; Tab then Enter confirms. There is no empty-all, automatic
++  purge, quota or expiry. Trash uses space on the original disk.
++* This preview supports only single-link regular files beneath an absolute,
++  non-root `$HOME`, not `/mnt`, other volumes, symlinks or special files.
++  HOME, every directory below it on the path, the file and storage must
++  belong to this user, be on one device and not be group/world writable.
++  The path must have no symlink components, control characters, `.` or `..`.
++  The reserved `.Files-Trash` directory is excluded even with Show Hidden.
++  It and each unique six-character slot are private (0700). A slot holds
++  `origin` (0600, decimal inode, newline, original absolute path) and
++  `item` (the original inode). A fresh slot per move keeps duplicate
++  basenames and repeated versions separate.
++* The metadata is synced before rename. Restore creates an exclusive hard
++  link and verifies it before retiring the Trash name. On unsupported
++  filesystems, a conflict, or a full target, check both locations and retry
++  after correcting the problem. A crash or I/O error can leave a partial
++  slot, two links to one file, or a temporary copy. This is not backup or
++  crash recovery. The browser shows up to 512 validated entries and flags
++  incomplete results. Suspect slots are never automatically purged: inspect
++  the private directory manually before repairing them. Validation is not
++  protection against malicious processes with the same user's access.
++
+ Use `make check GLYPH_SRC=../glyph` for the host tree and client tests.
+ Pass `TEST_FONT=../lumen/assets/LoricaSans-Regular.ttf` to exercise the
+ desktop typeface instead of the bitmap fallback.
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -28,6 +28,7 @@
+     BACK, FORWARD, UP, HOME, ROOT, TERMINAL, REFRESH, HIDDEN, OPEN,
+     CHOOSE, OPEN_WITH, DEFAULT, EDITOR, IMAGE, AUDIO, VIDEO, REPLACE, DUPLICATE,
+     VOLUMES, DISKS, FIND, CLEAR, LIST, GRID, NEW_TAB, NEXT_TAB, CLOSE_TAB, OPEN_TAB,
++    TRASH, RESTORE, RESTORE_AS, ERASE, ERASE_TRASH, MOVE_AS,
+     SORT = 48, REVERSE, PREVIEW,
+     BREAD = 64, TAB = 80
+ };
+@@ -52,11 +53,11 @@
+ static const item_t file[] = {
+     {FOLDER,"New Folder…   Ctrl+N"}, {DOCUMENT,"New Document…   Ctrl+E"}, {CHOOSE,"Open…   Ctrl+O"},
+     {TERMINAL,"Open Terminal Here   Ctrl+T"}, {RENAME,"Rename…   Ctrl+R"},
+-    {REMOVE,"Delete…   Ctrl+D"}, {CLOSE,"Close"}
++    {REMOVE,"Move to Trash…   Ctrl+D"}, {ERASE,"Delete forever…   Ctrl+K"}, {CLOSE,"Close"}
+ };
+ static const item_t edit[] = {{COPY,"Copy"}, {CUT,"Cut"}, {PASTE,"Paste"}};
+ static const item_t go[] = {{BACK,"Back"}, {FORWARD,"Forward"}, {UP,"Up"}, {HOME,"Home"},
+-                            {VOLUMES,"Volumes"}, {DISKS,"Disk Utility"}};
++                            {VOLUMES,"Volumes"}, {DISKS,"Disk Utility"}, {TRASH,"Trash   Y"}};
+ static const item_t view[] = {{REFRESH,"Refresh"}, {HIDDEN,"Show Hidden"}, {FIND,"Filter Folder   Ctrl+F"},
+                               {LIST,"List   1"}, {GRID,"Grid   2"}, {PREVIEW,"Preview   Space"},
+                               {SORT,"Change sort   S"}, {REVERSE,"Reverse sort   R"}};
+@@ -77,6 +78,7 @@
+     int modal, dirty, error, limited;
+     char cwd[GLYPH_PATH], home[GLYPH_PATH], message[192];
+     char source[GLYPH_PATH], target[GLYPH_PATH], paste_dir[GLYPH_PATH];
++    struct stat pending;
+     tab_t tabs[MAX_TABS];
+     int active, ntabs;
+     entry_t entries[MAX_ENTRIES], *ordered[MAX_ENTRIES], *results[MAX_ENTRIES];
+@@ -316,6 +318,8 @@
+     char dir[GLYPH_PATH];
+     strcpy(dir,path);
+     int volumes = !strcmp(dir,"/mnt");
++    int rc = tree_public_path(dir,1);
++    if (rc && !(volumes && rc==-ENOENT)) { failed(rc); return 0; }
+     int mounted = !strncmp(dir,"/mnt/",5) ? volume_mode(dir) : 0;
+     if (!strncmp(dir,"/mnt/",5) && !mounted) {
+         message("Volume unavailable. Refresh Volumes or open Disk Utility.",1);
+@@ -337,6 +341,7 @@
+         struct dirent *de = readdir(d);
+         if (!de) { if (errno) fm.limited = 1; break; }
+         if (!strcmp(de->d_name,".") || !strcmp(de->d_name,"..")) continue;
++        if (!strcmp(de->d_name,TRASH_DIR)) continue;
+         if (!t->hidden && *de->d_name == '.') continue;
+         if (fm.total == MAX_ENTRIES) { fm.limited = 1; break; }
+         char full[GLYPH_PATH];
+@@ -554,15 +559,233 @@
+     fm.dirty = 1;
+ }
+ 
++/* Both operation panels are modal; the underlying list can never consume
++ * a click from the panel or redirect an in-flight paste. */
++static struct {
++    glyph_ui_t ui;
++    tree_progress_t work;
++    const char *op, *path;
++    long redraw;
++    int shown;
++} job;
++static struct {
++    glyph_ui_t ui;
++    trash_entry_t entries[MAX_ENTRIES];
++    int count, index, partial;
++} shelf;
++
++static glyph_rect_t operation_panel(glyph_ui_t *u, int height)
++{
++    surface_t *s = &fm.surface;
++    glyph_ui_begin(u,s,s->w);
++    int w = s->w < 470 ? s->w-20 : 450;
++    glyph_rect_t r = {(s->w-w)/2,(s->h-height)/2,w,height};
++    draw_blend_rect(s,0,0,s->w,s->h,0x050919,142);
++    glyph_ui_box(u,r,18,u->colors.canvas);
++    glyph_ui_outline(u,r,18,1,u->colors.line);
++    return glyph_inset(r,18);
++}
++
++static void draw_job(void)
++{
++    glyph_ui_t *u = &job.ui;
++    glyph_rect_t r = operation_panel(u,182);
++    int x = r.x, y = r.y, w = r.w;
++    const char *title = !strcmp(job.op,"delete") ? "Deleting permanently" :
++                        !strcmp(job.op,"move") ? "Moving" :
++                        !strcmp(job.op,"replace") ? "Replacing" : "Copying";
++    char line[96];
++    snprintf(line,sizeof(line),"%ju items  ·  %ju bytes",
++             (uintmax_t)job.work.items,(uintmax_t)job.work.bytes);
++    glyph_ui_heading(u,(glyph_rect_t){x,y,w,30},22,GLYPH_LEFT,title,u->colors.ink);
++    glyph_ui_text(u,(glyph_rect_t){x,y+35,w,24},17,GLYPH_LEFT,job.path,u->colors.ink);
++    glyph_ui_text(u,(glyph_rect_t){x,y+65,w,24},16,GLYPH_LEFT,line,u->colors.muted);
++    glyph_ui_button(u,CLOSE,(glyph_rect_t){x+w-146,y+108,146,36},GLYPH_PRIMARY,0,
++                    "Cancel  ·  Esc",16,GLYPH_NONE);
++}
++
++static void paint(void);
++static void handle(const lumen_event_t *ev);
++static long job_time_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC,&ts);
++    return ts.tv_sec*1000+ts.tv_nsec/1000000;
++}
++
++/* Keep this single-threaded. Only service lifecycle events and the cancel
++ * control, not arbitrary re-entrant menu, clipboard or drag operations. */
++static int cancel_job(const tree_progress_t *p)
++{
++    long now = job_time_ms();
++    if (done || (!job.shown && now < job.redraw)) return done;
++    /* Throttle drawing, not cancellation, once the panel is visible. */
++    if (now >= job.redraw) {
++        job.redraw = now+50;
++        if (!job.shown) {
++            job.shown = 1;
++            dprintf(2,"[FILES] progress op=%s items=%ju bytes=%ju\n",job.op,
++                    (uintmax_t)p->items,(uintmax_t)p->bytes);
++        }
++        fm.dirty = 1;
++        paint();
++        reap_openers();
++    }
++    for (int i=0; i<64; ++i) {
++        lumen_event_t ev;
++        int n = lumen_poll_event(fm.win->fd,&ev);
++        if (!n) break;
++        if (n < 0 || ev.type == LUMEN_EV_CLOSE_REQUEST) { done = 1; break; }
++        if (ev.type == LUMEN_EV_KEY && ev.key.pressed && ev.key.keycode == 27) return 1;
++        if (ev.type == LUMEN_EV_MOUSE &&
++            glyph_ui_pointer(&job.ui,ev.mouse.x,ev.mouse.y,ev.mouse.evtype,ev.mouse.buttons)==CLOSE)
++            return 1;
++        if (ev.type == LUMEN_EV_THEME || ev.type == LUMEN_EV_RESIZED) handle(&ev);
++    }
++    return done;
++}
++
++static void operate(int cmd, const char *from, const char *to)
++{
++    int moving = cmd==CUT || cmd==MOVE_AS || cmd==RENAME;
++    int rc = 0;
++    if ((moving || cmd==ERASE) && path_within(fm.home,from)) rc = -EPERM;
++    if (!rc && (cmd==ERASE || cmd==RENAME || cmd==MOVE_AS)) rc = tree_unchanged(from,&fm.pending);
++    if (rc) { failed(rc); return; }
++    const char *op = cmd==ERASE ? "delete" : cmd==REPLACE ? "replace" :
++                     cmd==RENAME ? "rename" : moving ? "move" : "copy";
++    job.work = (tree_progress_t){.cancel=cancel_job};
++    job.path = glyph_leaf(from);
++    job.op = op;
++    job.shown = job.ui.hover = job.ui.pressed = 0;
++    job.redraw = job_time_ms()+50;
++    fm.paste_dir[0] = 0;
++    if (cmd==ERASE) rc = remove_tree(from,0,&job.work);
++    else if (cmd==REPLACE) rc = copy_file(from,to,&fm.pending,&job.work);
++    else if (moving) rc = move_tree(from,to,&job.work);
++    else rc = copy_tree(from,to,0,&job.work);
++    job.op = NULL;
++    if (done) return;
++    if (rc < 0 && rc != -ECANCELED && !job.work.items) { failed(rc); return; }
++    fm.modal = 0;
++    char dir[GLYPH_PATH];
++    if (to) { strcpy(dir,to); glyph_parent(dir); }
++    refresh(rc >= 0 && to && !strcmp(dir,fm.cwd) ? glyph_leaf(to) : NULL);
++    if (rc < 0) {
++        char text[160];
++        const char *reason = rc == -ECANCELED ? "Cancelled" : strerror(-rc);
++        snprintf(text,sizeof(text),"%s · %ju items %s",reason,(uintmax_t)job.work.items,
++                 cmd==ERASE ? "deleted" : "copied; source kept");
++        message(text,rc != -ECANCELED);
++        dprintf(2,"[FILES] %s op=%s items=%ju bytes=%ju errno=%d\n",
++                rc == -ECANCELED ? "cancelled" : "partial",op,
++                (uintmax_t)job.work.items,(uintmax_t)job.work.bytes,-rc);
++        return;
++    }
++    if (cmd==ERASE || cmd==REPLACE)
++        dprintf(2,"[FILES] op=%s path=%s\n",op,to ? to : from);
++    else dprintf(2,"[FILES] op=%s from=%s to=%s\n",rc==TREE_COPIED?"copy":op,from,to);
++    message(rc==TREE_COPIED ? "Copied across drives · Source kept" :
++            cmd==ERASE ? "Deleted permanently" : cmd==REPLACE ? "Replaced" :
++            cmd==RENAME ? "Renamed" : moving ? "Moved" : "Copied",0);
++}
++
++static void show_trash(void)
++{
++    int count = trash_list(fm.home,shelf.entries,MAX_ENTRIES,&shelf.partial);
++    if (count < 0) { failed(count); return; }
++    shelf.count = count;
++    shelf.index = shelf.ui.hover = shelf.ui.pressed = 0;
++    fm.ui.focus = 0;
++    fm.modal = TRASH;
++    reset_pointer();
++    dprintf(2,"[FILES] trash count=%d partial=%d\n",count,shelf.partial);
++}
++
++static void draw_trash(void)
++{
++    glyph_ui_t *u = &shelf.ui;
++    glyph_rect_t r = operation_panel(u,234);
++    int x = r.x, y = r.y, w = r.w;
++    glyph_colors_t p = u->colors;
++    char text[96];
++    glyph_ui_heading(u,(glyph_rect_t){x,y,w-100,34},22,GLYPH_LEFT,"Trash",p.ink);
++    glyph_ui_button(u,BACK,(glyph_rect_t){x+w-80,y,36,34},GLYPH_NEUTRAL,
++                    !shelf.index ? GLYPH_DISABLED : 0,"",16,GLYPH_BACK);
++    glyph_ui_button(u,FORWARD,(glyph_rect_t){x+w-36,y,36,34},GLYPH_NEUTRAL,
++                    shelf.index+1>=shelf.count ? GLYPH_DISABLED : 0,"",16,GLYPH_NEXT);
++    if (shelf.count) {
++        trash_entry_t *e = &shelf.entries[shelf.index];
++        snprintf(text,sizeof(text),"%d of %d  ·  %s  ·  %jd bytes",
++                 shelf.index+1,shelf.count,e->id,(intmax_t)e->size);
++        glyph_ui_text(u,(glyph_rect_t){x,y+46,w,28},18,GLYPH_LEFT,e->origin,p.ink);
++        glyph_ui_text(u,(glyph_rect_t){x,y+77,w,24},16,GLYPH_LEFT,text,p.muted);
++    } else glyph_ui_text(u,(glyph_rect_t){x,y+46,w,28},18,GLYPH_LEFT,
++                         shelf.partial ? "No readable items" : "Trash is empty",p.ink);
++    glyph_ui_text(u,(glyph_rect_t){x,y+110,w,25},15,GLYPH_LEFT,
++                  shelf.partial ? "Partial list · Some entries could not be shown" :
++                  "Arrows to browse · Enter to restore · Esc to close",shelf.partial?p.error:p.muted);
++    int disabled = shelf.count ? 0 : GLYPH_DISABLED;
++    glyph_ui_button(u,ERASE_TRASH,(glyph_rect_t){x,y+160,146,36},GLYPH_DANGER,
++                    disabled,"Delete forever…",16,GLYPH_NONE);
++    glyph_ui_button(u,CLOSE,(glyph_rect_t){x+w-184,y+160,78,36},GLYPH_NEUTRAL,
++                    0,"Close",16,GLYPH_NONE);
++    glyph_ui_button(u,RESTORE,(glyph_rect_t){x+w-98,y+160,98,36},GLYPH_PRIMARY,
++                    disabled,"Restore…",16,GLYPH_NONE);
++}
++
++static void trash_event(const lumen_event_t *ev)
++{
++    int cmd = 0;
++    if (ev->type == LUMEN_EV_MOUSE) {
++        cmd = glyph_ui_pointer(&shelf.ui,ev->mouse.x,ev->mouse.y,ev->mouse.evtype,ev->mouse.buttons);
++    } else if (ev->type == LUMEN_EV_KEY && ev->key.pressed) {
++        switch (ev->key.keycode) {
++        case 27: cmd = CLOSE; break;
++        case 0xf1: case 0xf4: cmd = BACK; break;
++        case 0xf2: case 0xf3: cmd = FORWARD; break;
++        case 11: cmd = ERASE_TRASH; break;
++        case '\n': case '\r': cmd = RESTORE; break;
++        }
++    } else return;
++    fm.dirty = 1;
++    if (cmd==CLOSE) fm.modal = 0;
++    if (!shelf.count) return;
++    if (cmd==BACK && shelf.index) --shelf.index;
++    if (cmd==FORWARD && shelf.index+1<shelf.count) ++shelf.index;
++    trash_entry_t *entry = &shelf.entries[shelf.index];
++    if (cmd==RESTORE) {
++        begin(cmd,GLYPH_CONFIRM,"Restore to original folder?","Restore",entry->origin);
++        fm.dialog.safe_action = 1;
++        fm.dialog.alternate = "Restore as…";
++        strcpy(fm.dialog.hint,"An existing name will never be replaced.");
++    } else if (cmd==ERASE_TRASH) {
++        begin(cmd,GLYPH_CONFIRM,"Delete forever from Trash?","Delete",entry->origin);
++        snprintf(fm.dialog.error,sizeof(fm.dialog.error),"Item %s · This cannot be undone.",entry->id);
++    }
++}
++
++static void transfer_as(int cut)
++{
++    begin(cut ? MOVE_AS : DUPLICATE,GLYPH_NAME,cut ? "Move as" : "Copy as",
++          cut ? "Move" : "Copy",glyph_leaf(fm.target));
++    strcpy(fm.dialog.dir,fm.target);
++    glyph_parent(fm.dialog.dir);
++    strcpy(fm.dialog.error,"Name in use · Choose another name or cancel.");
++}
++
+ static void transfer(const char *source, const char *dir, int cut)
+ {
++    int rc = tree_public_path(source,0);
++    if (!rc) rc = tree_public_path(dir,1);
++    if (rc) { failed(rc); return; }
+     if (!strcmp(dir,"/mnt") || (!strncmp(dir,"/mnt/",5) && volume_mode(dir)!=2) ||
+         (!strncmp(source,"/mnt/",5) && !strchr(source+5,'/'))) {
+         message("Choose a writable folder, not a drive",1);
+         return;
+     }
+     char to[GLYPH_PATH];
+-    int rc = glyph_path_join(to,dir,glyph_leaf(source));
++    rc = glyph_path_join(to,dir,glyph_leaf(source));
+     if (rc) { failed(rc); return; }
+     struct stat st;
+     if (lstat(source,&st)) { failed(-errno); return; }
+@@ -582,21 +804,22 @@
+     }
+     struct stat dest;
+     if (!lstat(to,&dest)) {
++        strcpy(fm.source,source);
++        strcpy(fm.target,to);
++        dprintf(2,"[FILES] conflict path=%s\n",to);
+         if (!cut && S_ISREG(st.st_mode) && S_ISREG(dest.st_mode)) {
+-            strcpy(fm.source,source);
+-            strcpy(fm.target,to);
++            fm.pending = dest;
+             begin(REPLACE,GLYPH_CONFIRM,"Replace existing file?","Replace",glyph_leaf(to));
++            fm.dialog.alternate = "Copy as…";
+             strcpy(fm.dialog.error,"The previous contents will be lost.");
+-            dprintf(2,"[FILES] conflict path=%s\n",to);
+-        } else failed(-EEXIST);
++        } else {
++            fm.pending = st;
++            transfer_as(cut);
++        }
+         return;
+     }
+     if (errno != ENOENT) { failed(-errno); return; }
+-    rc = cut ? move_tree(source,to) : copy_tree(source,to,0);
+-    if (rc) { failed(rc); return; }
+-    dprintf(2,"[FILES] op=%s from=%s to=%s\n",cut?"move":"copy",source,to);
+-    refresh(!strcmp(dir,fm.cwd) ? glyph_leaf(to) : NULL);
+-    message(cut ? "Moved" : "Copied",0);
++    operate(cut ? CUT : COPY,source,to);
+ }
+ 
+ static void confirm(void)
+@@ -604,6 +827,7 @@
+     glyph_file_dialog_t *d = &fm.dialog;
+     const char *to = d->result;
+     int rc = 0;
++    if (*to && (rc=tree_public_path(to,0))) { failed(rc); return; }
+     switch (fm.modal) {
+     case FOLDER:
+         rc = mkdir(to,0755) ? -errno : 0;
+@@ -617,24 +841,44 @@
+             if (open_rc) { fm.modal = 0; refresh(d->name); failed(open_rc); return; }
+         }
+         break;
+-    case RENAME: {
+-        rc = move_tree(fm.source,to);
+-        if (!rc) dprintf(2,"[FILES] op=rename from=%s to=%s\n",fm.source,to);
+-        break;
+-    }
++    case RENAME: case MOVE_AS: case DUPLICATE: case REPLACE: case ERASE:
++        operate(fm.modal,fm.source,fm.modal==REPLACE ? fm.target : fm.modal==ERASE ? NULL : to);
++        return;
+     case REMOVE:
+-        rc = remove_tree(fm.source,0);
+-        if (!rc) dprintf(2,"[FILES] op=delete path=%s\n",fm.source);
+-        break;
+-    case REPLACE:
+-        to = fm.target;
+-        rc = glyph_file_copy(fm.source,to,1);
+-        if (!rc) dprintf(2,"[FILES] op=replace path=%s\n",to);
+-        break;
+-    case DUPLICATE:
+-        rc = copy_tree(fm.source,to,0);
+-        if (!rc) dprintf(2,"[FILES] op=copy from=%s to=%s\n",fm.source,to);
+-        break;
++        rc = trash_put(fm.home,fm.source,&fm.pending);
++        if (rc) {
++            failed(rc);
++            strcpy(d->error,"Trash unavailable · Check Home, owner and space.");
++            return;
++        }
++        dprintf(2,"[FILES] op=trash path=%s\n",fm.source);
++        fm.modal = 0;
++        refresh(NULL);
++        message("Moved to Trash · Y to restore",0);
++        return;
++    case RESTORE: case RESTORE_AS: case ERASE_TRASH: {
++        trash_entry_t *entry = &shelf.entries[shelf.index];
++        int erase = fm.modal == ERASE_TRASH;
++        rc = erase ? trash_delete(fm.home,entry) :
++                     trash_restore(fm.home,entry,fm.modal==RESTORE ? NULL : d->name);
++        if (rc) {
++            failed(rc);
++            if (rc==-EEXIST) {
++                strcpy(d->error,"Name in use · Restore as another name.");
++                dprintf(2,"[FILES] conflict path=%s\n",*to ? to : entry->origin);
++            }
++            return;
++        }
++        const char *result = *to ? to : entry->origin;
++        dprintf(2,"[FILES] op=%s path=%s id=%s\n",erase?"delete":"restore",result,entry->id);
++        fm.modal = 0;
++        char dir[GLYPH_PATH];
++        strcpy(dir,result);
++        glyph_parent(dir);
++        refresh(!erase && !strcmp(dir,fm.cwd) ? glyph_leaf(result) : NULL);
++        message(erase ? "Deleted permanently" : "Restored to original folder",0);
++        return;
++    }
+     case CHOOSE: rc = launch(to,0); break;
+     }
+     if (rc) { failed(rc); return; }
+@@ -661,7 +905,7 @@
+             ADD(OPEN,"Open");
+             if (!e->folder) { ADD(OPEN_WITH,"Open with…"); }
+             ADD(RENAME,"Rename…"); ADD(COPY,"Copy"); ADD(CUT,"Cut");
+-            ADD(REMOVE,"Delete…");
++            ADD(REMOVE,"Move to Trash…"); ADD(ERASE,"Delete forever…");
+         } else {
+             ADD(FOLDER,"New Folder…"); ADD(DOCUMENT,"New Document…");
+         }
+@@ -688,7 +932,8 @@
+     }
+     if (cmd==VOLUMES) { navigate("/mnt",VISIT); return; }
+     if (cmd==DISKS) { lumen_invoke(fm.win->fd,"disk-utility"); return; }
+-    if ((cmd==REMOVE || cmd==RENAME || cmd==CUT || cmd==PASTE || cmd==DOCUMENT || cmd==FOLDER) &&
++    if (cmd==TRASH) { show_trash(); return; }
++    if ((cmd==REMOVE || cmd==ERASE || cmd==RENAME || cmd==CUT || cmd==PASTE || cmd==DOCUMENT || cmd==FOLDER) &&
+         (!strcmp(fm.cwd,"/mnt") || (!strncmp(fm.cwd,"/mnt/",5) && volume_mode(fm.cwd)!=2))) {
+         message(!strcmp(fm.cwd,"/mnt") ? "Open a volume first" : "Volume unavailable or read-only",1);
+         return;
+@@ -777,11 +1022,21 @@
+             rc = lumen_copy(fm.win,cmd == COPY ? LUMEN_CLIP_FILE : LUMEN_CLIP_CUT,full);
+             if (!rc) message(cmd == COPY ? "Copied · Ctrl+V to paste" : "Cut · Ctrl+V to move",0);
+             break;
+-        case REMOVE: case RENAME:
++        case REMOVE: case ERASE: case RENAME:
++            if (lstat(full,&fm.pending)) { failed(-errno); return; }
+             strcpy(fm.source,full);
+             if (cmd == REMOVE) {
+-                begin(cmd,GLYPH_CONFIRM,e->folder?"Delete folder and contents?":"Delete file?","Delete",e->name);
+-                strcpy(fm.dialog.error,"This action cannot be undone.");
++                if (!S_ISREG(fm.pending.st_mode) || fm.pending.st_nlink != 1 ||
++                    !strcmp(fm.home,"/") || !path_within(full,fm.home)) {
++                    message("Trash supports regular files in Home only",1);
++                    return;
++                }
++                begin(cmd,GLYPH_CONFIRM,"Move to Trash?","Trash",e->name);
++                strcpy(fm.dialog.hint,"Kept in Home until you restore or delete it.");
++            } else if (cmd == ERASE) {
++                begin(cmd,GLYPH_CONFIRM,e->folder?"Delete folder and contents forever?":
++                      "Delete file forever?","Delete",e->name);
++                strcpy(fm.dialog.error,"Bypasses Trash. This cannot be undone.");
+             } else begin(cmd,GLYPH_NAME,"Rename","Rename",e->name);
+             break;
+         }
+@@ -842,6 +1097,8 @@
+     case 15: action(CHOOSE); break;
+     case 18: action(RENAME); break;
+     case 4: action(REMOVE); break;
++    case 11: action(ERASE); break;
++    case 'y': case 'Y': action(TRASH); break;
+     case 3: action(COPY); break;
+     case 24: action(CUT); break;
+     case 22: action(PASTE); break;
+@@ -1489,12 +1746,14 @@
+             glyph_rect_t line = {fm.mx+6,fm.my+6+i*32,182,32};
+             if (fm.highlight == i) glyph_ui_box(u,line,8,p.tint);
+             glyph_ui_text(u,glyph_inset4(line,0,8,0,10),16,GLYPH_LEFT,fm.menu[i].label,
+-                          fm.menu[i].cmd == REMOVE?p.error:p.ink);
++                          fm.menu[i].cmd == ERASE?p.error:p.ink);
+             if (fm.remember && fm.menu[i].cmd == DEFAULT)
+                 glyph_ui_symbol(u,(glyph_rect_t){line.x+152,line.y+6,20,20},GLYPH_CHECK,p.accent);
+         }
+     }
+-    if (fm.modal) glyph_dialog_draw(&fm.dialog,s);
++    if (job.op) draw_job();
++    else if (fm.modal==TRASH) draw_trash();
++    else if (fm.modal) glyph_dialog_draw(&fm.dialog,s);
+     lumen_window_present(fm.win);
+ }
+ 
+@@ -1527,11 +1786,20 @@
+         fm.dirty = 1;
+     } else if (ev->type == LUMEN_EV_RESIZED) {
+         if (!lumen_window_apply_resize(fm.win,ev->resized.new_w,ev->resized.new_h)) reflow();
++    } else if (fm.modal==TRASH) {
++        trash_event(ev);
+     } else if (fm.modal) {
+         if (ev->type == LUMEN_EV_MOUSE || ev->type == LUMEN_EV_KEY) {
+             int rc = glyph_dialog_event(&fm.dialog,ev);
+             fm.dirty = 1;
+             if (rc == GLYPH_CANCELLED) { fm.modal = 0; dprintf(2,"[FILES] cancelled\n"); }
++            if (rc == GLYPH_ALTERNATE && fm.modal == REPLACE) transfer_as(0);
++            if (rc == GLYPH_ALTERNATE && fm.modal == RESTORE) {
++                const char *origin = shelf.entries[shelf.index].origin;
++                begin(RESTORE_AS,GLYPH_NAME,"Restore as","Restore",glyph_leaf(origin));
++                strcpy(fm.dialog.dir,origin);
++                glyph_parent(fm.dialog.dir);
++            }
+             if (rc == GLYPH_ACCEPTED) confirm();
+         }
+     } else if (ev->type == LUMEN_EV_MENU_INVOKE) action(ev->menu.command);
+@@ -1544,7 +1812,8 @@
+         else {
+             int cut = ev->clip.kind == LUMEN_CLIP_CUT;
+             transfer(ev->clip.data,fm.cwd,cut);
+-            if (cut && !fm.error && access(ev->clip.data,F_OK) && errno == ENOENT)
++            struct stat remaining;
++            if (cut && !fm.error && lstat(ev->clip.data,&remaining) && errno == ENOENT)
+                 lumen_copy(fm.win,LUMEN_CLIP_TEXT,"");
+         }
+     } else if (ev->type == LUMEN_EV_DRAG_LEAVE) { fm.drop = -1; fm.dirty = 1; }
+diff --git a/src/tree.c b/src/tree.c
+--- a/src/tree.c
++++ b/src/tree.c
+@@ -1,29 +1,158 @@
+-/* tree.c — recursive file-tree operations for the file manager.
+- *
+- * Copy / move / delete of whole directory trees, split out of main.c so the
+- * walk (the part with recursion, symlink handling and containment rules)
+- * can be exercised on the host by test/tree_test.c without a compositor.
+- * The UI never calls rename/unlink/rmdir directly: every path goes through
+- * copy_tree / move_tree / remove_tree so files, folders and symlinks all
+- * behave the same wherever the operation was started from (^C/^V, the
+- * context menu, or a drag-and-drop).
+- */
++/* Checked file operations. No window-system dependencies. */
+ #define _GNU_SOURCE
+ #include "tree.h"
+-#include <document.h>
+ 
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+-#include <sys/stat.h>
+ #include <unistd.h>
+ 
+-/* Chunked file copy. Returns 0 on success, -errno on failure. */
+-int copy_file(const char *from, const char *to)
+-{
+-    return glyph_file_copy(from, to, 0);
++static int checkpoint(tree_progress_t *p)
++{
++    return p->cancel && p->cancel(p) ? -ECANCELED : 0;
++}
++
++static int same(const struct stat *a, const struct stat *b)
++{
++    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
++}
++
++int tree_unchanged(const char *path, const struct stat *expected)
++{
++    struct stat st;
++    if (lstat(path,&st)) return -errno;
++    return same(&st,expected) && st.st_size == expected->st_size &&
++           st.st_mode == expected->st_mode && st.st_uid == expected->st_uid &&
++           st.st_nlink == expected->st_nlink &&
++           st.st_mtim.tv_sec == expected->st_mtim.tv_sec &&
++           st.st_mtim.tv_nsec == expected->st_mtim.tv_nsec ? 0 : -ESTALE;
++}
++
++/* Reject aliases rather than trying to normalize untrusted drop/clipboard
++ * paths. A final symlink can still be copied or removed as a link. */
++static int check_path(const char *path, int directory, int lexical)
++{
++    if (!path || *path != '/') return -EINVAL;
++    if (strlen(path) >= GLYPH_PATH) return -ENAMETOOLONG;
++    if (!path[1]) return directory ? 0 : -EINVAL;
++    char buf[GLYPH_PATH];
++    strcpy(buf,path);
++    for (char *name=buf+1;;) {
++        char *next = strchr(name,'/');
++        if (next) *next = 0;
++        if (!*name || !strcmp(name,".") || !strcmp(name,"..") ||
++            !strcmp(name,TRASH_DIR)) return -EINVAL;
++        if (!lexical && (next || directory)) {
++            struct stat st;
++            if (lstat(buf,&st)) return -errno;
++            if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
++        }
++        if (!next) return 0;
++        *next = '/';
++        name = next+1;
++    }
++}
++
++int tree_public_path(const char *path, int directory)
++{
++    return check_path(path,directory,0);
++}
++
++static int write_all(int fd, const char *data, size_t len)
++{
++    while (len) {
++        ssize_t n = write(fd,data,len);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) return n ? -errno : -EIO;
++        data += n;
++        len -= n;
++    }
++    return 0;
++}
++
++/* Like Glyph's streamed copy, but yield between chunks and bind Replace
++ * to the file that was actually shown in the confirmation. */
++static int stream(const char *from, const char *to, const struct stat *replace,
++                  tree_progress_t *p, struct stat *result)
++{
++    struct stat src, opened, output, now;
++    if (lstat(from,&src)) return -errno;
++    if (!S_ISREG(src.st_mode)) return -EINVAL;
++    char tmp[GLYPH_PATH];
++    int rc = checkpoint(p);
++    if (rc) return rc;
++    if (replace) {
++        if (!S_ISREG(replace->st_mode) || same(&src,replace)) return -EINVAL;
++        if ((rc = tree_unchanged(to,replace))) return rc;
++        if (access(to,W_OK)) return -errno;
++        char dir[GLYPH_PATH];
++        if (strlen(to) >= sizeof(dir)) return -ENAMETOOLONG;
++        strcpy(dir,to);
++        glyph_parent(dir);
++        if ((rc = glyph_path_join(tmp,dir,".save-XXXXXX"))) return rc;
++    }
++    int in = open(from,O_RDONLY|O_NOFOLLOW);
++    if (in < 0) return -errno;
++    int out = -1;
++    if (fstat(in,&opened)) rc = -errno;
++    else if (!same(&src,&opened)) rc = -ESTALE;
++    else {
++        out = replace ? mkstemp(tmp) : open(to,O_WRONLY|O_CREAT|O_EXCL,0644);
++        if (out < 0) rc = -errno;
++    }
++    int created = out >= 0 && !fstat(out,&output);
++    if (!rc && !created) rc = -errno;
++    off_t copied = 0;
++    while (!rc) {
++        char buf[16384];
++        ssize_t n = read(in,buf,sizeof(buf));
++        if (n < 0 && errno == EINTR) { rc = checkpoint(p); continue; }
++        if (n < 0) { rc = -errno; break; }
++        if (!n) break;
++        if (n > src.st_size-copied) { rc = -ESTALE; break; }
++        rc = write_all(out,buf,n);
++        if (!rc) {
++            copied += n;
++            p->bytes += n;
++            rc = checkpoint(p);
++        }
++    }
++    if (close(in) && !rc) rc = -errno;
++    if (!rc && copied != src.st_size) rc = -EIO;
++    if (!rc && replace && fchmod(out,replace->st_mode & 0777)) rc = -errno;
++    if (!rc && fsync(out)) rc = -errno;
++    if (out >= 0 && close(out) && !rc) rc = -errno;
++    if (!rc) rc = checkpoint(p);
++    if (!rc) rc = tree_unchanged(from,&src);
++    const char *written = replace ? tmp : to;
++    if (created && !lstat(written,&now) && same(&now,&output)) {
++        if (!rc && now.st_size != copied) rc = -EIO;
++        if (!rc && replace) {
++            rc = tree_unchanged(to,replace);
++            if (!rc && rename(tmp,to)) rc = -errno;
++        }
++        if (rc) unlink(written);
++    } else if (!rc) rc = -ESTALE;
++    if (!rc) {
++        if (result) *result = now;
++        ++p->items;
++    }
++    return rc;
++}
++
++static int transfer_paths(const char *from, const char *to)
++{
++    int rc = tree_public_path(from,0);
++    return rc ? rc : tree_public_path(to,0);
++}
++
++int copy_file(const char *from, const char *to, const struct stat *replace, tree_progress_t *p)
++{
++    int rc = transfer_paths(from,to);
++    return rc ? rc : stream(from,to,replace,p,NULL);
+ }
+ 
+ /* Is `child` the same path as `parent`, or inside it? Used to refuse a
+@@ -38,18 +167,19 @@
+     return child[plen] == '\0' || child[plen] == '/';
+ }
+ 
+-/* Recursion cap for the tree walkers below: deeper than any real tree here,
+- * and it bounds the stack (each level holds two path buffers). */
+-#define TREE_MAX_DEPTH 32
+-
+ /* Recursively copy `from` (file, dir or symlink) to `to`. 0 or -errno.
+  * Symlinks are recreated, never followed — following one would copy
+  * whatever it points at, escaping the tree being copied. */
+-int copy_tree(const char *from, const char *to, int depth)
++int copy_tree(const char *from, const char *to, int depth, tree_progress_t *p)
+ {
+     if (depth > TREE_MAX_DEPTH) return -ELOOP;
+-    if (strlen(from) >= GLYPH_PATH || strlen(to) >= GLYPH_PATH) return -ENAMETOOLONG;
++    if (!depth) {
++        int rc = transfer_paths(from,to);
++        if (rc) return rc;
++    }
+     if (path_within(to, from)) return -EINVAL;
++    if (!strcmp(glyph_leaf(from),TRASH_DIR)) return -EPERM;
++    if (checkpoint(p)) return -ECANCELED;
+ 
+     struct stat st;
+     if (lstat(from, &st) != 0) return -errno;
+@@ -60,13 +190,16 @@
+         if (n < 0) return -errno;
+         if ((size_t)n == sizeof(target)-1) return -ENAMETOOLONG;
+         target[n] = '\0';
+-        return symlink(target, to) != 0 ? -errno : 0;
++        if (symlink(target,to)) return -errno;
++        ++p->items;
++        return 0;
+     }
+     if (!S_ISDIR(st.st_mode))
+-        return copy_file(from, to);
++        return stream(from,to,NULL,p,NULL);
+ 
+     if (mkdir(to, st.st_mode & 0777) != 0)
+         return -errno;
++    ++p->items;
+     DIR *d = opendir(from);
+     if (!d) return -errno;
+     int rc = 0;
+@@ -85,7 +218,7 @@
+             rc = -ENAMETOOLONG;
+             break;
+         }
+-        rc = copy_tree(sub_from, sub_to, depth + 1);
++        rc = copy_tree(sub_from,sub_to,depth+1,p);
+     }
+     closedir(d);
+     return rc;
+@@ -93,14 +226,20 @@
+ 
+ /* Recursively delete `path`. 0 or -errno. A symlink is unlinked, never
+  * descended — descending one would delete files outside the tree. */
+-int remove_tree(const char *path, int depth)
++static int remove_entry(const char *path, int depth, dev_t device, tree_progress_t *p)
+ {
+     if (depth > TREE_MAX_DEPTH) return -ELOOP;
++    if (!strcmp(glyph_leaf(path),TRASH_DIR)) return -EPERM;
++    if (checkpoint(p)) return -ECANCELED;
+ 
+     struct stat st;
+     if (lstat(path, &st) != 0) return -errno;
+-    if (!S_ISDIR(st.st_mode))
+-        return unlink(path) != 0 ? -errno : 0;
++    if (st.st_dev != device) return -EXDEV;
++    if (!S_ISDIR(st.st_mode)) {
++        if (unlink(path)) return -errno;
++        ++p->items;
++        return 0;
++    }
+ 
+     DIR *d = opendir(path);
+     if (!d) return -errno;
+@@ -118,27 +257,277 @@
+             rc = -ENAMETOOLONG;
+             break;
+         }
+-        rc = remove_tree(sub, depth + 1);
++        rc = remove_entry(sub,depth+1,device,p);
+     }
+     closedir(d);
+     if (rc != 0) return rc;
+-    return rmdir(path) != 0 ? -errno : 0;
+-}
+-
+-/* Move `from` to `to`, falling back to copy+delete when rename can't cross
+- * a filesystem boundary (/tmp ramfs ↔ ext2 root). 0 or -errno. */
+-int move_tree(const char *from, const char *to)
+-{
+-    if (strlen(from) >= GLYPH_PATH || strlen(to) >= GLYPH_PATH) return -ENAMETOOLONG;
++    if (checkpoint(p)) return -ECANCELED;
++    if (rmdir(path)) return -errno;
++    ++p->items;
++    return 0;
++}
++
++int remove_tree(const char *path, int depth, tree_progress_t *p)
++{
++    struct stat st;
++    int rc = tree_public_path(path,0);
++    if (rc) return rc;
++    if (lstat(path,&st)) return -errno;
++    return remove_entry(path,depth,st.st_dev,p);
++}
++
++/* Never start a second recursive walk to delete what might now be a
++ * different tree. Only a fully copied, unchanged regular file can be
++ * committed with a single unlink after the final cancellation point. */
++int move_tree(const char *from, const char *to, tree_progress_t *p)
++{
++    int rc = transfer_paths(from,to);
++    if (rc) return rc;
+     if (path_within(to,from)) return -EINVAL;
+-    struct stat dest;
++    if (checkpoint(p)) return -ECANCELED;
++    struct stat src, dest;
++    if (lstat(from,&src)) return -errno;
+     if (!lstat(to,&dest)) return -EEXIST;
+     if (errno != ENOENT) return -errno;
+-    if (rename(from, to) == 0) return 0;
++    if (rename(from,to) == 0) { ++p->items; return 0; }
+     if (errno != EXDEV) return -errno;
+-    int rc = copy_tree(from, to, 0);
+-    /* Never delete a destination we might not have created. If a tree
+-     * copy stops partway, leave both the source and any copied items. */
+-    if (rc != 0) return rc;
+-    return remove_tree(from, 0);
+-}
++    if (!S_ISREG(src.st_mode)) {
++        rc = copy_tree(from,to,0,p);
++        return rc ? rc : TREE_COPIED;
++    }
++    rc = stream(from,to,NULL,p,&dest);
++    if (rc) return rc;
++    if ((rc = checkpoint(p)) || (rc = tree_unchanged(from,&src)) ||
++        (rc = tree_unchanged(to,&dest))) return rc;
++    return unlink(from) ? -errno : 0;
++}
++
++/* Private Trash. An entry is a fresh 0700 directory containing "origin"
++ * (0600, inode LF absolute-path) and "item" (the unmodified original).
++ * No global index to rewrite, no dependency on the clock or basename.
++ * Never walk an entry recursively, even for permanent deletion. */
++struct trash_box {
++    char root[GLYPH_PATH];
++    const char *home;
++    dev_t dev;
++};
++struct slot {
++    char dir[GLYPH_PATH], info[GLYPH_PATH], item[GLYPH_PATH];
++    struct stat file, record;
++};
++
++static int owned(const char *path, dev_t dev, int directory, struct stat *st)
++{
++    if (lstat(path,st)) return -errno;
++    if (st->st_dev != dev) return -EXDEV;
++    if (st->st_uid != geteuid() || (st->st_mode & 0022)) return -EACCES;
++    if (directory ? !S_ISDIR(st->st_mode) :
++        (!S_ISREG(st->st_mode) || st->st_nlink != 1)) return -EINVAL;
++    return 0;
++}
++
++static int private_dir(const char *path, dev_t dev)
++{
++    struct stat st;
++    int rc = owned(path,dev,1,&st);
++    if (rc) return rc;
++    return (st.st_mode & 07777) == 0700 ? 0 : -EACCES;
++}
++
++static int trash_home(const char *home, struct trash_box *box)
++{
++    int rc = tree_public_path(home,1);
++    if (rc) return rc;
++    if (!strcmp(home,"/") || path_within(home,"/mnt") || getuid()!=geteuid())
++        return -EPERM;
++    struct stat st;
++    if (lstat(home,&st)) return -errno;
++    if (st.st_uid != geteuid() || (st.st_mode & 0022)) return -EACCES;
++    box->dev = st.st_dev;
++    box->home = home;
++    return glyph_path_join(box->root,home,TRASH_DIR);
++}
++
++static int valid_origin(const char *home, const char *path)
++{
++    if (check_path(path,0,1) || !path_within(path,home) || !strcmp(path,home))
++        return 0;
++    for (const unsigned char *s=(const unsigned char *)path; *s; ++s)
++        if (*s < 32 || *s == 127) return 0;
++    return 1;
++}
++
++/* Check every component from HOME to the parent. Restore never creates
++ * missing parents or follows a replacement link to a different folder. */
++static int parent_ok(const struct trash_box *box, const char *path)
++{
++    if (!valid_origin(box->home,path)) return -EINVAL;
++    char buf[GLYPH_PATH];
++    strcpy(buf,path);
++    for (char *s=buf+strlen(box->home); (s=strchr(s,'/')); ++s) {
++        *s = 0;
++        struct stat st;
++        int rc = owned(buf,box->dev,1,&st);
++        if (rc) return rc;
++        *s = '/';
++    }
++    return 0;
++}
++
++static int slot_paths(struct slot *slot, dev_t dev)
++{
++    int rc = private_dir(slot->dir,dev);
++    if (!rc) rc = glyph_path_join(slot->info,slot->dir,"origin");
++    if (!rc) rc = glyph_path_join(slot->item,slot->dir,"item");
++    return rc;
++}
++
++int trash_put(const char *home, const char *path, const struct stat *expected)
++{
++    struct trash_box box;
++    struct slot slot;
++    int rc = trash_home(home,&box);
++    if (!rc) rc = parent_ok(&box,path);
++    if (!rc) rc = owned(path,box.dev,0,&slot.file);
++    if (!rc) rc = tree_unchanged(path,expected);
++    if (!rc) rc = glyph_path_join(slot.dir,box.root,"XXXXXX");
++    if (rc) return rc;
++    if (mkdir(box.root,0700) && errno != EEXIST) return -errno;
++    if ((rc = private_dir(box.root,box.dev))) return rc;
++    if (!mkdtemp(slot.dir)) return -errno;
++    rc = slot_paths(&slot,box.dev);
++    if (rc) { rmdir(slot.dir); return rc; }
++
++    char buf[GLYPH_PATH+32];
++    int n = snprintf(buf,sizeof(buf),"%ju\n%s",(uintmax_t)slot.file.st_ino,path);
++    int fd = open(slot.info,O_WRONLY|O_CREAT|O_EXCL,0600);
++    if (fd < 0) { rc = -errno; rmdir(slot.dir); return rc; }
++    rc = write_all(fd,buf,n);
++    if (!rc && fsync(fd)) rc = -errno;
++    if (close(fd) && !rc) rc = -errno;
++    if (!rc) rc = owned(slot.info,box.dev,0,&slot.record);
++    if (!rc && (slot.record.st_mode & 07777) != 0600) rc = -EACCES;
++    if (!rc) rc = tree_unchanged(path,&slot.file);
++    if (rc) {
++        unlink(slot.info);
++        rmdir(slot.dir);
++        return rc;
++    }
++    /* Only rename into the newly reserved private directory. On an I/O
++     * error keep the record for inspection, never try copy + unlink. */
++    struct stat st;
++    if (!lstat(slot.item,&st)) return -EEXIST;
++    if (errno != ENOENT) return -errno;
++    return rename(path,slot.item) ? -errno : 0;
++}
++
++/* Treat even our own metadata as untrusted. Reject stale slot snapshots
++ * and malformed paths, including embedded NULs and paths into the store. */
++static int read_slot(const struct trash_box *box, const char *id,
++                     struct slot *slot, trash_entry_t *entry)
++{
++    if (strlen(id) != 6 ||
++        strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=6)
++        return -EINVAL;
++    int rc = glyph_path_join(slot->dir,box->root,id);
++    if (!rc) rc = slot_paths(slot,box->dev);
++    if (!rc) rc = owned(slot->item,box->dev,0,&slot->file);
++    if (!rc) rc = owned(slot->info,box->dev,0,&slot->record);
++    if (rc) return rc;
++    if ((slot->record.st_mode & 07777) != 0600) return -EACCES;
++    char prefix[32], *data;
++    size_t len;
++    size_t n = snprintf(prefix,sizeof(prefix),"%ju\n",(uintmax_t)slot->file.st_ino);
++    rc = glyph_file_read(slot->info,&data,&len,GLYPH_PATH+sizeof(prefix));
++    if (rc) return rc;
++    if (len <= n || len-n >= GLYPH_PATH || memcmp(data,prefix,n) ||
++        strlen(data)!=len || !valid_origin(box->home,data+n)) rc = -EINVAL;
++    else {
++        strcpy(entry->origin,data+n);
++        strcpy(entry->id,id);
++        entry->ino = slot->file.st_ino;
++        entry->size = slot->file.st_size;
++    }
++    free(data);
++    return rc;
++}
++
++int trash_list(const char *home, trash_entry_t *entries, int capacity, int *partial)
++{
++    *partial = 0;
++    struct trash_box box;
++    int rc = trash_home(home,&box);
++    if (rc) return rc;
++    rc = private_dir(box.root,box.dev);
++    if (rc) return rc == -ENOENT ? 0 : rc;
++    DIR *dir = opendir(box.root);
++    if (!dir) return -errno;
++    int count = 0;
++    for (;;) {
++        errno = 0;
++        struct dirent *de = readdir(dir);
++        if (!de) { if (errno) *partial = 1; break; }
++        if (!strcmp(de->d_name,".") || !strcmp(de->d_name,"..")) continue;
++        if (count == capacity) { *partial = 1; break; }
++        struct slot slot;
++        if (read_slot(&box,de->d_name,&slot,&entries[count])) *partial = 1;
++        else ++count;
++    }
++    closedir(dir);
++    return count;
++}
++
++static int selected_slot(const char *home, const trash_entry_t *entry,
++                         struct trash_box *box, struct slot *slot)
++{
++    trash_entry_t now;
++    int rc = trash_home(home,box);
++    if (!rc) rc = private_dir(box->root,box->dev);
++    if (!rc) rc = read_slot(box,entry->id,slot,&now);
++    if (rc) return rc;
++    return entry->ino == now.ino && entry->size == now.size &&
++           !strcmp(entry->origin,now.origin) ? 0 : -ESTALE;
++}
++
++static int retire_slot(const struct slot *slot)
++{
++    int rc = tree_unchanged(slot->item,&slot->file);
++    if (!rc) rc = tree_unchanged(slot->info,&slot->record);
++    if (rc) return rc;
++    if (unlink(slot->item)) return -errno;
++    /* Once committed, leftover metadata is not a recoverable item.
++     * Never recursively clean a slot or retry deleting its payload. */
++    if (!unlink(slot->info)) rmdir(slot->dir);
++    return 0;
++}
++
++int trash_restore(const char *home, const trash_entry_t *entry, const char *leaf)
++{
++    struct trash_box box;
++    struct slot slot;
++    int rc = selected_slot(home,entry,&box,&slot);
++    if (rc) return rc;
++    char dir[GLYPH_PATH], to[GLYPH_PATH];
++    strcpy(dir,entry->origin);
++    glyph_parent(dir);
++    rc = glyph_path_join(to,dir,leaf ? leaf : glyph_leaf(entry->origin));
++    if (!rc) rc = parent_ok(&box,to);
++    if (rc) return rc;
++    /* There is no RENAME_NOREPLACE on the guest. link() fails atomically
++     * on collision (even a dangling symlink). Verify before retiring the
++     * old name. If interrupted here, prefer two names over losing either. */
++    if (link(slot.item,to)) return -errno;
++    struct stat st;
++    if (lstat(to,&st)) return -errno;
++    if (!same(&st,&slot.file) || st.st_nlink != 2) return -ESTALE;
++    slot.file.st_nlink = 2;
++    return retire_slot(&slot);
++}
++
++int trash_delete(const char *home, const trash_entry_t *entry)
++{
++    struct trash_box box;
++    struct slot slot;
++    int rc = selected_slot(home,entry,&box,&slot);
++    return rc ? rc : retire_slot(&slot);
++}
+diff --git a/src/tree.h b/src/tree.h
+--- a/src/tree.h
++++ b/src/tree.h
+@@ -1,20 +1,39 @@
+-/* tree.h — recursive file-tree operations (see tree.c).
+- *
+- * All return 0 on success or -errno. `depth` is the recursion counter: pass
+- * 0 from a caller. Symlinks are never followed — copy recreates them, delete
+- * unlinks them — so an operation can never escape the tree it was given.
+- */
++/* Operations return 0 or -errno, except TREE_COPIED (see move_tree). */
+ #ifndef FM_TREE_H
+ #define FM_TREE_H
+ 
+-/* Recursion cap: deeper than any real tree here, and it bounds the stack
+- * (each level holds up to two path buffers). Exceeding it returns -ELOOP. */
++#include <document.h>
++#include <sys/stat.h>
++
+ #define TREE_MAX_DEPTH 32
++#define TRASH_DIR ".Files-Trash"
+ 
+-int copy_file(const char *from, const char *to);
+-int copy_tree(const char *from, const char *to, int depth);
+-int remove_tree(const char *path, int depth);
+-int move_tree(const char *from, const char *to);
++/* One per operation. Return nonzero from cancel to stop at a checkpoint.
++ * Counters are work done, not a promise of rollback. */
++typedef struct tree_progress {
++    uint64_t bytes, items;
++    int (*cancel)(const struct tree_progress *);
++} tree_progress_t;
++
++int copy_file(const char *from, const char *to, const struct stat *replace, tree_progress_t *p);
++int copy_tree(const char *from, const char *to, int depth, tree_progress_t *p);
++int remove_tree(const char *path, int depth, tree_progress_t *p);
++/* A directory copied across devices needs explicit source removal. */
++enum { TREE_COPIED = 1 };
++int move_tree(const char *from, const char *to, tree_progress_t *p);
++int tree_unchanged(const char *path, const struct stat *expected);
++int tree_public_path(const char *path, int directory);
++
++typedef struct {
++    char origin[GLYPH_PATH], id[7];
++    ino_t ino;
++    off_t size;
++} trash_entry_t;
++int trash_put(const char *home, const char *path, const struct stat *expected);
++int trash_list(const char *home, trash_entry_t *entries, int capacity, int *partial);
++/* An optional new leaf never changes the original parent directory. */
++int trash_restore(const char *home, const trash_entry_t *entry, const char *leaf);
++int trash_delete(const char *home, const trash_entry_t *entry);
+ 
+ /* Non-zero if `child` is `parent` or lives inside it. Callers use this to
+  * refuse copying/moving a folder into its own subtree. */
+diff --git a/test/client_test.c b/test/client_test.c
+--- a/test/client_test.c
++++ b/test/client_test.c
+@@ -1,11 +1,14 @@
+ /* make check: drive the real client, chooser, renderer and Lumen frames
+- * without a desktop. Substitute only guest spawn and resize allocation. */
++ * without a desktop. Substitute spawn, resize allocation and job time. */
+ #define _GNU_SOURCE
+ #include <assert.h>
+ #include <sys/socket.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ static long spawn(int, const char *, char **, char **, int, int);
++static int test_clock(clockid_t, struct timespec *);
++#define clock_gettime test_clock
+ #define syscall spawn
+ #define lumen_window_apply_resize allocate_window
+ #define main files_main
+@@ -13,10 +16,23 @@
+ #undef main
+ #undef lumen_window_apply_resize
+ #undef syscall
++#undef clock_gettime
+ 
+ static lumen_window_t window;
+ static int peer;
+ static char opened[GLYPH_PATH], program[GLYPH_PATH];
++static int slow_copy;
++
++/* Make exactly one progress interval elapse after the first real write.
++ * Other tests need not depend on host filesystem or renderer latency. */
++static int test_clock(clockid_t id, struct timespec *ts)
++{
++    if (job.op) {
++        *ts = (struct timespec){.tv_sec=10+(slow_copy && job.work.bytes)};
++        return 0;
++    }
++    return clock_gettime(id,ts);
++}
+ 
+ static long spawn(int call, const char *app, char **args, char **env, int count, int flags)
+ {
+@@ -167,6 +183,13 @@
+     assert(fm.modal == REPLACE);
+     press('\n');
+     assert(!fm.modal);
++    paste(clip);
++    type("\t\t\n");
++    assert(fm.modal == DUPLICATE);
++    press(21); type("second.txt\n");
++    selected("second.txt");
++    assert(!access("journal/archive/notes.txt",F_OK));
++    assert(!access("journal/archive/second.txt",F_OK));
+     press(8);
+     selected("archive");
+     resize(638,638);
+@@ -179,6 +202,88 @@
+     press(27);
+     assert(!fm.nmenu && !done);
+     press(8);
++}
++
++static void operations(void)
++{
++    assert(!strcmp(fm.cwd,fm.home));
++    char data[40000];
++    memset(data,'7',sizeof(data));
++    assert(!glyph_file_write("Projects/large",data,sizeof(data),0));
++    lumen_clip_t clip = {.kind=LUMEN_CLIP_FILE};
++    char dir[GLYPH_PATH];
++    assert(!glyph_path_join(dir,fm.home,"Projects"));
++    assert(!glyph_path_join(clip.data,dir,"large"));
++    lumen_key_event_t esc = {.window_id=window.id,.keycode=27,.pressed=1};
++    lumen_msg_hdr_t header = {LUMEN_EV_KEY,sizeof(esc)};
++    assert(write(peer,&header,sizeof(header))==sizeof(header));
++    assert(write(peer,&esc,sizeof(esc))==sizeof(esc));
++    slow_copy = 1;
++    paste(clip);
++    slow_copy = 0;
++    lumen_damage_t damage;
++    frame(LUMEN_OP_DAMAGE,&damage,sizeof(damage));
++    assert(job.shown && job.work.bytes>0 && job.work.bytes<sizeof(data));
++    assert(!done && !fm.modal && strstr(fm.message,"Cancelled"));
++    assert(access("large",F_OK) && !access("Projects/large",F_OK));
++    paste(clip);
++    selected("large");
++    press(4);
++    assert(fm.modal==REMOVE);
++    press('\n');
++    assert(!fm.modal && !access("large",F_OK)); /* Cancel is the default */
++    press(4); type("\t\n");
++    assert(!fm.modal && access("large",F_OK));
++    press('.');
++    for (int i=0;i<fm.count;++i) assert(strcmp(fm.results[i]->name,TRASH_DIR));
++    press('.');
++    assert(!glyph_file_write("large","other",5,0));
++    press('y');
++    assert(fm.modal==TRASH && shelf.count==1);
++    resize(398,300);
++    press('\n');
++    assert(fm.modal==RESTORE);
++    type("\t\n");
++    assert(fm.modal==RESTORE && fm.error);
++    type("\t\n"); /* from Restore to Restore as */
++    assert(fm.modal==RESTORE_AS);
++    press(21); type("returned\n");
++    selected("returned");
++    char *readback;
++    size_t length;
++    assert(!glyph_file_read("returned",&readback,&length,sizeof(data)));
++    assert(length==sizeof(data) && !memcmp(data,readback,length));
++    free(readback);
++    assert(!glyph_file_read("large",&readback,&length,5));
++    assert(length==5 && !memcmp(readback,"other",5));
++    free(readback);
++    press(4); type("\t\n");
++    press('y'); press(11);
++    assert(fm.modal==ERASE_TRASH);
++    press('\n'); press('y');
++    assert(shelf.count==1);
++    press(11); type("\t\n"); press('y');
++    assert(!shelf.count);
++    press(27);
++    select_name("large");
++    clip.kind = LUMEN_CLIP_CUT;
++    paste(clip);
++    assert(fm.modal==MOVE_AS);
++    press('\n');
++    assert(fm.modal==MOVE_AS && fm.error);
++    press(27);
++    assert(!access("large",F_OK) && !access("Projects/large",F_OK));
++    press(11); press('\n');
++    assert(!fm.modal && !access("large",F_OK));
++    press(11);
++    assert(!glyph_file_write("large","concurrent edit",15,1));
++    type("\t\n");
++    assert(fm.modal==ERASE && fm.error && !access("large",F_OK));
++    press(27);
++    press(11); type("\t\n");
++    assert(!fm.modal && access("large",F_OK));
++    select_name("Projects"); press(4);
++    assert(!fm.modal && fm.error && !access("Projects/large",F_OK));
+ }
+ 
+ static void filtering(void)
+@@ -477,6 +582,7 @@
+     filtering();
+     tab_views();
+     view_controls();
++    operations();
+     scrolling();
+     free(window.shared);
+     free(window.backbuf);
+diff --git a/test/tree_test.c b/test/tree_test.c
+--- a/test/tree_test.c
++++ b/test/tree_test.c
+@@ -14,13 +14,37 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+ static char root[256];
++
++/* Exercise the real stream/walk without mounting another filesystem.
++ * Outside the injected failures use the ordinary *at syscalls. */
++static int cross, full;
++static const char *foreign, *other_device;
++int rename(const char *from, const char *to)
++{
++    if (cross) { errno = EXDEV; return -1; }
++    return renameat(AT_FDCWD,from,AT_FDCWD,to);
++}
++int link(const char *from, const char *to)
++{
++    if (full) { errno = ENOSPC; return -1; }
++    return linkat(AT_FDCWD,from,AT_FDCWD,to,0);
++}
++int lstat(const char *path, struct stat *st)
++{
++    int rc = fstatat(AT_FDCWD,path,st,AT_SYMLINK_NOFOLLOW);
++    if (!rc && foreign && !strcmp(path,foreign)) ++st->st_uid;
++    if (!rc && other_device && !strcmp(path,other_device)) ++st->st_dev;
++    return rc;
++}
+ 
+ static void wr(const char *rel, const char *data)
+ {
+@@ -72,11 +96,216 @@
+     snprintf(out, n, "%s/%s", root, rel);
+ }
+ 
++static void contents(const char *rel, const char *expected)
++{
++    char *data;
++    char path[512];
++    size_t n;
++    abspath(path,sizeof(path),rel);
++    assert(!glyph_file_read(path,&data,&n,65536));
++    assert(n == strlen(expected) && !memcmp(data,expected,n));
++    free(data);
++}
++
++static int stop_bytes(const tree_progress_t *p) { return p->bytes > 0; }
++static int stop_item(const tree_progress_t *p) { return p->items > 0; }
++
++static void interruption(void)
++{
++    char source[512], target[512], data[50001];
++    memset(data,'x',sizeof(data)-1);
++    data[sizeof(data)-1] = 0;
++    wr("large",data);
++    abspath(source,sizeof(source),"large");
++    abspath(target,sizeof(target),"target");
++    tree_progress_t p = {.cancel=stop_bytes};
++    assert(copy_tree(source,target,0,&p)==-ECANCELED);
++    assert(p.bytes && p.bytes<strlen(data) && !p.items && !exists("target"));
++    contents("large",data);
++
++    wr("target","older");
++    struct stat expected;
++    assert(!lstat(target,&expected));
++    p = (tree_progress_t){.cancel=stop_bytes};
++    assert(copy_file(source,target,&expected,&p)==-ECANCELED);
++    contents("target","older");
++    /* Real short write followed by EFBIG, not a mocked copy result. */
++    struct rlimit limit;
++    assert(!getrlimit(RLIMIT_FSIZE,&limit));
++    struct rlimit small = limit;
++    small.rlim_cur = 1024;
++    void (*old)(int) = signal(SIGXFSZ,SIG_IGN);
++    assert(old!=SIG_ERR && !setrlimit(RLIMIT_FSIZE,&small));
++    p = (tree_progress_t){0};
++    assert(copy_file(source,target,&expected,&p)==-EFBIG);
++    assert(!setrlimit(RLIMIT_FSIZE,&limit) && signal(SIGXFSZ,old)!=SIG_ERR);
++    contents("target","older");
++    contents("large",data);
++    wr("target","changed during confirmation");
++    p = (tree_progress_t){0};
++    assert(copy_file(source,target,&expected,&p)==-ESTALE);
++    contents("target","changed during confirmation");
++    assert(!lstat(target,&expected));
++    assert(!copy_file(source,target,&expected,&p));
++    contents("target",data);
++    assert(!unlink(target));
++
++    cross = 1;
++    p = (tree_progress_t){.cancel=stop_bytes};
++    assert(move_tree(source,target,&p)==-ECANCELED);
++    assert(!exists("target"));
++    contents("large",data);
++    p = (tree_progress_t){.cancel=stop_item}; /* after close, before unlink */
++    assert(move_tree(source,target,&p)==-ECANCELED);
++    contents("large",data);
++    contents("target",data);
++    assert(!unlink(target));
++    p = (tree_progress_t){0};
++    assert(!move_tree(source,target,&p));
++    assert(!exists("large"));
++    contents("target",data);
++
++    md("tree");
++    wr("tree/a",data);
++    wr("tree/b",data);
++    abspath(source,sizeof(source),"tree");
++    abspath(target,sizeof(target),"incomplete");
++    p = (tree_progress_t){.cancel=stop_bytes};
++    assert(move_tree(source,target,&p)==-ECANCELED);
++    assert(p.items==1 && exists("incomplete"));
++    contents("tree/a",data);
++    contents("tree/b",data);
++    abspath(target,sizeof(target),"complete");
++    p = (tree_progress_t){0};
++    assert(move_tree(source,target,&p)==TREE_COPIED);
++    assert(p.items==3 && p.bytes==2*strlen(data));
++    contents("complete/a",data);
++    contents("complete/b",data);
++    cross = 0;
++    p = (tree_progress_t){.cancel=stop_item};
++    assert(remove_tree(target,0,&p)==-ECANCELED);
++    assert(p.items==1 && exists("complete/a")!=exists("complete/b"));
++    contents("tree/a",data);
++    contents("tree/b",data);
++}
++
++static int put(const char *path)
++{
++    struct stat st;
++    assert(!lstat(path,&st));
++    return trash_put(root,path,&st);
++}
++
++static void trash(void)
++{
++    char a[512], b[512], dir[512], store[512], item[512], record[512];
++    int partial;
++    trash_entry_t entries[4];
++    md("a");
++    md("b");
++    wr("a/same","one");
++    wr("b/same","two");
++    abspath(a,sizeof(a),"a/same");
++    abspath(b,sizeof(b),"b/same");
++    abspath(dir,sizeof(dir),"a");
++    abspath(store,sizeof(store),TRASH_DIR);
++    assert(!trash_list(root,entries,4,&partial) && !partial && !exists(TRASH_DIR));
++    assert(!symlink("outside",store));
++    assert(put(a)<0 && !unlink(store));
++    assert(!mkdir(store,0700) && !chmod(store,0755));
++    assert(put(a)<0 && !chmod(store,0700));
++    assert(tree_public_path(store,1)<0);
++    assert(put(dir)<0);
++    foreign = store;
++    assert(put(a)==-EACCES);
++    foreign = a;
++    assert(put(a)==-EACCES);
++    foreign = root;
++    assert(put(a)==-EACCES);
++    foreign = NULL;
++    other_device = dir;
++    assert(put(a)==-EXDEV);
++    other_device = a;
++    assert(put(a)==-EXDEV);
++    other_device = NULL;
++    assert(!chmod(dir,0777) && put(a)<0 && !chmod(dir,0755));
++    struct stat st;
++    assert(!lstat(a,&st));
++    assert(trash_put("/",a,&st)<0 && trash_put(dir,b,&st)<0);
++    abspath(item,sizeof(item),"a/../a/same");
++    assert(put(item)<0);
++    abspath(item,sizeof(item),"alias");
++    assert(!symlink(a,item) && put(item)<0 && !unlink(item));
++    assert(!link(a,item) && put(a)<0 && !unlink(item));
++    assert(!symlink("a",item));
++    abspath(item,sizeof(item),"alias/same");
++    assert(put(item)<0);
++    tree_progress_t p = {0};
++    assert(remove_tree(item,0,&p)<0 && remove_tree(store,0,&p)<0);
++    contents("a/same","one");
++
++    assert(!put(a) && !put(b));
++    assert(!exists("a/same") && !exists("b/same"));
++    assert(trash_list(root,entries,1,&partial)==1 && partial);
++    assert(trash_list(root,entries,4,&partial)==2 && !partial);
++    int n = !strcmp(entries[0].origin,a) ? 0 : 1;
++    trash_entry_t first = entries[n], second = entries[1-n];
++    assert(strcmp(first.id,second.id) && !strcmp(second.origin,b));
++    wr("a/same","new");
++    assert(trash_restore(root,&first,NULL)==-EEXIST);
++    contents("a/same","new");
++    assert(trash_restore(root,&first,"../escape")<0);
++    assert(trash_restore(root,&first,TRASH_DIR)<0);
++    assert(!trash_restore(root,&first,"restored"));
++    contents("a/same","new");
++    contents("a/restored","one");
++    assert(trash_delete(root,&first)<0);
++    assert(!symlink(a,b));
++    assert(trash_restore(root,&second,NULL)==-EEXIST);
++    assert(is_link("b/same") && !unlink(b));
++    abspath(dir,sizeof(dir),"b");
++    assert(!rmdir(dir) && trash_restore(root,&second,NULL)==-ENOENT);
++    assert(!symlink("outside",dir));
++    assert(trash_restore(root,&second,NULL)<0 && !exists("outside/same"));
++    assert(!unlink(dir) && !mkdir(dir,0700));
++    full = 1;
++    assert(trash_restore(root,&second,NULL)==-ENOSPC);
++    full = 0;
++    assert(trash_list(root,entries,4,&partial)==1 && !partial);
++    assert(!trash_restore(root,entries,NULL));
++    contents("b/same","two");
++
++    /* Old and new versions of the exact same path get distinct slots.
++     * A damaged record is neither restored nor implicitly purged. */
++    assert(!put(a));
++    wr("a/same","newer");
++    assert(!put(a));
++    assert(trash_list(root,entries,4,&partial)==2 && !partial);
++    assert(strcmp(entries[0].id,entries[1].id));
++    assert(!trash_delete(root,&entries[0]));
++    snprintf(item,sizeof(item),TRASH_DIR "/%s/item",entries[1].id);
++    snprintf(record,sizeof(record),TRASH_DIR "/%s/origin",entries[1].id);
++    wr(record,"0\n/invalid");
++    assert(trash_restore(root,&entries[1],NULL)<0 && trash_delete(root,&entries[1])<0);
++    assert(exists(item) && !exists("a/same"));
++    assert(!trash_list(root,entries,4,&partial) && partial);
++    cross = 1;
++    assert(put(b)==-EXDEV); /* no copy/unlink fallback */
++    cross = 0;
++    contents("b/same","two");
++    abspath(dir,sizeof(dir),"discard-test-store");
++    assert(!rename(store,dir));
++}
++
+ int main(void)
+ {
+     char tmpl[] = "fmtreetestXXXXXX";
+     assert(mkdtemp(tmpl) != NULL);
+-    snprintf(root, sizeof root, "%s", tmpl);
++    char *absolute = realpath(tmpl,NULL);
++    assert(absolute && strlen(absolute)<sizeof(root));
++    strcpy(root,absolute);
++    free(absolute);
++    tree_progress_t progress = {0};
+ 
+     /* src/
+      *   a.txt
+@@ -100,10 +329,10 @@
+     /* ── copy_tree is recursive and preserves content ─────────────────── */
+     abspath(p, sizeof p, "src");
+     abspath(q, sizeof q, "copy");
+-    assert(copy_tree(p, q, 0) == 0);
++    assert(copy_tree(p, q, 0, &progress) == 0);
+     assert(exists("copy/a.txt"));
+-    assert(copy_tree(p,q,0) == -EEXIST);
+-    assert(move_tree(p,q) == -EEXIST);
++    assert(copy_tree(p,q,0,&progress) == -EEXIST);
++    assert(move_tree(p,q,&progress) == -EEXIST);
+     assert(exists("src/a.txt") && exists("copy/a.txt"));
+     assert(exists("copy/sub/b.txt"));
+     char buf[64];
+@@ -119,14 +348,14 @@
+     /* ── remove_tree deletes contents, and does NOT follow the symlink out
+      *    of the tree (outside/secret.txt must survive) ─────────────────── */
+     abspath(p, sizeof p, "copy");
+-    assert(remove_tree(p, 0) == 0);
++    assert(remove_tree(p, 0, &progress) == 0);
+     assert(!exists("copy"));
+     assert(exists("outside/secret.txt"));
+ 
+     /* ── move_tree relocates a whole tree ─────────────────────────────── */
+     abspath(p, sizeof p, "src");
+     abspath(q, sizeof q, "moved");
+-    assert(move_tree(p, q) == 0);
++    assert(move_tree(p, q, &progress) == 0);
+     assert(!exists("src"));
+     assert(exists("moved/sub/b.txt"));
+ 
+@@ -144,16 +373,17 @@
+     /* ── depth cap trips instead of recursing forever ─────────────────── */
+     abspath(p, sizeof p, "moved");
+     abspath(q, sizeof q, "deep");
+-    assert(copy_tree(p, q, TREE_MAX_DEPTH + 1) == -ELOOP);
++    assert(copy_tree(p, q, TREE_MAX_DEPTH + 1, &progress) == -ELOOP);
+ 
+     /* ── missing source reports ENOENT, not success ───────────────────── */
+     abspath(p, sizeof p, "nope");
+     abspath(q, sizeof q, "nope-copy");
+-    assert(copy_tree(p, q, 0) == -ENOENT);
+-    assert(remove_tree(p, 0) == -ENOENT);
+-
+-    abspath(p, sizeof p, "");
+-    remove_tree(root, 0);
++    assert(copy_tree(p, q, 0, &progress) == -ENOENT);
++    assert(remove_tree(p, 0, &progress) == -ENOENT);
++
++    interruption();
++    trash();
++    assert(!remove_tree(root,0,&progress));
+     printf("tree_test: all checks passed\n");
+     return 0;
+ }

@@ -1,3 +1,3 @@
 v12.5.2 5e2d6eb86623fcdcd2a873c9eca7dcafccb34182c17779535fe824fd57b688c5
 https://github.com/limine-bootloader/limine/releases/download/v12.5.2/limine-binary.tar.xz
-Pin for tools/fetch-limine.sh (version + SHA-256). x86 BIOS/UEFI subset.
+Pin for tools/fetch-limine.sh (version + SHA-256). x86 BIOS/UEFI and ARM64 UEFI.

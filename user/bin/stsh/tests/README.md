@@ -11,6 +11,11 @@ executables with `cc` (`CC` can override it); it does not execute Aegis syscall
 numbers on the host. The real capability UX gets a syntax check, not an
 authentication test.
 
+The interactive cases also link the real editor, completion and history
+modules. A pseudo-terminal drives arrow keys, reverse search, word movement,
+completion in the middle of a command and directory changes. Assertions check
+the resulting working directory, prompt, exported paths and saved history.
+
 The host shim marks old fork images as capless and rejects their
 `open`/`read`/`write`/`fopen` calls. A successful exec creates an independent
 image. The `caps` test builtin also rejects execution in the old fork image.

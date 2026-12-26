@@ -1,4 +1,7 @@
-/* lorica-update — signed package upgrade + power-safe Aegis kernel slot swap. */
+/* lorica-update — signed package upgrade on an installed LoricaOS disk.
+ * The EFI loaders enroll limine.conf, which pins both padded kernel slots.
+ * A package containing only an ELF cannot update that boot chain. Keep
+ * the ESP read-only and retain Herald rollback data on any mismatch. */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -22,7 +25,7 @@
 #define KERNEL_SLOT   (3U * 1024 * 1024)
 #define MAX_DEVS      16
 
-typedef int (*disk_io_fn)(void *, uint64_t, void *, size_t, int);
+typedef int (*disk_read_fn)(void *, uint64_t, void *, size_t);
 
 static uint16_t le16(const unsigned char *p)
 {
@@ -36,7 +39,7 @@ static uint32_t le32(const unsigned char *p)
 }
 
 typedef struct {
-    disk_io_fn io;
+    disk_read_fn read;
     void *ctx;
     uint32_t bytes_per_sector, sectors_per_cluster;
     uint32_t fat_sector, root_sector, root_sectors, data_sector;
@@ -48,15 +51,15 @@ typedef struct {
     uint32_t size;
 } fat_file_t;
 
-static int fat_open(fat16_t *fs, disk_io_fn io, void *ctx)
+static int fat_open(fat16_t *fs, disk_read_fn read_disk, void *ctx)
 {
     unsigned char b[512];
     uint32_t reserved, fats, fat_sectors, root_entries, total, data;
 
     memset(fs, 0, sizeof(*fs));
-    fs->io = io;
+    fs->read = read_disk;
     fs->ctx = ctx;
-    if (io(ctx, ESP_OFFSET, b, sizeof(b), 0) != 0 ||
+    if (read_disk(ctx, ESP_OFFSET, b, sizeof(b)) != 0 ||
         b[510] != 0x55 || b[511] != 0xaa)
         return -1;
     fs->bytes_per_sector = le16(b + 11);
@@ -89,7 +92,7 @@ static int fat_next(const fat16_t *fs, uint16_t cluster, uint16_t *next)
 {
     unsigned char e[2];
     uint64_t off = sector_off(fs, fs->fat_sector) + (uint64_t)cluster * 2;
-    if (fs->io(fs->ctx, off, e, 2, 0) != 0)
+    if (fs->read(fs->ctx, off, e, 2) != 0)
         return -1;
     *next = le16(e);
     return 0;
@@ -122,7 +125,7 @@ static int dir_find(const fat16_t *fs, uint16_t dir_cluster,
                 ? sector_off(fs, fs->root_sector + i)
                 : cluster_off(fs, cluster) + (uint64_t)i * 512;
             unsigned j;
-            if (fs->io(fs->ctx, off, block, sizeof(block), 0) != 0)
+            if (fs->read(fs->ctx, off, block, sizeof(block)) != 0)
                 return -1;
             for (j = 0; j < sizeof(block); j += 32) {
                 unsigned char *e = block + j;
@@ -149,8 +152,7 @@ static int dir_find(const fat16_t *fs, uint16_t dir_cluster,
     }
 }
 
-static int file_io(const fat16_t *fs, const fat_file_t *f,
-                   unsigned char *buf, int write)
+static int read_file(const fat16_t *fs, const fat_file_t *f, unsigned char *buf)
 {
     uint32_t cluster_bytes = fs->sectors_per_cluster * 512U;
     uint32_t done = 0, seen = 0;
@@ -163,7 +165,7 @@ static int file_io(const fat16_t *fs, const fat_file_t *f,
             return -1;
         if (n > cluster_bytes)
             n = cluster_bytes;
-        if (fs->io(fs->ctx, cluster_off(fs, cluster), buf + done, n, write) != 0)
+        if (fs->read(fs->ctx, cluster_off(fs, cluster), buf + done, n) != 0)
             return -1;
         done += n;
         if (done == f->size)
@@ -196,9 +198,9 @@ static int mark_chain(const fat16_t *fs, const fat_file_t *f,
 
 static int find_slots(fat16_t *fs, fat_file_t *current, fat_file_t *old)
 {
-    static const char boot_name[11] = "BOOT       ";
-    static const char kernel_name[11] = "AEGIS   ELF";
-    static const char old_name[11] = "AEGIS   OLD";
+    static const char boot_name[] = "BOOT       ";
+    static const char kernel_name[] = "AEGIS   ELF";
+    static const char old_name[] = "AEGIS   OLD";
     fat_file_t boot;
 
     if (dir_find(fs, 0, boot_name, &boot) != 1 ||
@@ -216,10 +218,23 @@ static int find_slots(fat16_t *fs, fat_file_t *current, fat_file_t *old)
     }
 }
 
+/* 1: matching kernel, 0: different, -1: I/O or layout failure. Include
+ * padding in the comparison because Limine hashes the entire slot. */
+static int matches_installed(fat16_t *fs, const unsigned char *staged)
+{
+    fat_file_t current, old;
+    if (find_slots(fs, &current, &old) != 0) return -1;
+    unsigned char *slot = malloc(KERNEL_SLOT);
+    if (!slot) return -1;
+    int rc = read_file(fs, &current, slot) == 0 ? !memcmp(slot, staged, KERNEL_SLOT) : -1;
+    free(slot);
+    return rc;
+}
+
 #ifndef HOST_SELFTEST
 typedef struct { char name[16]; uint32_t block_size; } raw_disk_t;
 
-static int raw_io(void *opaque, uint64_t off, void *buf, size_t len, int write)
+static int raw_read(void *opaque, uint64_t off, void *buf, size_t len)
 {
     raw_disk_t *d = opaque;
     unsigned char block[4096];
@@ -229,16 +244,9 @@ static int raw_io(void *opaque, uint64_t off, void *buf, size_t len, int write)
         size_t at = (size_t)(off % d->block_size);
         size_t n = d->block_size - at;
         if (n > len) n = len;
-        if ((at || n != d->block_size || !write) &&
-            li_blkdev_io(d->name, lba, 1, block, 0) < 0)
+        if (li_blkdev_io(d->name, lba, 1, block, 0) < 0)
             return -1;
-        if (write) {
-            memcpy(block + at, p, n);
-            if (li_blkdev_io(d->name, lba, 1, block, 1) < 0)
-                return -1;
-        } else {
-            memcpy(p, block + at, n);
-        }
+        memcpy(p, block + at, n);
         off += n; p += n; len -= n;
     }
     return 0;
@@ -317,12 +325,11 @@ int main(int argc, char **argv)
 {
     raw_disk_t disk;
     fat16_t fs;
-    fat_file_t current_slot, old_slot;
-    unsigned char *staged = NULL, *current = NULL, *verify = NULL;
+    unsigned char *staged = NULL;
     char *sync_argv[] = { "/bin/herald", "sync", NULL };
     char *upgrade_argv[] = { "/bin/herald", "upgrade", NULL };
     char *finish_argv[] = { "/bin/herald", "recover", "complete", NULL };
-    int rc = 1, pending;
+    int match;
 
     if (install_admin_enter("/bin/lorica-update", &argc, &argv, NULL) != 0) {
         fprintf(stderr, "lorica-update: authentication failed\n");
@@ -336,60 +343,48 @@ int main(int argc, char **argv)
         fprintf(stderr, "lorica-update: specify the single installed raw disk\n");
         return 1;
     }
-    pending = access(UPDATE_PENDING, F_OK) == 0;
-    if (!pending &&
-        (run(sync_argv) != 0 || run(upgrade_argv) != 0)) {
-        fprintf(stderr, "lorica-update: package upgrade failed; kernel unchanged\n");
-        return 1;
+    if (access(UPDATE_PENDING, F_OK) != 0) {
+        if (errno != ENOENT) {
+            perror("lorica-update: cannot check pending update");
+            return 1;
+        }
+        if (run(sync_argv) != 0 || run(upgrade_argv) != 0) {
+            fprintf(stderr, "lorica-update: package upgrade failed; kernel unchanged\n");
+            return 1;
+        }
+        if (access(UPDATE_PENDING, F_OK) != 0) {
+            if (errno != ENOENT) {
+                perror("lorica-update: cannot check pending update");
+                return 1;
+            }
+            puts("lorica-update: no kernel update pending");
+            return 0;
+        }
     }
-    pending = access(UPDATE_PENDING, F_OK) == 0;
     if (read_staged(&staged) != 0) {
-        fprintf(stderr, "lorica-update: signed release staged no valid kernel\n");
+        fprintf(stderr, "lorica-update: invalid staged kernel; run 'herald recover rollback'\n");
         return 1;
     }
-    current = malloc(KERNEL_SLOT);
-    verify = malloc(KERNEL_SLOT);
-    if (!current || !verify || fat_open(&fs, raw_io, &disk) != 0 ||
-        find_slots(&fs, &current_slot, &old_slot) != 0 ||
-        file_io(&fs, &current_slot, current, 0) != 0) {
-        fprintf(stderr, "lorica-update: invalid installed ESP or kernel slots\n");
-        goto out;
+    match = fat_open(&fs, raw_read, &disk) == 0 ? matches_installed(&fs, staged) : -1;
+    free(staged);
+    if (match != 1) {
+        fprintf(stderr, "lorica-update: %s. Boot files unchanged; run 'herald recover rollback'.\n",
+                match < 0 ? "cannot verify installed kernel slots" :
+                            "a different kernel requires new UEFI installation media");
+        return 1;
     }
-    if (memcmp(current, staged, KERNEL_SLOT) == 0) {
-        rc = !pending || run(finish_argv) == 0 ? 0 : 1;
-        if (rc == 0) printf("lorica-update: packages and kernel are up to date\n");
-        goto out;
+    if (run(finish_argv) != 0) {
+        fprintf(stderr, "lorica-update: could not finalize packages; rerun lorica-update\n");
+        return 1;
     }
-    if (file_io(&fs, &old_slot, current, 1) != 0 ||
-        file_io(&fs, &old_slot, verify, 0) != 0 ||
-        memcmp(current, verify, KERNEL_SLOT) != 0) {
-        fprintf(stderr, "lorica-update: could not preserve previous kernel; primary unchanged\n");
-        goto out;
-    }
-    if (file_io(&fs, &current_slot, staged, 1) != 0 ||
-        file_io(&fs, &current_slot, verify, 0) != 0 ||
-        memcmp(staged, verify, KERNEL_SLOT) != 0) {
-        fprintf(stderr, "lorica-update: new kernel write failed; select Previous kernel at boot\n");
-        goto out;
-    }
-    sync();
-    if (pending && run(finish_argv) != 0) {
-        fprintf(stderr, "lorica-update: kernel installed, but update cleanup "
-                        "failed; rerun lorica-update\n");
-        goto out;
-    }
-    printf("lorica-update: update complete; reboot to use the new kernel\n");
-    rc = 0;
-out:
-    free(staged); free(current); free(verify);
-    return rc;
+    puts("lorica-update: update complete; installed kernel unchanged");
+    return 0;
 }
 #else
-static int image_io(void *opaque, uint64_t off, void *buf, size_t len, int write)
+static int image_read(void *opaque, uint64_t off, void *buf, size_t len)
 {
     int fd = *(int *)opaque;
-    ssize_t n = write ? pwrite(fd, buf, len, (off_t)off)
-                      : pread(fd, buf, len, (off_t)off);
+    ssize_t n = pread(fd, buf, len, (off_t)off);
     return n == (ssize_t)len ? 0 : -1;
 }
 
@@ -398,34 +393,27 @@ int main(int argc, char **argv)
     int fd;
     fat16_t fs;
     fat_file_t current, old;
-    unsigned char *a = NULL, *b = NULL, *check = NULL;
+    unsigned char *staged;
     int rc = 1;
-    if (argc != 2 || (fd = open(argv[1], O_RDWR)) < 0 ||
-        fat_open(&fs, image_io, &fd) != 0 ||
+    if (argc != 2 || (fd = open(argv[1], O_RDONLY)) < 0 ||
+        fat_open(&fs, image_read, &fd) != 0 ||
         find_slots(&fs, &current, &old) != 0) {
         fprintf(stderr, "lorica-update selftest: invalid ESP image\n");
         return 1;
     }
-    a = malloc(KERNEL_SLOT); b = calloc(1, KERNEL_SLOT);
-    check = malloc(KERNEL_SLOT);
-    if (!a || !b || !check || file_io(&fs, &current, a, 0) != 0 ||
-        memcmp(a, "\177ELF", 4) != 0)
+    staged = malloc(KERNEL_SLOT);
+    if (!staged || read_file(&fs, &current, staged) != 0 ||
+        memcmp(staged, "\177ELF", 4) || matches_installed(&fs, staged) != 1)
         goto out;
-    memcpy(b, "\177ELF", 4); b[4] = 2; b[63] = 0xa5;
-    if (file_io(&fs, &old, a, 1) != 0 || file_io(&fs, &old, check, 0) != 0 ||
-        memcmp(a, check, KERNEL_SLOT) != 0 ||
-        file_io(&fs, &current, b, 1) != 0 ||
-        file_io(&fs, &current, check, 0) != 0 ||
-        memcmp(b, check, KERNEL_SLOT) != 0)
-        goto out;
-    rc = 0;
+    staged[KERNEL_SLOT - 1] ^= 1;
+    if (matches_installed(&fs, staged) == 0) rc = 0;
 out:
     close(fd);
-    free(a); free(b); free(check);
+    free(staged);
     if (rc)
-        fprintf(stderr, "lorica-update selftest: slot swap failed\n");
+        fprintf(stderr, "lorica-update selftest: kernel comparison failed\n");
     else
-        printf("lorica-update selftest: FAT16 slot swap OK\n");
+        printf("lorica-update selftest: FAT16 matching and changed kernels OK (read-only)\n");
     return rc;
 }
 #endif

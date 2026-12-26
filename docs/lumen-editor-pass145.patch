@@ -1,0 +1,1494 @@
+diff --git a/README.md b/README.md
+index 8ef9188..154a3b3 100644
+--- a/README.md
++++ b/README.md
+@@ -36,19 +36,42 @@ whether to save, discard or cancel. Normal saves compare the on-disk file
+ to the loaded bytes first; resolve conflicts with Save As. Save failures
+ keep the buffer marked modified.
+ 
++**Undo** (Ctrl+Z) and **Redo** (Ctrl+Y) cover typing, deletion, cut, paste
++and replacement. Each window keeps at most 256 operations and 2 MiB of
++history text. New edits after undo drop the redo branch. Save keeps the
++history; returning to exactly the last loaded or saved bytes clears the
++modified flag. Opening a different document or restoring a draft starts a
++new history.
++
++**Find** (Ctrl+F) previews a literal, case-sensitive search, starting with
++the selection if it fits. Use Up/Down or the arrow buttons to wrap through
++non-overlapping matches. Enter selects the preview and returns to editing;
++Escape closes the bar without changing the selection. Ctrl+L (next) and
++Ctrl+P (previous) work with the bar closed too.
++
++**Replace** (Ctrl+R) or Tab opens the second field. Tab moves between
++fields. Enter in the replacement field replaces one and advances. Ctrl+B
++or **Replace all** applies one undoable edit to the whole document. An
++empty replacement deletes matches. Both fields accept one line up to 255
++UTF-8 bytes; use Ctrl+U to clear, Ctrl+A to select the field, Ctrl+V to
++paste, or click to place the caret. Undo and redo always act on the document.
++
+ **Keep Draft** (Ctrl+D) checkpoints unsaved text privately without saving
+ the document. **Keep and Close** (Ctrl+K) closes only after that succeeds.
+ There is no automatic checkpoint. Reopen Editor to review drafts, or open
+ the matching path from Files. Enter/Escape defers, Tab → Enter discards
+ the shown version, and Left → Enter restores into an unsaved, unnamed
+-buffer. Save As requires a destination; replacing a file needs confirmation.
++buffer. Even an empty restored draft stays modified until saved. Undoing
++to a clean document does not discard a checkpoint. Save As requires a
++destination; replacing a file needs confirmation.
+ A failed save keeps the draft. A draft in use by another window is skipped.
+ After a hard crash a stale window claim can last until reboot.
+ 
+ The document limit is 512 KiB. Preserve UTF-8, tabs and line endings; the
+ keyboard supplies printable ASCII. Cursor steps are scalar-based, not
+-grapheme-aware. No undo, shaping or bidi support. `make check` exercises
+-the document model with the development Glyph source.
++grapheme-aware. No shaping or bidi support. `make check` exercises the
++document model, dialogs and offscreen controls with the development Glyph
++source; checkpoint storage is simulated, not the host account's draft store.
+ 
+ ## Capabilities
+ 
+diff --git a/src/main.c b/src/main.c
+index 32d0c4a..ec97604 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -11,12 +11,41 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
+-enum { LIMIT = 512*1024, BAR = 68, FOOT = 36, GUTTER = 62, ROW = 24 };
+-enum { SAVE = 1, SAVE_AS, OPEN, NEW, CLOSE, SELECT_ALL, COPY, CUT, PASTE, DRAFT, KEEP };
++enum { LIMIT = GLYPH_DRAFT_EDITOR_MAX, BAR = 68, FOOT = 36, GUTTER = 62, ROW = 26, MONO = 19 };
++enum {
++    SAVE = 1, SAVE_AS, OPEN, NEW, CLOSE, SELECT_ALL, COPY, CUT, PASTE, DRAFT, KEEP,
++    UNDO, REDO, FIND, REPLACE, FIND_NEXT, FIND_PREV, REPLACE_ONE, REPLACE_ALL,
++    QUERY, WITH, HIDE_FIND, TOGGLE_REPLACE
++};
+ enum { NORMAL, PICK_OPEN, PICK_SAVE, DISCARD, RECOVER };
+ static volatile sig_atomic_t stopped;
+ static void stop(int sig) { (void)sig; stopped = 1; }
+ 
++/* One splice per command. Store both sides so undo and redo never allocate.
++ * Even replacing a full document with another full document fits. */
++enum { STEPS = 256, HISTORY_BYTES = 4*LIMIT };
++struct edit {
++    size_t at, removed, added, pos, anchor;
++    char *bytes;
++};
++static struct {
++    struct edit items[STEPS];
++    size_t used;
++    int cursor, count;
++} history;
++
++struct field {
++    char text[256];
++    size_t pos;
++    int all;
++};
++
++static struct {
++    struct field query, with;
++    int field, expanded;
++    size_t match, length, index, count;
++} search;
++
+ static struct {
+     lumen_window_t *win;
+     glyph_ui_t ui;
+@@ -28,6 +57,7 @@ static struct {
+     char *snapshot;
+     char text[LIMIT+1];
+     size_t len, original, pos, anchor, top;
++    int restored, paste_target, pastes;
+     int modified, crlf, left, cell, mode, pending, dragging, drop, error, dirty, focused;
+ } ed;
+ 
+@@ -44,6 +74,28 @@ static void changed(int on)
+     ed.modified = on;
+ }
+ 
++static void forget(struct edit *e)
++{
++    history.used -= e->removed + e->added;
++    free(e->bytes);
++}
++
++static void clear_history(void)
++{
++    while (history.count) forget(&history.items[--history.count]);
++    history.cursor = 0;
++}
++
++static void reset_document(void)
++{
++    clear_history();
++    memset(&search,0,sizeof(search));
++    ed.pos = ed.anchor = ed.top = ed.left = 0;
++    ed.dragging = ed.paste_target = 0;
++    ed.crlf = strstr(ed.text,"\r\n") != NULL;
++    changed(ed.restored);
++}
++
+ static int valid_text(const char *p, size_t n)
+ {
+     if (memchr(p,0,n)) return 0;
+@@ -68,17 +120,21 @@ static int load(const char *path, int allow_new)
+     }
+     /* Defer discard until the replacement is known good. Cancelling
+      * Open, or choosing an unreadable file, preserves the dirty buffer. */
+-    int rc = glyph_recovery_discard(&ed.recovery);
+-    if (rc) { free(data); return rc; }
++    if (ed.modified) {
++        int rc = glyph_recovery_discard(&ed.recovery);
++        if (rc) { free(data); return rc; }
++    } else {
++        /* Undo to clean is not permission to erase an explicit checkpoint. */
++        glyph_recovery_release(&ed.recovery);
++    }
+     free(ed.snapshot);
+     ed.snapshot = data;
++    ed.restored = 0;
+     ed.len = ed.original = len;
+     memcpy(ed.text,data ? data : "",len+1);
+-    ed.crlf = strstr(ed.text,"\r\n") != NULL;
+-    ed.pos = ed.anchor = ed.top = ed.left = 0;
+     strcpy(ed.path,path);
+-    changed(0);
+-    status(data ? "On disk" : "New document",0);
++    reset_document();
++    status("",0);
+     if (data) dprintf(2,"[EDIT] opened %s (%zu bytes)\n",path,len);
+     return 0;
+ }
+@@ -104,6 +160,7 @@ static int save(const char *path, int replace)
+     free(ed.snapshot);
+     ed.snapshot = copy;
+     ed.original = ed.len;
++    ed.restored = 0;
+     if (path != ed.path) strcpy(ed.path,path);
+     changed(0);
+     if (glyph_recovery_discard(&ed.recovery)) {
+@@ -125,20 +182,30 @@ static void report(int rc)
+ 
+ static int newline(size_t i) { return ed.text[i] == '\r' || ed.text[i] == '\n'; }
+ 
++static size_t scalar_prev(const char *s, size_t i)
++{
++    if (i) do --i; while (i && (s[i]&0xc0) == 0x80);
++    return i;
++}
++
++static size_t scalar_next(const char *s, size_t i)
++{
++    if (s[i]) do ++i; while ((s[i]&0xc0) == 0x80);
++    return i;
++}
++
+ static size_t next(size_t i)
+ {
+     if (i >= ed.len) return ed.len;
+     if (ed.text[i] == '\r' && ed.text[i+1] == '\n') return i+2;
+-    do ++i; while ((ed.text[i]&0xc0) == 0x80);
+-    return i;
++    return scalar_next(ed.text,i);
+ }
+ 
+ static size_t prev(size_t i)
+ {
+     if (!i) return 0;
+     if (i > 1 && ed.text[i-2] == '\r' && ed.text[i-1] == '\n') return i-2;
+-    do --i; while (i && (ed.text[i]&0xc0) == 0x80);
+-    return i;
++    return scalar_prev(ed.text,i);
+ }
+ 
+ static size_t start(size_t i)
+@@ -175,19 +242,35 @@ static size_t at(size_t i, int col)
+     return i;
+ }
+ 
++static int shelf(void)
++{
++    return !search.field ? 0 : search.expanded ? 96 : 52;
++}
++
+ static int rows(void)
+ {
+-    int n = (ed.win->h-BAR-FOOT-12)/ROW;
++    int n = (ed.win->h-BAR-FOOT-shelf()-12)/ROW;
+     return n < 1 ? 1 : n;
+ }
+ 
++static size_t cursor(void)
++{
++    return search.field && search.count ? search.match : ed.pos;
++}
++
+ static void reveal(void)
+ {
+-    int cols = (ed.win->w-GUTTER-18)/ed.cell, col = column(ed.pos);
++    int cols = (ed.win->w-GUTTER-18)/ed.cell, col = column(cursor());
+     if (cols < 1) cols = 1;
+-    if (col < ed.left) ed.left = col;
+-    if (col >= ed.left+cols) ed.left = col-cols+1;
+-    size_t line = start(ed.pos);
++    if (col < ed.left) ed.left = col < cols ? 0 : col;
++    int last = col;
++    if (search.field && search.count) {
++        for (size_t i = search.match; i < search.match+search.length; i = next(i))
++            last = advance(i,last);
++        last = last-col > cols ? col+cols-1 : last-1;
++    }
++    if (last >= ed.left+cols) ed.left = last-cols+1;
++    size_t line = start(cursor());
+     if (ed.top > line) ed.top = line;
+     for (int i = 1; i < rows() && line > ed.top; i++) line = start(prev(line));
+     ed.top = line;
+@@ -196,21 +279,244 @@ static void reveal(void)
+ static size_t lo(void) { return ed.pos < ed.anchor ? ed.pos : ed.anchor; }
+ static size_t hi(void) { return ed.pos > ed.anchor ? ed.pos : ed.anchor; }
+ 
+-static void insert(const char *data)
++/* Fields contain complete, single-line UTF-8 strings. A byte match can
++ * therefore neither split a scalar nor include half a CRLF. Always scan
++ * non-overlapping matches from the left, even when navigating backwards. */
++static size_t match_from(size_t from)
++{
++    const char *p = strstr(ed.text+from,search.query.text);
++    return p ? (size_t)(p-ed.text) : ed.len;
++}
++
++/* Preview without touching the actual caret/selection. Esc cancels it. */
++static void locate(size_t from, int backwards)
+ {
+-    size_t n = strlen(data), a = lo(), b = hi();
+-    if (ed.len-(b-a)+n > LIMIT) { status("Document limit: 512 KiB",1); return; }
+-    if (a == b && !n) return;
+-    memmove(ed.text+a+n,ed.text+b,ed.len-b+1);
++    search.count = search.index = 0;
++    search.length = strlen(search.query.text);
++    if (!search.length) return;
++    size_t first = match_from(0), last = first;
++    for (size_t i = first; i < ed.len; i = match_from(i+search.length)) {
++        last = i;
++        ++search.count;
++        if (backwards ? i < from : (!search.index && i >= from)) {
++            search.index = search.count;
++            search.match = i;
++        }
++    }
++    if (search.count && !search.index) {
++        search.index = backwards ? search.count : 1;
++        search.match = backwards ? last : first;
++    }
++}
++
++static void apply_edit(size_t a, size_t removed, const char *data, size_t n)
++{
++    memmove(ed.text+a+n,ed.text+a+removed,ed.len-a-removed+1);
+     memcpy(ed.text+a,data,n);
+-    ed.len = ed.len-(b-a)+n;
+-    ed.pos = ed.anchor = a+n;
+-    ed.top = start(ed.pos < ed.top ? ed.pos : ed.top);
+-    changed(1);
+-    status("Unsaved changes",0);
++    ed.len = ed.len-removed+n;
++    ed.pos = a+n;
++    /* The splice itself may have joined a lone CR to a lone LF. */
++    if (ed.pos && ed.text[ed.pos-1] == '\r' && ed.text[ed.pos] == '\n') ++ed.pos;
++    ed.anchor = ed.pos;
++}
++
++static void edited(size_t at, const char *message)
++{
++    /* The save point is the original byte snapshot, not a history index.
++     * It survives eviction, a fork after undo, and a failed save. Restored
++     * drafts (including empty ones) have no clean state until Save As. */
++    changed(ed.restored || ed.len != ed.original ||
++            (ed.len && memcmp(ed.text,ed.snapshot,ed.len)));
++    if (ed.top >= at) ed.top = 0;
++    if (search.field) locate(ed.pos,0);
++    status(message,0);
++    reveal();
++}
++
++static int replace_range(size_t a, size_t b, const char *data, size_t n)
++{
++    size_t removed = b-a;
++    if (n > LIMIT-(ed.len-removed)) { status("Document limit: 512 KiB",1); return 0; }
++    if (removed == n && !memcmp(ed.text+a,data,n)) {
++        ed.pos = ed.anchor = b;
++        if (search.field) locate(ed.pos,0);
++        reveal();
++        ed.dirty = 1;
++        return 1;
++    }
++    /* Reserve first: no failed edit may truncate the redo branch. */
++    size_t bytes = removed+n;
++    char *copy = malloc(bytes);
++    if (!copy) { status("Not enough memory to edit",1); return 0; }
++    memcpy(copy,ed.text+a,removed);
++    memcpy(copy+removed,data,n);
++    while (history.count > history.cursor) forget(&history.items[--history.count]);
++    int drop = 0;
++    while (history.count-drop == STEPS || history.used+bytes > HISTORY_BYTES)
++        forget(&history.items[drop++]);
++    if (drop) {
++        history.count -= drop;
++        memmove(history.items,history.items+drop,history.count*sizeof(struct edit));
++    }
++    history.items[history.count++] = (struct edit){a,removed,n,ed.pos,ed.anchor,copy};
++    history.used += bytes;
++    history.cursor = history.count;
++    apply_edit(a,removed,copy+removed,n);
++    edited(a,"");
++    return 1;
++}
++
++static void insert(const char *data)
++{
++    replace_range(lo(),hi(),data,strlen(data));
++}
++
++static void replay(int redo)
++{
++    if (redo ? history.cursor == history.count : !history.cursor) {
++        status(redo ? "Nothing to redo" : "Nothing to undo",0);
++        return;
++    }
++    struct edit *e = &history.items[redo ? history.cursor++ : --history.cursor];
++    if (redo) {
++        apply_edit(e->at,e->removed,e->bytes+e->removed,e->added);
++    } else {
++        apply_edit(e->at,e->added,e->bytes,e->removed);
++        ed.pos = e->pos;
++        ed.anchor = e->anchor;
++    }
++    edited(e->at,redo ? "Redone" : "Undone");
++}
++
++static struct field *field(int id)
++{
++    return id == QUERY ? &search.query : &search.with;
++}
++
++static void focus_field(int id)
++{
++    if (search.field != id) ed.paste_target = 0;
++    search.field = id;
++    if (id == WITH) search.expanded = 1;
++    struct field *f = field(id);
++    f->pos = strlen(f->text);
++    f->all = f->pos != 0;
++    ed.dirty = 1;
++    reveal();
++}
++
++static void open_find(int replace)
++{
++    if (!search.field) {
++        size_t len = hi()-lo();
++        if (len && len < sizeof(search.query.text) &&
++            !memchr(ed.text+lo(),'\r',len) && !memchr(ed.text+lo(),'\n',len)) {
++            memcpy(search.query.text,ed.text+lo(),len);
++            search.query.text[len] = 0;
++            search.query.pos = len;
++        }
++        locate(lo(),0);
++    }
++    status("",0);
++    int with = replace && search.query.text[0];
++    search.expanded = replace;
++    focus_field(with ? WITH : QUERY);
++}
++
++static void hide_find(int accept)
++{
++    if (accept && search.count) {
++        ed.anchor = search.match;
++        ed.pos = search.match + search.length;
++    }
++    search.field = ed.paste_target = 0;
++    ed.dirty = 1;
+     reveal();
+ }
+ 
++static void navigate(int backwards)
++{
++    if (!search.query.text[0]) { open_find(0); return; }
++    size_t from = search.field && search.count ?
++                  search.match + (backwards ? 0 : search.length) :
++                  (backwards ? lo() : hi());
++    locate(from,backwards);
++    if (!search.count) { status("No matches",0); return; }
++    if (!search.field) hide_find(1);
++    else reveal();
++    int wrapped = backwards ? search.match >= from : search.match < from;
++    status(wrapped ? "Wrapped" : "",0);
++}
++
++static void replace_matches(int all)
++{
++    if (!search.field || !search.expanded || !search.count) return;
++    const char *with = search.with.text;
++    size_t n = strlen(with), count = all ? search.count : 1;
++    if (!strcmp(with,search.query.text)) {
++        if (!all) navigate(0);
++        status("Replacement is identical",0);
++        return;
++    }
++    if (!all) {
++        if (!replace_range(search.match,search.match+search.length,with,n)) return;
++    } else {
++        /* Preflight the entire result. Never search inserted bytes or
++         * partially apply a command if the limit or allocation fails. */
++        size_t size = ed.len-count*search.length+count*n;
++        if (size > LIMIT) { status("Document limit: 512 KiB",1); return; }
++        char *result = malloc(size+1);
++        if (!result) { status("Not enough memory to replace",1); return; }
++        size_t in = 0, out = 0;
++        for (size_t i = match_from(0); i < ed.len; i = match_from(in)) {
++            memcpy(result+out,ed.text+in,i-in);
++            out += i-in;
++            memcpy(result+out,with,n);
++            out += n;
++            in = i+search.length;
++        }
++        memcpy(result+out,ed.text+in,ed.len-in);
++        int ok = replace_range(0,ed.len,result,size);
++        free(result);
++        if (!ok) return;
++    }
++    char message[64];
++    snprintf(message,sizeof(message),"Replaced %zu",count);
++    status(message,0);
++}
++
++static void field_edit(const char *s, int backspace)
++{
++    struct field *f = field(search.field);
++    size_t len = strlen(f->text), n = strlen(s);
++    size_t a = f->all ? 0 : f->pos, b = f->all ? len : f->pos;
++    if (backspace && a == b) a = scalar_prev(f->text,a);
++    if (len-(b-a)+n >= sizeof(f->text) || strpbrk(s,"\r\n")) {
++        status("Use one line, up to 255 bytes",1);
++        return;
++    }
++    memmove(f->text+a+n,f->text+b,len-b+1);
++    memcpy(f->text+a,s,n);
++    f->pos = a+n;
++    f->all = 0;
++    if (search.field == QUERY) locate(lo(),0);
++    reveal();
++    status("",0);
++}
++
++static void paste(const char *data)
++{
++    /* There are no request IDs. Drain outstanding replies for an abandoned
++     * field before accepting another paste in a different destination. */
++    if (!ed.pastes) return;
++    int target = ed.paste_target;
++    if (!--ed.pastes) ed.paste_target = 0;
++    if (ed.mode || !*data || target != (search.field ? search.field : PASTE)) return;
++    if (!valid_text(data,strlen(data))) report(-EILSEQ);
++    else if (search.field) field_edit(data,0);
++    else insert(data);
++}
++
+ static void choose(int mode)
+ {
+     char dir[GLYPH_PATH];
+@@ -242,14 +548,14 @@ static void recover(int choice)
+          * A recovered buffer must use Save As, even if the source matches. */
+         free(ed.snapshot);
+         ed.snapshot = NULL;
+-        ed.original = ed.pos = ed.anchor = ed.top = ed.left = 0;
++        ed.original = 0;
++        ed.restored = 1;
+         ed.path[0] = 0;
+         memcpy(ed.text,data,n+1);
+         ed.len = n;
+-        ed.crlf = strstr(data,"\r\n") != NULL;
+         free(data);
+         ed.mode = NORMAL;
+-        changed(1);
++        reset_document();
+         status("Recovered · Save As to keep a copy",0);
+         dprintf(2,"[EDIT] restored unsaved\n");
+         return;
+@@ -269,6 +575,11 @@ static void action(int cmd)
+ {
+     ed.dirty = 1;
+     ed.dragging = 0;
++    if (cmd == OPEN || cmd == NEW || cmd == CLOSE || cmd == SAVE_AS ||
++        (cmd == SAVE && !*ed.path)) {
++        if (search.field) hide_find(0);
++        ed.paste_target = 0;
++    }
+     if (ed.modified && (cmd == OPEN || cmd == NEW || cmd == CLOSE)) {
+         ed.pending = cmd;
+         ed.mode = DISCARD;
+@@ -280,6 +591,12 @@ static void action(int cmd)
+         return;
+     }
+     switch (cmd) {
++    case UNDO: case REDO: replay(cmd == REDO); break;
++    case FIND: case REPLACE: open_find(cmd == REPLACE); break;
++    case TOGGLE_REPLACE: open_find(!search.expanded); break;
++    case FIND_NEXT: case FIND_PREV: navigate(cmd == FIND_PREV); break;
++    case REPLACE_ONE: case REPLACE_ALL: replace_matches(cmd == REPLACE_ALL); break;
++    case HIDE_FIND: hide_find(0); break;
+     case DRAFT: case KEEP: {
+         if (!ed.modified) { status("No changes to keep",0); break; }
+         int rc = glyph_recovery_checkpoint(&ed.recovery,GLYPH_DRAFT_EDITOR,ed.path,
+@@ -291,7 +608,11 @@ static void action(int cmd)
+         break;
+     }
+     case CLOSE: stopped = 1; break;
+-    case NEW: load("",1); break;
++    case NEW: {
++        int rc = load("",1);
++        if (rc) report(rc);
++        break;
++    }
+     case OPEN:
+         if (*ed.incoming) {
+             int rc = load(ed.incoming,0);
+@@ -307,8 +628,19 @@ static void action(int cmd)
+         }
+         /* fall through */
+     case SAVE_AS: choose(PICK_SAVE); break;
+-    case SELECT_ALL: ed.anchor = 0; ed.pos = ed.len; reveal(); break;
++    case SELECT_ALL:
++        if (search.field) focus_field(search.field);
++        else { ed.anchor = 0; ed.pos = ed.len; reveal(); }
++        break;
+     case COPY: case CUT: {
++        if (search.field) {
++            struct field *f = field(search.field);
++            if (!f->all) status("Select text first",1);
++            else if (lumen_copy(ed.win,LUMEN_CLIP_TEXT,f->text)) status("Copy failed",1);
++            else if (cmd == CUT) field_edit("",0);
++            else status("Copied selection",0);
++            break;
++        }
+         char text[sizeof(((lumen_clip_t *)0)->data)];
+         size_t n = hi()-lo();
+         if (!n) { status("Select text first",1); break; }
+@@ -320,7 +652,14 @@ static void action(int cmd)
+         else status("Copied selection",0);
+         break;
+     }
+-    case PASTE: lumen_paste(ed.win); break;
++    case PASTE:
++        if (ed.pastes && !ed.paste_target) status("Clipboard busy · Try again",1);
++        else if (lumen_paste(ed.win)) status("Paste failed",1);
++        else {
++            ed.paste_target = search.field ? search.field : PASTE;
++            ++ed.pastes;
++        }
++        break;
+     }
+ }
+ 
+@@ -371,13 +710,43 @@ static void dialog(const lumen_event_t *ev)
+     }
+ }
+ 
++static void field_key(int k)
++{
++    struct field *f = field(search.field);
++    ed.dirty = 1;
++    switch (k) {
++    case 27: hide_find(0); break;
++    case '\t': focus_field(search.field == QUERY ? WITH : QUERY); break;
++    case '\r': case '\n':
++        if (search.field == WITH) replace_matches(0);
++        else if (search.count) hide_find(1);
++        break;
++    case 0xf1: case 0xf2: navigate(k == 0xf1); break;
++    case 0xf4: f->pos = f->all ? 0 : scalar_prev(f->text,f->pos); f->all = 0; break;
++    case 0xf3: f->pos = f->all ? strlen(f->text) : scalar_next(f->text,f->pos); f->all = 0; break;
++    case 5: f->pos = strlen(f->text); f->all = 0; break;
++    case 21: f->all = 1; field_edit("",0); break;
++    case 8: case 127: field_edit("",1); break;
++    case 2: replace_matches(1); break;
++    default:
++        if (k >= 32 && k < 127) field_edit((char[]){(char)k,0},0);
++        break;
++    }
++}
++
+ static void key(int k)
+ {
+     char one[2] = {(char)k,0};
+     switch (k) {
++    case 26: action(UNDO); return;
++    case 25: action(REDO); return;
++    case 6: action(FIND); return;
++    case 18: action(REPLACE); return;
++    case 12: action(FIND_NEXT); return;
++    case 16: action(FIND_PREV); return;
+     case 4: action(DRAFT); return;
+     case 11: action(KEEP); return;
+-    case 27: case 23: action(CLOSE); return;
++    case 23: action(CLOSE); return;
+     case 19: action(SAVE); return;
+     case 7: action(SAVE_AS); return;
+     case 15: action(OPEN); return;
+@@ -386,6 +755,10 @@ static void key(int k)
+     case 3: action(COPY); return;
+     case 24: action(CUT); return;
+     case 22: action(PASTE); return;
++    }
++    if (search.field) { field_key(k); return; }
++    switch (k) {
++    case 27: action(CLOSE); return;
+     case 0xf1: {
+         size_t line = start(ed.pos);
+         if (line) ed.pos = at(start(prev(line)),column(ed.pos));
+@@ -400,8 +773,8 @@ static void key(int k)
+     case 0xf4: ed.pos = lo() == hi() ? prev(ed.pos) : lo(); break;
+     case 5: ed.pos = at(ed.pos,LIMIT); break;
+     case 8: case 127:
+-        if (ed.pos == ed.anchor) ed.anchor = prev(ed.pos);
+-        insert(""); return;
++        replace_range(lo() == hi() ? prev(ed.pos) : lo(),hi(),"",0);
++        return;
+     case '\r': case '\n': insert(ed.crlf ? "\r\n" : "\n"); return;
+     case '\t': insert("\t"); return;
+     default:
+@@ -413,12 +786,40 @@ static void key(int k)
+     reveal();
+ }
+ 
++static glyph_rect_t field_box(int id)
++{
++    int y = ed.win->h-FOOT-shelf()+8;
++    return (glyph_rect_t){14,y+(id == WITH ? 44 : 0),ed.win->w-220,36};
++}
++
++static size_t field_start(int id, int width)
++{
++    struct field *f = field(id);
++    size_t i = f->pos;
++    for (int n = (width-48)/ed.cell; n > 0 && i; --n)
++        i = scalar_prev(f->text,i);
++    return i;
++}
++
++static void field_click(int id, int x)
++{
++    glyph_rect_t r = field_box(id);
++    struct field *f = field(id);
++    size_t i = field_start(id,r.w);
++    for (int n = (x-r.x-36+ed.cell/2)/ed.cell; n > 0 && f->text[i]; --n)
++        i = scalar_next(f->text,i);
++    focus_field(id);
++    f->pos = i;
++    f->all = 0;
++}
++
+ static void mouse(const lumen_event_t *ev)
+ {
+     int x = ev->mouse.x, y = ev->mouse.y;
+     int hover = ed.ui.hover, pressed = ed.ui.pressed;
+     int id = glyph_ui_pointer(&ed.ui,x,y,ev->mouse.evtype,ev->mouse.buttons);
+     if (hover != ed.ui.hover || pressed != ed.ui.pressed) ed.dirty = 1;
++    if (id == QUERY || id == WITH) { field_click(id,x); return; }
+     if (id) { action(id); return; }
+     if (ev->mouse.evtype == LUMEN_MOUSE_WHEEL) {
+         for (int i = 0; i < 3; ++i) {
+@@ -429,9 +830,12 @@ static void mouse(const lumen_event_t *ev)
+         return;
+     }
+     if (ev->mouse.evtype == LUMEN_MOUSE_UP) ed.dragging = 0;
+-    if (y < BAR || y >= ed.win->h-FOOT || !(ev->mouse.buttons&1)) return;
++    if (y < BAR || y >= ed.win->h-FOOT-shelf() || !(ev->mouse.buttons&1)) return;
+     int down = ev->mouse.evtype == LUMEN_MOUSE_DOWN;
+-    if (down) ed.dragging = 1;
++    if (down) {
++        ed.dragging = 1;
++        if (search.field) search.field = ed.paste_target = 0;
++    }
+     if (!ed.dragging) return;
+     size_t line = ed.top;
+     for (int i = 0; i < (y-BAR-6)/ROW; ++i) {
+@@ -444,82 +848,226 @@ static void mouse(const lumen_event_t *ev)
+     ed.dirty = 1;
+ }
+ 
+-static void render(void)
++static void toolbar(glyph_ui_t *u)
+ {
+-    if (!ed.dirty || stopped) return;
+-    ed.dirty = 0;
+-    lumen_window_t *win = ed.win;
+-    int w = win->w, h = win->h;
+-    ed.surface = (surface_t){win->backbuf,w,h,win->stride};
+-    surface_t *s = &ed.surface;
+-    glyph_ui_t *u = &ed.ui;
+-    /* Keep the paper, active line and selection independent of the backdrop. */
+-    glyph_ui_begin(u,s,w);
+-    glyph_colors_t paper = u->colors;
+-    glyph_ui_begin_glass(u,s,w);
++    int w = u->width, x = w-84;
+     glyph_colors_t p = u->colors;
+-    draw_fill_rect(s,0,0,w,BAR,p.canvas);
+-    draw_fill_rect(s,0,BAR,w,h-BAR-FOOT,paper.canvas);
+-    draw_fill_rect(s,0,h-FOOT,w,FOOT,p.canvas);
+-    int actions = w >= 525 ? 244 : 90;
++    draw_fill_rect(u->surface,0,0,w,BAR,p.canvas);
++    draw_fill_rect(u->surface,0,BAR-1,w,1,p.line);
++    glyph_ui_button(u,SAVE,(glyph_rect_t){x,16,70,36},GLYPH_PRIMARY,0,"Save",17,GLYPH_NONE);
++    if (w >= 620) {
++        x -= 84;
++        glyph_ui_button(u,SAVE_AS,(glyph_rect_t){x,16,78,36},GLYPH_NEUTRAL,0,"Save as",16,GLYPH_NONE);
++    }
++    if (w >= 510) {
++        x -= 68;
++        glyph_ui_button(u,OPEN,(glyph_rect_t){x,16,62,36},GLYPH_NEUTRAL,0,"Open",16,GLYPH_NONE);
++    }
++    int fw = w >= 560 ? 76 : 38;
++    x -= 12+fw;
++    glyph_ui_button(u,FIND,(glyph_rect_t){x,16,fw,36},search.field ? GLYPH_TINTED : GLYPH_SUBTLE,
++                    0,fw > 38 ? "Find" : "",16,GLYPH_SEARCH);
++    if (w >= 368) {
++        x -= 118;
++        glyph_ui_button(u,UNDO,(glyph_rect_t){x,16,54,36},GLYPH_NEUTRAL,
++                        history.cursor ? 0 : GLYPH_DISABLED,"Undo",16,GLYPH_NONE);
++        glyph_ui_button(u,REDO,(glyph_rect_t){x+56,16,54,36},GLYPH_NEUTRAL,
++                        history.cursor < history.count ? 0 : GLYPH_DISABLED,"Redo",16,GLYPH_NONE);
++    }
++    int title = 14;
++    if (w >= 480) {
++        glyph_ui_box(u,(glyph_rect_t){14,15,38,38},11,p.tint);
++        glyph_file_symbol(u,22,23,0,p.accent);
++        if (ed.modified) glyph_ui_box(u,(glyph_rect_t){43,44,9,9},4,p.accent);
++        title = 62;
++    }
+     char dir[GLYPH_PATH] = "";
+     if (ed.snapshot) {
+         strcpy(dir,ed.path);
+         glyph_parent(dir);
+     }
+-    glyph_file_symbol(u,18,21,0,p.accent);
+     const char *name = *ed.path ? glyph_leaf(ed.path) : "Untitled";
+-    glyph_ui_text(u,(glyph_rect_t){50,7,w-actions-58,27},20,GLYPH_LEFT,name,p.ink);
+-    glyph_ui_text(u,(glyph_rect_t){51,33,w-actions-58,21},15,GLYPH_LEFT,
+-                  ed.modified ? "Unsaved changes" : ed.snapshot ? dir : "New document",
++    glyph_ui_text(u,(glyph_rect_t){title,9,x-title-10,26},21,GLYPH_LEFT,name,p.ink);
++    glyph_ui_text(u,(glyph_rect_t){title,35,x-title-10,21},15,GLYPH_LEFT,
++                  ed.restored ? "Recovered draft" : ed.modified ? "Unsaved changes" :
++                  ed.snapshot ? dir : "New document",
+                   ed.modified ? p.accent : p.muted);
+-    if (actions > 90) {
+-        glyph_ui_button(u,OPEN,(glyph_rect_t){w-244,14,68,36},GLYPH_SUBTLE,0,"Open",16,GLYPH_NONE);
+-        glyph_ui_button(u,SAVE_AS,(glyph_rect_t){w-171,14,78,36},GLYPH_NEUTRAL,0,"Save as",16,GLYPH_NONE);
++}
++
++static void draw_cell(surface_t *s, int x, int y, int h, const char *text, size_t n, uint32_t ink)
++{
++    char cell[5] = {0};
++    memcpy(cell,text,n);
++    if (g_font_mono)
++        font_draw_text(s,g_font_mono,MONO,x,y+(h-font_height(g_font_mono,MONO))/2,cell,ink);
++    else draw_text_ui(s,x,y+(h-FONT_H)/2,n > 1 ? "?" : cell,ink);
++}
++
++static void draw_field(glyph_ui_t *u, int id, glyph_colors_t p)
++{
++    glyph_rect_t r = field_box(id);
++    struct field *f = field(id);
++    int active = search.field == id && ed.focused && !ed.mode;
++    glyph_ui_add(u,id,r,0);
++    glyph_ui_box(u,r,9,glyph_theme_light() ? p.raised : p.recessed);
++    glyph_ui_outline(u,r,9,active ? 2 : 1,active ? p.accent : u->hover == id ? p.muted : p.line);
++    glyph_ui_symbol(u,(glyph_rect_t){r.x+9,r.y,19,r.h},id == QUERY ? GLYPH_SEARCH : GLYPH_NEXT,
++                    active ? p.accent : p.muted);
++    int x = r.x+36;
++    if (!*f->text)
++        glyph_ui_text(u,(glyph_rect_t){x+4,r.y,r.w-48,r.h},16,GLYPH_LEFT,
++                      id == QUERY ? "Find text" : "Replace with",p.muted);
++    size_t i = field_start(id,r.w);
++    int caret = x;
++    while (f->text[i] && x+ed.cell <= r.x+r.w-8) {
++        size_t after = scalar_next(f->text,i);
++        int selected = active && f->all;
++        if (selected) draw_fill_rect(u->surface,x,r.y+6,ed.cell,24,p.accent);
++        if (f->text[i] == '\t')
++            glyph_ui_symbol(u,(glyph_rect_t){x,r.y,ed.cell,r.h},GLYPH_NEXT,
++                            selected ? p.on_accent : p.muted);
++        else draw_cell(u->surface,x,r.y,r.h,f->text+i,after-i,selected ? p.on_accent : p.ink);
++        x += ed.cell;
++        if (after <= f->pos) caret = x;
++        i = after;
+     }
+-    glyph_ui_button(u,SAVE,(glyph_rect_t){w-85,14,69,36},GLYPH_PRIMARY,0,"Save",17,GLYPH_NONE);
+-    draw_fill_rect(s,0,BAR-1,w,1,p.line);
++    if (active && !f->all) draw_fill_rect(u->surface,caret-1,r.y+7,2,22,p.accent);
++}
++
++static void draw_find(glyph_ui_t *u, glyph_colors_t paper)
++{
++    int w = u->width, top = u->height-FOOT-shelf(), y = top+8;
++    int flags = search.count ? 0 : GLYPH_DISABLED;
++    draw_fill_rect(u->surface,0,top,w,shelf(),u->colors.canvas);
++    draw_fill_rect(u->surface,0,top,w,1,u->colors.line);
++    draw_field(u,QUERY,paper);
++    glyph_ui_button(u,FIND_PREV,(glyph_rect_t){w-198,y,36,36},GLYPH_SUBTLE,flags,"",16,GLYPH_BACK);
++    glyph_ui_button(u,FIND_NEXT,(glyph_rect_t){w-158,y,36,36},GLYPH_SUBTLE,flags,"",16,GLYPH_NEXT);
++    glyph_ui_button(u,TOGGLE_REPLACE,(glyph_rect_t){w-114,y,72,36},
++                    search.expanded ? GLYPH_TINTED : GLYPH_NEUTRAL,0,
++                    search.expanded ? "Find only" : "Replace",16,GLYPH_NONE);
++    glyph_ui_button(u,HIDE_FIND,(glyph_rect_t){w-38,y,30,36},GLYPH_SUBTLE,0,"",16,GLYPH_CLOSE);
++    if (!search.expanded) return;
++    draw_field(u,WITH,paper);
++    glyph_ui_button(u,REPLACE_ONE,(glyph_rect_t){w-198,y+44,84,36},GLYPH_PRIMARY,
++                    flags,"Replace",16,GLYPH_NONE);
++    glyph_ui_button(u,REPLACE_ALL,(glyph_rect_t){w-108,y+44,94,36},GLYPH_NEUTRAL,
++                    flags,"Replace all",16,GLYPH_NONE);
++}
++
++static int draw_paper(glyph_ui_t *u, glyph_colors_t p)
++{
++    surface_t *s = u->surface;
++    int w = u->width, height = u->height-BAR-FOOT-shelf();
++    draw_fill_rect(s,0,BAR,w,height,p.canvas);
++    draw_fill_rect(s,0,BAR,GUTTER-12,height,p.rail);
++    draw_fill_rect(s,GUTTER-12,BAR,1,height,p.line);
+     size_t i = ed.top;
+-    int number = 1, cursor = 1;
+-    for (size_t k = 0; k < ed.len && (k < ed.top || k < ed.pos); k = next(k))
+-        if (newline(k)) { number += k < ed.top; cursor += k < ed.pos; }
++    size_t point = cursor();
++    int number = 1, line = 1;
++    for (size_t k = 0; k < ed.len && (k < ed.top || k < point); k = next(k))
++        if (newline(k)) { number += k < ed.top; line += k < point; }
++    size_t hit = search.field && search.count ? match_from(i) : ed.len;
+     for (int row = 0; row < rows() && i <= ed.len; ++row,++number) {
+         int y = BAR+6+row*ROW;
+         size_t end = following(i);
+-        int active = ed.pos >= i && ed.pos < end;
+-        if (active) glyph_ui_box(u,(glyph_rect_t){8,y,w-16,ROW},6,paper.raised);
++        int active = point >= i && point < end;
++        if (active) {
++            draw_fill_rect(s,GUTTER-11,y,w-GUTTER+11,ROW,p.raised);
++            draw_fill_rect(s,0,y,GUTTER-12,ROW,p.tint);
++            glyph_ui_box(u,(glyph_rect_t){3,y+3,3,ROW-6},1,p.accent);
++        }
+         char index[20];
+         snprintf(index,sizeof(index),"%d",number);
+-        glyph_ui_text(u,(glyph_rect_t){9,y,38,ROW},14,GLYPH_RIGHT,index,active?paper.accent:paper.muted);
++        glyph_ui_text(u,(glyph_rect_t){6,y,37,ROW},number >= 100000 ? 12 : 15,
++                      GLYPH_RIGHT,index,active ? p.accent : p.muted);
++        if (hit < i) hit = match_from(i);
+         int col = 0;
+         for (size_t j = i; j < end; j = next(j)) {
+             int x = GUTTER+(col-ed.left)*ed.cell;
+-            if (x >= w-10-ed.cell) break;
++            if (x > w-12-ed.cell) break;
+             int nc = advance(j,col);
+-            if (x >= GUTTER) {
+-                if (j >= lo() && j < hi()) draw_fill_rect(s,x,y,(nc-col)*ed.cell,ROW,paper.tint);
+-                if (ed.focused && j == ed.pos) draw_fill_rect(s,x-1,y+2,2,ROW-4,p.accent);
+-                if (!newline(j) && ed.text[j] && ed.text[j] != '\t') {
+-                    char cell[5] = {0};
+-                    memcpy(cell,ed.text+j,next(j)-j);
+-                    if (g_font_mono) font_draw_text(s,g_font_mono,18,x,y+3,cell,p.ink);
+-                    else draw_text_ui(s,x,y+2,cell,p.ink);
++            if (hit < ed.len && j >= hit+search.length) hit = match_from(hit+search.length);
++            if (nc > ed.left) {
++                int match = hit < ed.len && j >= hit;
++                int selected = search.field ? match && hit == search.match : j >= lo() && j < hi();
++                int strong = selected && ed.focused && !ed.mode;
++                if (selected || match) {
++                    int a = x < GUTTER ? GUTTER : x, b = x+(nc-col)*ed.cell;
++                    if (b > w-8) b = w-8;
++                    draw_fill_rect(s,a,y,b-a,ROW,strong ? p.accent : p.tint);
++                    if (match && !selected) draw_fill_rect(s,a,y+ROW-2,b-a,2,p.accent);
+                 }
++                if (ed.focused && !ed.mode && !search.field && j == ed.pos)
++                    draw_fill_rect(s,x-1,y+2,2,ROW-4,strong ? p.on_accent : p.accent);
++                if (!newline(j) && ed.text[j] && ed.text[j] != '\t')
++                    draw_cell(s,x,y,ROW,ed.text+j,next(j)-j,strong ? p.on_accent : p.ink);
+             }
+             if (j == ed.len || newline(j)) break;
+             col = nc;
+         }
+         i = end;
+     }
+-    draw_fill_rect(s,0,h-FOOT,w,1,p.line);
+-    char meta[96];
+-    snprintf(meta,sizeof(meta),"Ln %d    Col %d    %s",cursor,column(ed.pos)+1,ed.crlf?"CRLF":"UTF-8");
+-    int right = w > 440 ? 188 : 0;
+-    if (!ed.error && right)
+-        glyph_ui_text(u,(glyph_rect_t){w-right,h-FOOT,right-16,FOOT},15,GLYPH_RIGHT,meta,p.muted);
+-    glyph_ui_text(u,(glyph_rect_t){16,h-FOOT,w-32-(ed.error?0:right),FOOT},15,GLYPH_LEFT,
+-                  ed.status,ed.error?p.error:p.muted);
+-    if (ed.drop) glyph_ui_outline(u,(glyph_rect_t){5,5,w-10,h-10},14,3,p.accent);
++    if (!ed.len && !search.field)
++        glyph_ui_text(u,(glyph_rect_t){GUTTER+6,BAR+6,w-GUTTER-16,ROW},17,GLYPH_LEFT,
++                      "Start typing…",p.muted);
++    return line;
++}
++
++static void footer(glyph_ui_t *u, int line)
++{
++    int w = u->width, y = u->height-FOOT;
++    glyph_colors_t p = u->colors;
++    draw_fill_rect(u->surface,0,y,w,FOOT,p.canvas);
++    draw_fill_rect(u->surface,0,y,w,1,p.line);
++    char meta[96] = "", info[64];
++    const char *message = ed.status;
++    uint32_t ink = p.muted;
++    if (search.field) {
++        if (search.count) {
++            snprintf(meta,sizeof(meta),"%zu / %zu",search.index,search.count);
++            ink = p.accent;
++        } else if (search.length) {
++            strcpy(meta,"No matches");
++            ink = p.error;
++        } else strcpy(meta,"Case sensitive");
++        if (!*message) message = search.field == WITH ?
++            "Enter replaces · Ctrl+B replaces all" : "Up / Down · Enter selects · Tab to replace";
++    } else {
++        snprintf(meta,sizeof(meta),"Ln %d   Col %d%s",line,column(ed.pos)+1,
++                 w < 480 ? "" : ed.crlf ? "     UTF-8   CRLF" : "     UTF-8   LF");
++        if (!*message) {
++            size_t n = lo() == hi() ? ed.len : hi()-lo();
++            const char *detail = lo() != hi() ? " selected" : w >= 510 ? "    ·    Ctrl+F to find" : "";
++            snprintf(info,sizeof(info),"%zu byte%s%s",n,n == 1 ? "" : "s",detail);
++            message = info;
++        }
++    }
++    int right = ed.error ? 0 : glyph_ui_width(u,15,meta)+18;
++    if (right) glyph_ui_text(u,(glyph_rect_t){w-right-24,y,right,FOOT},15,GLYPH_RIGHT,meta,ink);
++    glyph_ui_text(u,(glyph_rect_t){16,y,w-42-right,FOOT},15,GLYPH_LEFT,
++                  message,ed.error ? p.error : p.muted);
++}
++
++static void render(void)
++{
++    if (!ed.dirty || stopped) return;
++    ed.dirty = 0;
++    lumen_window_t *win = ed.win;
++    int w = win->w, h = win->h;
++    ed.surface = (surface_t){win->backbuf,w,h,win->stride};
++    surface_t *s = &ed.surface;
++    glyph_ui_t *u = &ed.ui;
++    /* Glass chrome around opaque paper. The writing surface, highlights
++     * and field ink retain their contrast over any wallpaper. */
++    glyph_ui_begin(u,s,w);
++    glyph_colors_t paper = u->colors;
++    glyph_ui_begin_glass(u,s,w);
++    toolbar(u);
++    int line = draw_paper(u,paper);
++    if (search.field) draw_find(u,paper);
++    footer(u,line);
++    if (ed.drop) glyph_ui_outline(u,(glyph_rect_t){5,5,w-10,h-10},14,3,paper.accent);
+     if (ed.mode) glyph_dialog_draw(&ed.dialog,s);
+     lumen_window_present(win);
+ }
+@@ -538,10 +1086,19 @@ static void menu(void)
+     glyph_menu_add_item(&m,f,"New",NEW);
+     glyph_menu_add_item(&m,f,"Close",CLOSE);
+     int e = glyph_menu_add_col(&m,"Edit");
++    glyph_menu_add_item(&m,e,"Undo   Ctrl+Z",UNDO);
++    glyph_menu_add_item(&m,e,"Redo   Ctrl+Y",REDO);
++    glyph_menu_add_sep(&m,e);
+     glyph_menu_add_item(&m,e,"Select All",SELECT_ALL);
+     glyph_menu_add_item(&m,e,"Copy",COPY);
+     glyph_menu_add_item(&m,e,"Cut",CUT);
+     glyph_menu_add_item(&m,e,"Paste",PASTE);
++    int fnd = glyph_menu_add_col(&m,"Find");
++    glyph_menu_add_item(&m,fnd,"Find…   Ctrl+F",FIND);
++    glyph_menu_add_item(&m,fnd,"Replace…   Ctrl+R",REPLACE);
++    glyph_menu_add_sep(&m,fnd);
++    glyph_menu_add_item(&m,fnd,"Next   Ctrl+L",FIND_NEXT);
++    glyph_menu_add_item(&m,fnd,"Previous   Ctrl+P",FIND_PREV);
+     lumen_window_set_menu(ed.win,&m);
+ }
+ 
+@@ -555,7 +1112,7 @@ int main(int argc, char **argv)
+                    LUMEN_WIN_FLAG_RESIZABLE|LUMEN_WIN_FLAG_ADAPTIVE | LUMEN_WIN_FLAG_GLASS);
+     if (!ed.win) return 1;
+     font_init();
+-    ed.cell = g_font_mono ? font_text_width(g_font_mono,18,"M") : FONT_W;
++    ed.cell = g_font_mono ? font_text_width(g_font_mono,MONO,"M") : FONT_W;
+     if (ed.cell < 1) ed.cell = FONT_W;
+     menu();
+     char path[GLYPH_PATH];
+@@ -583,22 +1140,22 @@ int main(int argc, char **argv)
+             action(CLOSE);
+         } else if (ev.type == LUMEN_EV_RESIZED) {
+             if (!lumen_window_apply_resize(ed.win,ev.resized.new_w,ev.resized.new_h)) {
+-                ed.dragging = 0;
++                ed.dragging = ed.ui.pressed = ed.ui.hover = 0;
+                 reveal();
+                 ed.dirty = 1;
+             }
+         } else if (ev.type == LUMEN_EV_FOCUS) {
+             ed.focused = ev.focus.focused;
++            if (!ed.focused) ed.dragging = ed.ui.pressed = ed.paste_target = ed.pastes = 0;
+             ed.dirty = 1;
++        } else if (ev.type == LUMEN_EV_PASTE) {
++            paste(ev.clip.data);
+         } else if (ed.mode) {
+             if (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY) dialog(&ev);
+         } else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) key(ev.key.keycode);
+         else if (ev.type == LUMEN_EV_MOUSE) mouse(&ev);
+         else if (ev.type == LUMEN_EV_MENU_INVOKE) action(ev.menu.command);
+-        else if (ev.type == LUMEN_EV_PASTE && *ev.clip.data) {
+-            if (valid_text(ev.clip.data,strlen(ev.clip.data))) insert(ev.clip.data);
+-            else report(-EILSEQ);
+-        } else if (ev.type == LUMEN_EV_DRAG_OVER || ev.type == LUMEN_EV_DRAG_LEAVE) {
++        else if (ev.type == LUMEN_EV_DRAG_OVER || ev.type == LUMEN_EV_DRAG_LEAVE) {
+             ed.drop = ev.type == LUMEN_EV_DRAG_OVER;
+             ed.dirty = 1;
+         } else if (ev.type == LUMEN_EV_DROP) {
+@@ -609,6 +1166,7 @@ int main(int argc, char **argv)
+         render();
+     }
+     glyph_recovery_release(&ed.recovery);
++    clear_history();
+     free(ed.snapshot);
+     lumen_window_destroy(ed.win);
+     close(fd);
+diff --git a/test/model.c b/test/model.c
+index bdec5b0..50eac21 100644
+--- a/test/model.c
++++ b/test/model.c
+@@ -1,11 +1,40 @@
+ /* Run the real editor model and dialogs in a disposable host directory.
+- * No live socket or mounted LoricaOS volume. */
++ * No live socket, mounted LoricaOS volume or account draft store. */
++#define glyph_recovery_checkpoint checkpoint
++#define glyph_recovery_restore restore
+ #define main editor_main
+ #include "../src/main.c"
+ #undef main
++#undef glyph_recovery_checkpoint
++#undef glyph_recovery_restore
+ #include <assert.h>
+ #include <sys/stat.h>
+ 
++/* Exercise Editor's checkpoint/restore boundary without asking Glyph for
++ * the host account's home directory. */
++static char draft[128];
++static int full;
++
++int checkpoint(glyph_recovery_t *r, int client, const char *path, const char *original,
++               size_t bytes, const char *date, const char *text, size_t len)
++{
++    assert(r == &ed.recovery && client == GLYPH_DRAFT_EDITOR && !date);
++    assert(!strcmp(path,ed.path) && bytes == ed.original && original == ed.snapshot);
++    if (full) return -ENOSPC;
++    assert(len < sizeof(draft));
++    memcpy(draft,text,len);
++    draft[len] = 0;
++    return 0;
++}
++
++int restore(glyph_recovery_t *r, char **text, size_t *length)
++{
++    assert(r == &ed.recovery);
++    *length = strlen(draft);
++    *text = strdup(draft);
++    return *text ? 0 : -ENOMEM;
++}
++
+ static void expect_file(const char *name, const char *text, size_t length)
+ {
+     char *disk = NULL;
+@@ -21,12 +50,379 @@ static void press(int k)
+     dialog(&ev);
+ }
+ 
++static void expect(const char *s, int dirty)
++{
++    assert(ed.len == strlen(s) && !strcmp(ed.text,s));
++    assert(ed.modified == dirty);
++    assert(ed.pos <= ed.len && ed.anchor <= ed.len && ed.top <= ed.len);
++    assert(ed.pos == 0 || next(prev(ed.pos)) == ed.pos);
++    assert(ed.anchor == 0 || next(prev(ed.anchor)) == ed.anchor);
++}
++
++static void revisions(void)
++{
++    assert(!load("branch",1));
++    int fd[2];
++    assert(!pipe(fd));
++    ed.win->fd = fd[1];
++    key('a');
++    key('b');
++    key(19);
++    expect("ab",0);
++    key(26);
++    expect("a",1);
++    key(25);
++    expect("ab",0);
++    key(26);
++    key('c'); /* Same history depth, different bytes. */
++    key(25);
++    expect("ac",1);
++    key(8);
++    key('b');
++    expect("ab",0);
++    assert(!close(fd[1]));
++    ed.win->fd = -1;
++    for (int i = 0; i < 6; ++i) {
++        lumen_msg_hdr_t hdr;
++        lumen_modified_t m;
++        assert(!lumen_read_full(fd[0],&hdr,sizeof(hdr)));
++        assert(hdr.op == LUMEN_OP_MODIFIED && hdr.len == sizeof(m));
++        assert(!lumen_read_full(fd[0],&m,sizeof(m)));
++        assert(m.window_id == ed.win->id && m.modified == (unsigned)(1-i%2));
++    }
++    char extra;
++    assert(!read(fd[0],&extra,1) && !close(fd[0]));
++    key('!');
++    assert(!glyph_file_write("branch","AB",2,1));
++    key(19);
++    assert(ed.error && ed.original == 2 && !strcmp(ed.snapshot,"ab"));
++    expect("ab!",1);
++    key(26);
++    expect("ab",0);
++    key(25);
++    expect("ab!",1);
++    expect_file("branch","AB",2);
++    key(7);
++    press(21);
++    press('c');
++    press('\r');
++    expect_file("c","ab!",3);
++    key(26);
++    expect("ab",1);
++    key(25);
++    expect("ab!",0);
++    assert(!load("branch",0) && !history.count && !history.used);
++    key(26);
++    expect("AB",0);
++}
++
++static void boundaries(void)
++{
++    assert(!load("",1));
++    const char *text = "α🌙\t\r\né";
++    int fd[2];
++    assert(!pipe(fd));
++    ed.win->fd = fd[1];
++    key(22);
++    paste(text);
++    expect(text,1);
++    key(26);
++    expect("",0);
++    key(25);
++    key(8);
++    key(8);
++    expect("α🌙\t",1);
++    key(26);
++    assert(ed.pos == 9 && ed.anchor == 9);
++    key(26);
++    expect(text,1);
++    ed.anchor = 6;
++    ed.pos = 2;
++    key(24);
++    expect("α\t\r\né",1);
++    key(26);
++    expect(text,1);
++    assert(ed.pos == 2 && ed.anchor == 6);
++    key(22);
++    paste("\xc0\x80");
++    assert(ed.error && history.cursor < history.count);
++    key(25);
++    expect("α\t\r\né",1);
++    ed.win->fd = -1;
++    assert(!close(fd[0]) && !close(fd[1]));
++
++    /* A deletion can create a CRLF where neither newline was paired. */
++    key(1);
++    insert("a\rX\nb");
++    ed.pos = ed.anchor = 3;
++    key(8);
++    expect("a\r\nb",1);
++    assert(ed.pos == 3);
++    key(26);
++    expect("a\rX\nb",1);
++    key(25);
++    key(8);
++    expect("ab",1);
++}
++
++static void find_replace(void)
++{
++    const char *text = "a.*\r\nA.* café\ta.* a.*";
++    assert(!glyph_file_write("literal",text,strlen(text),0));
++    assert(!load("literal",0));
++    key(6);
++    assert(search.field == QUERY && !search.count);
++    key('a'); key('.'); key('*');
++    assert(search.count == 3 && search.index == 1 && search.match == 0);
++    key(0xf1);
++    assert(search.index == 3 && search.match+3 == ed.len);
++    key(0xf2);
++    assert(search.index == 1);
++    key(27);
++    assert(!search.field && !stopped && !ed.mode && ed.pos == 0 && !history.count);
++    key(16);
++    assert(lo() == ed.len-3 && hi() == ed.len);
++    key(12);
++    assert(lo() == 0 && hi() == 3);
++    key(6);
++    key(0xf2);
++    key('\r');
++    assert(!search.field && lo() == ed.len-7 && hi() == ed.len-4);
++    key(18);
++    assert(search.field == WITH && search.index == 2);
++    field_edit("⛄",0);
++    key('\r');
++    expect("a.*\r\nA.* café\t⛄ a.*",1);
++    assert(search.index == 2 && search.count == 2 && search.match == ed.len-3);
++    key(26);
++    expect(text,0);
++    assert(lo() == ed.len-7 && hi() == ed.len-4);
++    key(21);
++    field_edit("a.*a.*",0);
++    key(2); /* Do not search our own output. */
++    const char *doubled = "a.*a.*\r\nA.* café\ta.*a.* a.*a.*";
++    expect(doubled,1);
++    assert(history.count == 1 && search.count == 6);
++    key(26);
++    expect(text,0);
++    key(25);
++    expect(doubled,1);
++    key(19);
++    expect_file("literal",doubled,strlen(doubled));
++    key(26);
++    expect(text,1);
++    key(21);
++    key(2); /* Empty replacement deletes all matches. */
++    expect("\r\nA.* café\t ",1);
++    key(26);
++    key('\t');
++    key(21);
++    key(2);
++    expect(text,1);
++    assert(!search.count);
++    field_edit("absent",0);
++    key(2);
++    expect(text,1);
++    assert(!search.count && history.cursor < history.count);
++    key(21);
++    int fd[2];
++    assert(!pipe(fd));
++    ed.win->fd = fd[1];
++    key(22);
++    paste("é");
++    assert(search.count == 1);
++    key(0xf4); key('f'); key(5); key(8);
++    assert(!strcmp(search.query.text,"f"));
++    key(1);
++    key(22);
++    paste("bad\r\nline");
++    assert(ed.error && !strcmp(search.query.text,"f"));
++    key(22);
++    key(27);
++    key(22);
++    assert(ed.error && ed.pastes == 1);
++    paste("late");
++    assert(!ed.pastes);
++    ed.win->fd = -1;
++    assert(!close(fd[0]) && !close(fd[1]));
++    expect(text,1);
++    key(25);
++    assert(history.cursor == history.count);
++    expect("\r\nA.* café\t ",1);
++    assert(!load("",1));
++    insert("aaaaa");
++    key(18); key('a'); key('a'); key('\t'); key('x'); key(2);
++    expect("xxa",1);
++    key(26);
++    expect("aaaaa",1);
++}
++
++static void limits(void)
++{
++    assert(!load("",1));
++    for (int i = 0; i <= STEPS; ++i) key('x');
++    assert(history.count == STEPS && history.used == STEPS);
++    for (int i = 0; i <= STEPS; ++i) key(26);
++    expect("x",1);
++    char *buf = malloc(LIMIT+1);
++    assert(buf);
++    buf[LIMIT] = 0;
++    for (int c = 'a'; c <= 'd'; ++c) {
++        memset(buf,c,LIMIT);
++        key(1);
++        insert(buf);
++        assert(history.used <= HISTORY_BYTES);
++    }
++    assert(history.count == 2 && history.used == HISTORY_BYTES);
++    key(26); key(26);
++    assert(ed.len == LIMIT && ed.text[0] == 'b' && !history.cursor);
++    key(0xf3); /* Collapse restored selection. */
++    key('!');
++    assert(ed.error && ed.len == LIMIT && !history.cursor);
++    key(18); key('b'); key('\t'); key('b'); key('b');
++    assert(search.count == LIMIT);
++    key('\r');
++    assert(ed.error && ed.len == LIMIT && !history.cursor);
++    key(2);
++    assert(ed.error && ed.len == LIMIT && !history.cursor);
++    key(21); key('b'); key(2); /* Identical replacements preserve redo. */
++    assert(!history.cursor);
++    memset(buf,'z',256);
++    buf[256] = 0;
++    field_edit(buf,0);
++    assert(ed.error && !strcmp(search.with.text,"b"));
++    memset(buf,'d',LIMIT);
++    key(27); key(25); key(25);
++    expect(buf,1);
++    free(buf);
++}
++
++static void recovery(void)
++{
++    assert(!load("branch",0));
++    key(1); key(8); key(4);
++    assert(!*draft && ed.modified);
++    key(26);
++    expect("AB",0);
++    key(6);
++    recover(GLYPH_ALTERNATE);
++    assert(!*ed.path && !ed.snapshot && !search.field && !history.count);
++    expect("",1);
++    key('x'); key(26);
++    expect("",1); /* An empty recovered deletion is still unsaved work. */
++    key(25);
++    key(4);
++    assert(!strcmp(draft,"x"));
++    key('y');
++    full = 1;
++    key(11);
++    assert(!stopped && ed.error && !strcmp(draft,"x"));
++    key(19);
++    assert(ed.mode == PICK_SAVE);
++    press(27);
++    key(6); key(23);
++    assert(ed.mode == DISCARD && !search.field);
++    press('\r');
++    assert(!stopped && !ed.mode);
++    expect("xy",1);
++    key(19); press('d'); press('\r');
++    expect_file("branch","AB",2);
++    expect_file("d","xy",2);
++    key(26);
++    expect("x",1);
++    key(25);
++    expect("xy",0);
++    full = 0;
++    key('z'); key(11);
++    assert(stopped && ed.modified && !strcmp(draft,"xyz"));
++    stopped = 0;
++    expect_file("d","xy",2);
++}
++
++static void click(int id)
++{
++    render();
++    for (int i = 0; i < ed.ui.count; ++i) {
++        glyph_rect_t r = ed.ui.order[i].pixels;
++        assert(r.x >= 0 && r.x+r.w <= ed.win->w && r.y >= 0 && r.y+r.h <= ed.win->h);
++        if (ed.ui.order[i].id != id) continue;
++        lumen_event_t ev = {.type=LUMEN_EV_MOUSE,
++            .mouse={.x=r.x+r.w/2,.y=r.y+r.h/2,.buttons=1,.evtype=LUMEN_MOUSE_DOWN}};
++        assert(glyph_ui_hit(&ed.ui,ev.mouse.x,ev.mouse.y) == id);
++        mouse(&ev);
++        ev.mouse.evtype = LUMEN_MOUSE_UP;
++        ev.mouse.buttons = 0;
++        mouse(&ev);
++        return;
++    }
++    assert(!"missing control");
++}
++
++static void controls(int w, int h, int light)
++{
++    assert(!load("",1));
++    glyph_theme_set_light(light);
++    ed.focused = 1;
++    ed.win->stride = ed.win->w = w;
++    ed.win->h = h;
++    ed.win->backbuf = malloc(w*h*4);
++    ed.win->shared = malloc(w*h*4);
++    assert(ed.win->backbuf && ed.win->shared);
++    insert("fox\r\nfox");
++    render();
++    lumen_event_t ev = {.type=LUMEN_EV_MOUSE,
++        .mouse={.x=GUTTER,.y=BAR+12,.buttons=1,.evtype=LUMEN_MOUSE_DOWN}};
++    mouse(&ev);
++    ev.mouse.evtype = LUMEN_MOUSE_MOVE;
++    ev.mouse.x += 3*ed.cell;
++    mouse(&ev);
++    ev.mouse.evtype = LUMEN_MOUSE_UP;
++    ev.mouse.buttons = 0;
++    mouse(&ev);
++    assert(lo() == 0 && hi() == 3);
++    click(FIND);
++    assert(search.query.all && !strcmp(search.query.text,"fox"));
++    key('f');
++    click(FIND_NEXT);
++    assert(search.match == 5);
++    click(FIND_PREV);
++    assert(!search.match);
++    click(TOGGLE_REPLACE);
++    click(WITH);
++    key('b');
++    click(REPLACE_ONE);
++    expect("box\r\nfox",1);
++    click(REPLACE_ALL);
++    expect("box\r\nbox",1);
++    click(HIDE_FIND);
++    click(UNDO);
++    expect("box\r\nfox",1);
++    click(REDO);
++    expect("box\r\nbox",1);
++    key(1);
++    key(0xf4); /* As on launch, the first line should be active. */
++    render();
++    uint32_t *pixels = ed.win->shared;
++    assert(pixels[124*w+w/2] == (light ? 0xf5f8fe : 0x111728));
++    assert(!glyph_ui_hit(&ed.ui,w-12,h-12));
++    free(ed.win->backbuf);
++    free(ed.win->shared);
++}
++
+ int main(int argc, char **argv)
+ {
+     assert(argc == 2 && !chdir(argv[1]));
+     lumen_window_t win = {.fd=-1,.id=1,.w=400,.h=390};
+     ed.win = &win;
+     ed.cell = 9;
++    revisions();
++    boundaries();
++    find_replace();
++    limits();
++    recovery();
++    controls(398,300,0);
++    controls(638,638,1);
++    controls(640,460,0);
+     char text[4096];
+     memset(text,'x',sizeof(text));
+     memcpy(text,"café\t\r\n",8);
+@@ -61,6 +457,6 @@ int main(int argc, char **argv)
+     press('\r');
+     assert(!ed.modified && stopped);
+     expect_file("b","b",1);
+-    free(ed.snapshot);
+-    puts("Editor: PASS (long line, UTF-8, CRLF, external edit, invalid file, unsaved choices)");
++    assert(!load("",1));
++    puts("Editor: PASS (history, save points, literal replace, boundaries, recovery, controls, dialogs)");
+ }

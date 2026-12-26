@@ -95,7 +95,9 @@ int main(int argc, char **argv)
     /* A real, successfully exec'd target with exit status 127. No shell or
      * pre-exec diagnostics can stand in for this distinction. */
     if (argc == 2 && strcmp(argv[1], "--spawn-exit127") == 0) return 127;
-    if (!vfork_stress_on_cmdline())
+    /* Vigil still requires its boot flag. The diagnostics console can
+     * explicitly run this same probe without also starting it at boot. */
+    if (!(argc == 2 && strcmp(argv[1], "--run") == 0) && !vfork_stress_on_cmdline())
         return 0;
 
     int c = open("/dev/console", O_WRONLY);

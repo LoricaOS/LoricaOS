@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "manifest.h"
+#include "repo.h"
 
 /* Copy at most dstsz-1 bytes of [src, src+n) into dst, then NUL-terminate.
  * Always bounded; never overflows dst. */
@@ -54,6 +55,37 @@ rtrim(char *s)
     }
 }
 
+static int identity_field(char *dst, size_t size, const char *value)
+{
+    if (*dst || !*value || strlen(value) >= size) return -1;
+    strcpy(dst, value);
+    return 0;
+}
+
+/* Stay in the exact (non-saturating) domain of herald_version_gt. */
+static int release_version(const char *p)
+{
+    if (!p) return 0;
+    for (;;) {
+        size_t n = strspn(p, "0123456789");
+        if (!n || n > 19) return 0;
+        p += n;
+        if (!*p) return 1;
+        if (*p++ != '.') return 0;
+    }
+}
+
+int release_compatible(const herald_manifest_t *m, const char *arch,
+                       int desktop, const char *installed_version)
+{
+    return !strcmp(m->id, "loricaos-release") && m->is_system &&
+           !strcmp(m->update_schema, "1") && !strcmp(m->arch, arch) &&
+           (!strcmp(m->update_profile, "both") ||
+            !strcmp(m->update_profile, desktop ? "desktop" : "server")) &&
+           release_version(installed_version) && release_version(m->version) &&
+           !herald_version_gt(installed_version, m->version);
+}
+
 int
 manifest_parse(const void *buf, size_t len, herald_manifest_t *out)
 {
@@ -64,6 +96,7 @@ manifest_parse(const void *buf, size_t len, herald_manifest_t *out)
 
     const char *p = (const char *)buf;
     size_t off = 0;
+    int saw_class = 0;
 
     while (off < len) {
         /* Locate the end of this line (up to '\n' or end of buffer). */
@@ -77,9 +110,9 @@ manifest_parse(const void *buf, size_t len, herald_manifest_t *out)
         /* Advance off past the newline (or to end of buffer). */
         off = (end < len) ? end + 1 : end;
 
-        /* Copy the line into a bounded stack buffer. Over-long lines are
-         * truncated safely (we never read or write past the buffer). */
+        /* Never silently truncate an identity or compatibility constraint. */
         char line[512];
+        if (line_len >= sizeof(line) || memchr(p + start, '\0', line_len)) return -1;
         bounded_copy(line, sizeof(line), p + start, line_len);
 
         /* Drop trailing CR / whitespace (handles CRLF input). */
@@ -117,13 +150,18 @@ manifest_parse(const void *buf, size_t len, herald_manifest_t *out)
         }
 
         if (strcmp(key, "id") == 0) {
-            if (!manifest_is_bare_name(val))    /* id must be a bare dir name */
+            if (!manifest_is_bare_name(val) || identity_field(out->id, sizeof(out->id), val))
                 return -1;
-            bounded_copy(out->id, sizeof(out->id), val, strlen(val));
         } else if (strcmp(key, "name") == 0) {
             bounded_copy(out->name, sizeof(out->name), val, strlen(val));
         } else if (strcmp(key, "version") == 0) {
-            bounded_copy(out->version, sizeof(out->version), val, strlen(val));
+            if (identity_field(out->version, sizeof(out->version), val)) return -1;
+        } else if (strcmp(key, "arch") == 0) {
+            if (identity_field(out->arch, sizeof(out->arch), val)) return -1;
+        } else if (strcmp(key, "update-schema") == 0) {
+            if (identity_field(out->update_schema, sizeof(out->update_schema), val)) return -1;
+        } else if (strcmp(key, "update-profile") == 0) {
+            if (identity_field(out->update_profile, sizeof(out->update_profile), val)) return -1;
         } else if (strcmp(key, "exec") == 0) {
             if (!manifest_is_bare_name(val))    /* exec is a filename, not a path */
                 return -1;
@@ -146,6 +184,8 @@ manifest_parse(const void *buf, size_t len, herald_manifest_t *out)
         } else if (strcmp(key, "paths") == 0) {
             bounded_copy(out->paths, sizeof(out->paths), val, strlen(val));
         } else if (strcmp(key, "class") == 0) {
+            if (saw_class) return -1;
+            saw_class = 1;
             /* class=system marks a first-party, signature-trusted system
              * package (see manifest.h). Any other value (incl. the implicit
              * default) is an ordinary third-party app. */
@@ -160,6 +200,8 @@ manifest_parse(const void *buf, size_t len, herald_manifest_t *out)
     if (!out->id[0] || !out->name[0] || !out->version[0])
         return -1;
     if (!out->is_system && !out->exec[0])
+        return -1;
+    if ((out->update_schema[0] || out->update_profile[0]) && strcmp(out->id, "loricaos-release"))
         return -1;
 
     return 0;

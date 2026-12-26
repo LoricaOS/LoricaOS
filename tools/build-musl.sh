@@ -79,10 +79,12 @@ echo "[build-musl] Configuring..."
 # microVM's baseline CPU. Pinning here makes the userland portable
 # regardless of build host. Raise to x86-64-v2/v3 only if every target CPU
 # (including the microVM's) is guaranteed to support it.
+# Request GCC specs explicitly: wrapper auto-detection skips non-glibc hosts.
 ./configure \
     --prefix=/usr \
     --syslibdir=/lib \
     --enable-shared \
+    --enable-wrapper=gcc \
     CFLAGS="-O2 -fno-pie -march=x86-64"
 
 # Build
@@ -103,9 +105,13 @@ SPECS="${DESTDIR}/usr/lib/musl-gcc.specs"
 if ! grep -q "${DESTDIR}/usr/lib" "$SPECS"; then
     sed -i "s|/usr/lib|${DESTDIR}/usr/lib|g; s|/usr/include|${DESTDIR}/usr/include|g" "$SPECS"
 fi
-# Also fix the dynamic linker path in specs to point to DESTDIR for HOST linking
-# (the -dynamic-linker /lib/ld-musl-x86_64.so.1 stays as /lib/ — that's the RUNTIME path
-# inside the guest kernel, not the host path)
+# Alpine GCC unconditionally links its stack-check trampoline. Keep the
+# sysroot isolated: expose only this compiler support archive, never add
+# the host's /usr/lib to the guest linker search path.
+ssp=$("${REALGCC:-gcc}" -print-file-name=libssp_nonshared.a)
+if [[ "$ssp" = /* && -f "$ssp" ]]; then
+    cp "$ssp" "$DESTDIR/usr/lib/libssp_nonshared.a"
+fi
 
 # Fix the wrapper to point to our specs file
 WRAPPER="${DESTDIR}/usr/bin/musl-gcc"

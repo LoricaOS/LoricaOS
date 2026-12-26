@@ -1,4 +1,4 @@
-/* theme.h — Aegis design language: the single source of truth.
+/* glyph_theme.h — LoricaOS design language: the single source of truth.
  *
  * Phase 1 of the GUI beautification program ("one material"). Every Glyph
  * widget, every Lumen/Citadel/Bastion surface, and every /apps bundle should
@@ -34,6 +34,7 @@
  *
  * theme.c owns g_glyph_theme, sets the palette fields from `light`, and loads
  * everything from config at startup (glyph_theme_load, via font_init). */
+enum { GLYPH_SOLID, GLYPH_FROSTED, GLYPH_CLEARER };
 typedef struct glyph_theme {
     /* Accent (user-selectable). */
     uint32_t accent, accent_hover, accent_active;
@@ -48,6 +49,12 @@ typedef struct glyph_theme {
     int      wallpaper;       /* desktop background preset index       */
     int      night_light;     /* 1 = warm color cast on the output     */
     int      ntp_auto;        /* 1 = chronos may sync time (NTP)        */
+    int      glass;           /* GLYPH_SOLID, GLYPH_FROSTED or GLYPH_CLEARER */
+    int      dock_lift, clock_date, clock_seconds;
+    int      wifi_banners, notification_badge;
+    int      double_click_ms;
+    int      media_volume;    /* software gain for Tunes and Video, percent */
+    char     picture[256];    /* optional image overriding wallpaper preset */
 
     /* Terminal preferences (consumed by lumen-terminal via glyph_term). */
     int      term_scheme;     /* color scheme index (glyph_term built-ins) */
@@ -102,7 +109,10 @@ extern glyph_theme_t g_glyph_theme;
 
 /* Runtime theme API (implemented in theme.c). */
 int         glyph_theme_load(void);            /* apply config; 1 if any applied */
-int         glyph_theme_save(void);            /* persist current accent (per-user) */
+int         glyph_theme_save(void);            /* publish per-user preferences */
+int         glyph_media_volume(void);          /* audio worker: no global mutation */
+/* Render the menu bar clock and Settings preview with the same format. */
+const char *glyph_theme_clock_format(void);
 void        glyph_theme_set_accent(int index); /* apply preset by index (live) */
 int         glyph_theme_accent_count(void);
 const char *glyph_theme_accent_name(int index);
@@ -127,6 +137,10 @@ int         glyph_theme_wallpaper(void);           /* preset index             *
 void        glyph_theme_set_wallpaper(int idx);
 int         glyph_theme_wallpaper_count(void);
 const char *glyph_theme_wallpaper_name(int idx);
+/* Picture presets only; solid/gradient presets have no file. */
+const char *glyph_theme_wallpaper_path(int idx, int light);
+/* Shared by the compositor and Settings' miniature previews. */
+void        glyph_theme_gradient(int idx, int light, uint32_t *top, uint32_t *bottom);
 int         glyph_theme_night_light(void);         /* 1 = warm cast            */
 void        glyph_theme_set_night_light(int on);
 int         glyph_theme_ntp_auto(void);            /* 1 = NTP sync allowed     */
@@ -163,6 +177,10 @@ void        glyph_theme_reload_prefs(void);
 /* ── Compositor color-keys — CONTRACT VALUES, never re-tune ──────────────── */
 #define THEME_KEY_FROST     0x000A0A14  /* frosted-window client key (== C_TERM_BG) */
 #define THEME_KEY_SHADOW    0x00080810  /* chrome transparency key   (== C_SHADOW)  */
+#define THEME_KEY_CLEAR     0x000A0A15  /* panel cut-out key (== C_PANEL_CLEAR):
+                                         * "not part of this panel" — the
+                                         * compositor leaves the desktop as it
+                                         * was, with no frost and no tint. */
 
 /* ── Spacing scale (4px grid) ────────────────────────────────────────────── */
 #define SP_1   4

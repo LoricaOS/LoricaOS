@@ -1,0 +1,729 @@
+diff --git a/lumen-calendar/Makefile b/lumen-calendar/Makefile
+--- a/lumen-calendar/Makefile
++++ b/lumen-calendar/Makefile
+@@ -43,3 +43,13 @@
+ clean:
+ 	rm -f component.elf *.hpkg *.hpkg.sig
+ 	rm -rf toolkit
++
++GLYPH_SRC ?= ../glyph
++HOSTCC ?= cc
++.PHONY: check
++check:
++	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
++	g="$(GLYPH_SRC)/lib/glyph"; \
++	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
++	    -Isrc -I"$$g" tests/dates.c "$$g/draft.c" "$$g/recovery.c" "$$g/document.c" "$$g/file_dialog.c" "$$g/lumen_client.c" "$$g/draw.c" "$$g/layout.c" "$$g/controls.c" "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/check"; \
++	"$$tmp/check" "$$tmp"
+diff --git a/lumen-calendar/README.md b/lumen-calendar/README.md
+--- a/lumen-calendar/README.md
++++ b/lumen-calendar/README.md
+@@ -40,6 +40,12 @@
+   reverts an edit or closes a clean window. `Q` is ordinary note text.
+   Changing days or closing with an edit asks before discarding it.
+   A changed file, an unreadable calendar or a failed save is not overwritten.
++- **Recovery.** Ctrl+D checkpoints only the current unsaved note (including
++  an empty deletion); Ctrl+K keeps it and closes. No automatic checkpoint.
++  At launch, Later is the default. Restore returns to that date, unsaved.
++  If the calendar changed, review the current note before replacing it.
++  A later change still blocks saving. Discard or Revert removes the reviewed
++  draft. Claims left by a hard crash expire at reboot.
+ 
+ ## Capabilities
+ 
+diff --git a/lumen-calendar/src/main.c b/lumen-calendar/src/main.c
+--- a/lumen-calendar/src/main.c
++++ b/lumen-calendar/src/main.c
+@@ -1,5 +1,6 @@
+ #define _GNU_SOURCE
+ #include <file_dialog.h>
++#include <recovery.h>
+ #include <font.h>
+ #include <errno.h>
+ #include <signal.h>
+@@ -10,7 +11,8 @@
+ #include <unistd.h>
+ 
+ enum { WIDTH=784, HEIGHT=486, LIMIT=512, NOTE_SIZE=120 };
+-enum { PREV=1, NEXT, TODAY, NOTE, SAVE, REVERT, CLOSE, DAY=32 };
++enum { PREV=1, NEXT, TODAY, NOTE, SAVE, REVERT, CLOSE, DRAFT, KEEP, DAY=32 };
++enum { NAVIGATE=1, RECOVER, REPLACE_NOTE };
+ typedef struct { int year,month,day; } date_t;
+ typedef struct { char date[11], text[NOTE_SIZE]; } note_t;
+ static struct {
+@@ -18,6 +20,8 @@
+     surface_t surface;
+     glyph_ui_t ui;
+     glyph_file_dialog_t confirm;
++    glyph_recovery_t recovery;
++    int conflict;
+     date_t selected,today,destination;
+     note_t notes[LIMIT];
+     int count,dirty,modified,review,done,read_error;
+@@ -124,6 +128,60 @@
+     cal.message=NULL;
+     cal.ui.focus=0;
+     cal.dirty=1;
++}
++
++static void offer(void)
++{
++    int rc=glyph_recovery_offer(&cal.recovery,GLYPH_DRAFT_CALENDAR,cal.path,&cal.confirm);
++    cal.review=rc>0 ? RECOVER : 0;
++    if (rc<0) cal.message="Drafts unavailable.";
++    if (rc>0) dprintf(2,"[CAL] recovery offered\n");
++}
++
++static void recover(int choice)
++{
++    if (choice==GLYPH_ALTERNATE) {
++        glyph_draft_t *d=&cal.recovery.record;
++        date_t date;
++        char *text;
++        size_t bytes;
++        int rc=glyph_recovery_restore(&cal.recovery,&text,&bytes);
++        if (rc) { glyph_dialog_error(&cal.confirm,rc); return; }
++        if (sscanf(d->date,"%4d-%2d-%2d",&date.year,&date.month,&date.day)!=3 ||
++            !valid(date) || bytes>=sizeof(cal.edit)) {
++            free(text);
++            glyph_dialog_error(&cal.confirm,EINVAL);
++            return;
++        }
++        select_date(date);
++        memcpy(cal.edit,text,bytes+1);
++        free(text);
++        cal.conflict=!glyph_draft_matches(d,cal.original,cal.original?strlen(cal.original):0,NULL);
++        if (cal.conflict) cal.message="Changed · Review on save";
++        modified(1);
++        cal.review=0;
++        dprintf(2,"[CAL] restored unsaved\n");
++        return;
++    }
++    if (choice==GLYPH_ACCEPTED) {
++        int rc=glyph_recovery_discard(&cal.recovery);
++        if (rc) { glyph_dialog_error(&cal.confirm,rc); return; }
++        dprintf(2,"[CAL] draft discarded\n");
++    } else {
++        glyph_recovery_release(&cal.recovery);
++        dprintf(2,"[CAL] draft deferred\n");
++    }
++    offer();
++}
++
++static int discard(void)
++{
++    if (glyph_recovery_discard(&cal.recovery)) {
++        cal.message="Could not remove draft.";
++        return 0;
++    }
++    cal.conflict=0;
++    return 1;
+ }
+ 
+ static const char *commit(void)
+@@ -157,13 +215,27 @@
+         strcpy(note->text,cal.edit);
+     }
+     modified(0);
++    int removed=discard();
++    if (!removed) {
++        glyph_recovery_release(&cal.recovery);
++        cal.conflict=0;
++    }
+     dprintf(2,"[CAL] saved %s notes=%d\n",date,cal.count);
+-    return NULL;
++    return removed?NULL:"Saved · Old draft retained";
+ }
+ 
+ static int save(void)
+ {
+     if (!cal.modified) return 1;
++    if (cal.conflict) {
++        int i=index_for(cal.selected);
++        cal.review=REPLACE_NOTE;
++        glyph_dialog_begin(&cal.confirm,GLYPH_CONFIRM,"Review changed calendar",
++                           *cal.edit?"Replace":"Clear","/",i<0?"No note on disk":cal.notes[i].text);
++        strcpy(cal.confirm.error,"Only this date will change.");
++        dprintf(2,"[CAL] conflict review\n");
++        return 0;
++    }
+     cal.message=commit();
+     return !cal.message;
+ }
+@@ -172,7 +244,7 @@
+ {
+     if (cal.modified) {
+         cal.destination=d;
+-        cal.review=1;
++        cal.review=NAVIGATE;
+         glyph_dialog_begin(&cal.confirm,GLYPH_CONFIRM,"Save your note?","Discard","/",
+                            "This day has unsaved changes.");
+         cal.confirm.alternate="Save";
+@@ -181,13 +253,45 @@
+     else cal.done=1;
+ }
+ 
++static void review(const lumen_event_t *e)
++{
++    int answer=glyph_dialog_event(&cal.confirm,e);
++    cal.dirty=1;
++    if (answer==GLYPH_WAITING) return;
++    if (cal.review==RECOVER) { recover(answer); return; }
++    int kind=cal.review;
++    cal.review=0;
++    if (answer==GLYPH_CANCELLED) {
++        dprintf(2,"[CAL] cancelled\n");
++    } else if (kind==REPLACE_NOTE) {
++        /* Explicit confirmation still cannot bypass the full current-file
++         * comparison in commit(). Stay on this date after the review. */
++        cal.message=commit();
++    } else if (answer==GLYPH_ACCEPTED ? discard() : save()) {
++        modified(0);
++        navigate(cal.destination);
++    }
++}
++
+ static void action(int id)
+ {
+     date_t d=cal.selected;
+     cal.dirty=1;
+     if (id==TODAY) navigate(cal.today);
+     else if (id==PREV || id==NEXT) navigate(shift(d,0,id==NEXT?1:-1));
+-    else if (id==REVERT) select_date(d);
++    else if (id==REVERT) { if (discard()) select_date(d); }
++    else if (id==DRAFT || id==KEEP) {
++        if (!cal.modified) { cal.message="No changes to keep."; return; }
++        char date[11];
++        iso(date,d);
++        int rc=glyph_recovery_checkpoint(&cal.recovery,GLYPH_DRAFT_CALENDAR,cal.path,
++            cal.original,cal.original?strlen(cal.original):0,date,cal.edit,strlen(cal.edit));
++        cal.message=rc?"Draft failed · Not saved":"Draft kept · Not saved";
++        if (!rc) {
++            dprintf(2,"[CAL] draft kept\n");
++            if (id==KEEP) cal.done=1;
++        }
++    }
+     else if (id==SAVE) save();
+     else if (id==CLOSE) navigate((date_t){0});
+     else if (id==NOTE) cal.ui.focus=NOTE;
+@@ -200,6 +304,7 @@
+ static void key(int k)
+ {
+     cal.dirty=1;
++    if (k==4 || k==11) { action(k==4?DRAFT:KEEP); return; }
+     if (k==27) { action(cal.modified?REVERT:CLOSE); return; }
+     if (k==19) { action(SAVE); return; }
+     if (k==20) { action(TODAY); return; }
+@@ -228,7 +333,8 @@
+     cal.ui.focus=NOTE;
+     cal.message=NULL;
+     int i=index_for(cal.selected);
+-    modified(strcmp(cal.edit,i<0 ? "" : cal.notes[i].text)!=0);
++    /* Returning to the saved text doesn't silently discard a checkpoint. */
++    modified(*cal.recovery.claim || strcmp(cal.edit,i<0 ? "" : cal.notes[i].text)!=0);
+ }
+ 
+ static void update_clock(void)
+@@ -321,6 +427,8 @@
+     glyph_menu_reset(&m,cal.win->id);
+     int file=glyph_menu_add_col(&m,"File");
+     glyph_menu_add_item(&m,file,"Save note   Ctrl+S",SAVE);
++    glyph_menu_add_item(&m,file,"Keep Draft   Ctrl+D",DRAFT);
++    glyph_menu_add_item(&m,file,"Keep and Close   Ctrl+K",KEEP);
+     glyph_menu_add_item(&m,file,"Revert note",REVERT);
+     glyph_menu_add_item(&m,file,"Close",CLOSE);
+     int view=glyph_menu_add_col(&m,"View");
+@@ -332,6 +440,7 @@
+     update_clock();
+     if (!valid(cal.today)) cal.today=(date_t){1970,1,1};
+     select_date(cal.today);
++    if (!cal.read_error) offer();
+     render();
+     dprintf(2,"[CAL] connected %dx%d notes=%d\n",cal.surface.w,cal.surface.h,cal.count);
+     while (!stopped && !cal.done) {
+@@ -341,15 +450,8 @@
+         if (rc && e.type==LUMEN_EV_THEME) { glyph_theme_load(); cal.dirty=1; }
+         update_clock();
+         if (rc) {
+-            if (cal.review) {
+-                int answer=glyph_dialog_event(&cal.confirm,&e);
+-                if (answer!=GLYPH_WAITING) cal.review=0;
+-                if (answer==GLYPH_ACCEPTED || (answer==GLYPH_ALTERNATE && save())) {
+-                    modified(0);
+-                    navigate(cal.destination);
+-                } else if (answer==GLYPH_CANCELLED) dprintf(2,"[CAL] cancelled\n");
+-                cal.dirty=1;
+-            } else if (e.type==LUMEN_EV_CLOSE_REQUEST) action(CLOSE);
++            if (cal.review) review(&e);
++            else if (e.type==LUMEN_EV_CLOSE_REQUEST) action(CLOSE);
+             else if (e.type==LUMEN_EV_MENU_INVOKE) action(e.menu.command);
+             else if (e.type==LUMEN_EV_KEY && e.key.pressed) key(e.key.keycode);
+             else if (e.type==LUMEN_EV_MOUSE) {
+@@ -361,6 +463,7 @@
+         }
+         if (cal.dirty && !cal.done) render();
+     }
++    glyph_recovery_release(&cal.recovery);
+     free(cal.original);
+     lumen_window_destroy(cal.win);
+     close(fd);
+diff --git a/lumen-calendar/tests/dates.c b/lumen-calendar/tests/dates.c
+--- a/lumen-calendar/tests/dates.c
++++ b/lumen-calendar/tests/dates.c
+@@ -1,14 +1,8 @@
+-/* Build with -Isrc and the matching Glyph document.c; no window needed. */
++/* make check with the matching development Glyph source; no window needed. */
+ #include <assert.h>
+ #define main calendar_main
+ #include "main.c"
+ #undef main
+-
+-int lumen_window_modified(lumen_window_t *w,int value)
+-{
+-    (void)w; (void)value;
+-    return 0;
+-}
+ 
+ static void check(date_t d,const char *expected)
+ {
+@@ -44,6 +38,25 @@
+     free(cal.original);
+     cal.original=NULL;
+     assert(!load() && cal.count==1 && !strcmp(cal.notes[0].text,"Another window"));
++    select_date((date_t){2025,4,19});
++    modified(1);
++    cal.conflict=1;
++    strcpy(cal.edit,"Recovered");
++    assert(!save() && cal.review==REPLACE_NOTE);
++    lumen_event_t e={.type=LUMEN_EV_KEY,.key={.pressed=1,.keycode='\r'}};
++    review(&e);
++    assert(!cal.review && cal.modified && cal.conflict);
++    assert(!save() && cal.review==REPLACE_NOTE);
++    assert(!glyph_file_write(cal.path,"newer",5,1));
++    e.key.keycode='\t';
++    review(&e);
++    e.key.keycode='\r';
++    review(&e);
++    assert(cal.modified && cal.message && !strcmp(cal.edit,"Recovered"));
++    char *disk;
++    size_t size;
++    assert(!glyph_file_read(cal.path,&disk,&size,10) && size==5 && !memcmp(disk,"newer",5));
++    free(disk);
+     free(cal.original);
+     puts("Calendar: PASS (date boundaries, replace, delete, conflict and reload)");
+ }
+diff --git a/lumen-editor/Makefile b/lumen-editor/Makefile
+--- a/lumen-editor/Makefile
++++ b/lumen-editor/Makefile
+@@ -51,5 +51,5 @@
+ 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+ 	g="$(GLYPH_SRC)/lib/glyph"; \
+ 	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+-	    -I"$$g" test/model.c "$$g/document.c" "$$g/file_dialog.c" "$$g/lumen_client.c" "$$g/draw.c" "$$g/layout.c" "$$g/controls.c" "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/check"; \
++	    -I"$$g" test/model.c "$$g/draft.c" "$$g/recovery.c" "$$g/document.c" "$$g/file_dialog.c" "$$g/lumen_client.c" "$$g/draw.c" "$$g/layout.c" "$$g/controls.c" "$$g/font.c" "$$g/theme.c" -lm -o "$$tmp/check"; \
+ 	"$$tmp/check" "$$tmp"
+diff --git a/lumen-editor/README.md b/lumen-editor/README.md
+--- a/lumen-editor/README.md
++++ b/lumen-editor/README.md
+@@ -35,6 +35,15 @@
+ whether to save, discard or cancel. Normal saves compare the on-disk file
+ to the loaded bytes first; resolve conflicts with Save As. Save failures
+ keep the buffer marked modified.
++
++**Keep Draft** (Ctrl+D) checkpoints unsaved text privately without saving
++the document. **Keep and Close** (Ctrl+K) closes only after that succeeds.
++There is no automatic checkpoint. Reopen Editor to review drafts, or open
++the matching path from Files. Enter/Escape defers, Tab → Enter discards
++the shown version, and Left → Enter restores into an unsaved, unnamed
++buffer. Save As requires a destination; replacing a file needs confirmation.
++A failed save keeps the draft. A draft in use by another window is skipped.
++After a hard crash a stale window claim can last until reboot.
+ 
+ The document limit is 512 KiB. Preserve UTF-8, tabs and line endings; the
+ keyboard supplies printable ASCII. Cursor steps are scalar-based, not
+diff --git a/lumen-editor/src/main.c b/lumen-editor/src/main.c
+--- a/lumen-editor/src/main.c
++++ b/lumen-editor/src/main.c
+@@ -2,6 +2,7 @@
+  * scalar boundaries, and CRLF is one logical newline, never two edits. */
+ #define _GNU_SOURCE
+ #include <file_dialog.h>
++#include <recovery.h>
+ #include <font.h>
+ #include <errno.h>
+ #include <signal.h>
+@@ -11,8 +12,8 @@
+ #include <unistd.h>
+ 
+ enum { LIMIT = 512*1024, BAR = 68, FOOT = 36, GUTTER = 62, ROW = 24 };
+-enum { SAVE = 1, SAVE_AS, OPEN, NEW, CLOSE, SELECT_ALL, COPY, CUT, PASTE };
+-enum { NORMAL, PICK_OPEN, PICK_SAVE, DISCARD };
++enum { SAVE = 1, SAVE_AS, OPEN, NEW, CLOSE, SELECT_ALL, COPY, CUT, PASTE, DRAFT, KEEP };
++enum { NORMAL, PICK_OPEN, PICK_SAVE, DISCARD, RECOVER };
+ static volatile sig_atomic_t stopped;
+ static void stop(int sig) { (void)sig; stopped = 1; }
+ 
+@@ -21,6 +22,8 @@
+     glyph_ui_t ui;
+     surface_t surface;
+     glyph_file_dialog_t dialog;
++    glyph_recovery_t recovery;
++    const char *filter;
+     char path[GLYPH_PATH], incoming[GLYPH_PATH], status[160];
+     char *snapshot;
+     char text[LIMIT+1];
+@@ -63,6 +66,10 @@
+         if (rc && !(allow_new && rc == -ENOENT)) return rc;
+         if (data && !valid_text(data,len)) { free(data); return -EILSEQ; }
+     }
++    /* Defer discard until the replacement is known good. Cancelling
++     * Open, or choosing an unreadable file, preserves the dirty buffer. */
++    int rc = glyph_recovery_discard(&ed.recovery);
++    if (rc) { free(data); return rc; }
+     free(ed.snapshot);
+     ed.snapshot = data;
+     ed.len = ed.original = len;
+@@ -99,7 +106,10 @@
+     ed.original = ed.len;
+     if (path != ed.path) strcpy(ed.path,path);
+     changed(0);
+-    status("Saved",0);
++    if (glyph_recovery_discard(&ed.recovery)) {
++        glyph_recovery_release(&ed.recovery);
++        status("Saved · Could not remove old draft",1);
++    } else status("Saved",0);
+     int lines = 1;
+     for (size_t i = 0; i < ed.len; ++i) lines += ed.text[i] == '\n';
+     dprintf(2,"[EDIT] saved %s (%d lines)\n",path,lines);
+@@ -213,6 +223,48 @@
+     ed.mode = mode;
+ }
+ 
++static void offer(void)
++{
++    int rc = glyph_recovery_offer(&ed.recovery,GLYPH_DRAFT_EDITOR,ed.filter,&ed.dialog);
++    if (rc < 0) status("Some drafts could not be read",1);
++    ed.mode = rc > 0 ? RECOVER : NORMAL;
++    if (rc > 0) dprintf(2,"[EDIT] recovery offered\n");
++}
++
++static void recover(int choice)
++{
++    if (choice == GLYPH_ALTERNATE) {
++        char *data;
++        size_t n;
++        int rc = glyph_recovery_restore(&ed.recovery,&data,&n);
++        if (rc) { glyph_dialog_error(&ed.dialog,rc); return; }
++        /* Never turn a path from a recovery record into a save target.
++         * A recovered buffer must use Save As, even if the source matches. */
++        free(ed.snapshot);
++        ed.snapshot = NULL;
++        ed.original = ed.pos = ed.anchor = ed.top = ed.left = 0;
++        ed.path[0] = 0;
++        memcpy(ed.text,data,n+1);
++        ed.len = n;
++        ed.crlf = strstr(data,"\r\n") != NULL;
++        free(data);
++        ed.mode = NORMAL;
++        changed(1);
++        status("Recovered · Save As to keep a copy",0);
++        dprintf(2,"[EDIT] restored unsaved\n");
++        return;
++    }
++    if (choice == GLYPH_ACCEPTED) {
++        int rc = glyph_recovery_discard(&ed.recovery);
++        if (rc) { glyph_dialog_error(&ed.dialog,rc); return; }
++        dprintf(2,"[EDIT] draft discarded\n");
++    } else {
++        glyph_recovery_release(&ed.recovery);
++        dprintf(2,"[EDIT] draft deferred\n");
++    }
++    offer();
++}
++
+ static void action(int cmd)
+ {
+     ed.dirty = 1;
+@@ -228,6 +280,16 @@
+         return;
+     }
+     switch (cmd) {
++    case DRAFT: case KEEP: {
++        if (!ed.modified) { status("No changes to keep",0); break; }
++        int rc = glyph_recovery_checkpoint(&ed.recovery,GLYPH_DRAFT_EDITOR,ed.path,
++                                           ed.snapshot,ed.original,NULL,ed.text,ed.len);
++        if (rc) { status("Draft failed · Changes still unsaved",1); break; }
++        status("Draft kept · Document still unsaved",0);
++        dprintf(2,"[EDIT] draft kept\n");
++        if (cmd == KEEP) stopped = 1;
++        break;
++    }
+     case CLOSE: stopped = 1; break;
+     case NEW: load("",1); break;
+     case OPEN:
+@@ -267,6 +329,7 @@
+     int choice = glyph_dialog_event(&ed.dialog,ev);
+     ed.dirty = 1;
+     if (!choice) return;
++    if (ed.mode == RECOVER) { recover(choice); return; }
+     if (choice == GLYPH_CANCELLED) {
+         ed.incoming[0] = 0;
+         ed.pending = 0;
+@@ -281,8 +344,15 @@
+         ed.mode = NORMAL;
+         int cmd = ed.pending;
+         ed.pending = 0;
+-        if (cmd == CLOSE) stopped = 1;
+-        else if (cmd == NEW) load("",1);
++        if (cmd == CLOSE) {
++            int rc = glyph_recovery_discard(&ed.recovery);
++            if (rc) report(rc);
++            else stopped = 1;
++        }
++        else if (cmd == NEW) {
++            int rc = load("",1);
++            if (rc) report(rc);
++        }
+         else if (*ed.incoming) {
+             int rc = load(ed.incoming,0);
+             ed.incoming[0] = 0;
+@@ -305,6 +375,8 @@
+ {
+     char one[2] = {(char)k,0};
+     switch (k) {
++    case 4: action(DRAFT); return;
++    case 11: action(KEEP); return;
+     case 27: case 23: action(CLOSE); return;
+     case 19: action(SAVE); return;
+     case 7: action(SAVE_AS); return;
+@@ -459,6 +531,8 @@
+     int f = glyph_menu_add_col(&m,"File");
+     glyph_menu_add_item(&m,f,"Save",SAVE);
+     glyph_menu_add_item(&m,f,"Save As…",SAVE_AS);
++    glyph_menu_add_item(&m,f,"Keep Draft   Ctrl+D",DRAFT);
++    glyph_menu_add_item(&m,f,"Keep and Close   Ctrl+K",KEEP);
+     glyph_menu_add_sep(&m,f);
+     glyph_menu_add_item(&m,f,"Open…",OPEN);
+     glyph_menu_add_item(&m,f,"New",NEW);
+@@ -488,6 +562,8 @@
+     int rc = argc > 1 ? load(argv[1],1) : glyph_path_join(path,getenv("HOME"),"untitled.txt");
+     if (argc == 1 && !rc) rc = load(path,1);
+     if (rc) { load("",1); report(rc); }
++    ed.filter = argc > 1 ? argv[1] : NULL;
++    offer();
+     render();
+     dprintf(2,"[EDIT] connected %dx%d file=%s\n",ed.win->w,ed.win->h,ed.path);
+     while (!stopped) {
+@@ -500,6 +576,7 @@
+             ed.dirty = 1;
+         }
+         if (ev.type == LUMEN_EV_CLOSE_REQUEST) {
++            if (ed.mode == RECOVER) glyph_recovery_release(&ed.recovery); /* Later */
+             ed.mode = NORMAL;
+             ed.pending = 0;
+             ed.incoming[0] = 0;
+@@ -531,6 +608,7 @@
+         }
+         render();
+     }
++    glyph_recovery_release(&ed.recovery);
+     free(ed.snapshot);
+     lumen_window_destroy(ed.win);
+     close(fd);
+diff --git a/lumen-filemanager/README.md b/lumen-filemanager/README.md
+--- a/lumen-filemanager/README.md
++++ b/lumen-filemanager/README.md
+@@ -29,6 +29,9 @@
+ Browse via breadcrumbs, sidebar, Backspace (up), Left (back), arrows and
+ Enter. Ctrl+N creates a folder, Ctrl+E creates a document and starts Editor,
+ Ctrl+O opens a chooser and Ctrl+T opens Terminal in the current folder.
++Files waits for its own openers even while unfocused. Failed launches
++and abnormal exits stay local to this Files instance. If Files exits
++first, PID 1 adopts its surviving children.
+ Ctrl+L refreshes. A period toggles hidden items. The sidebar collapses on
+ narrow windows. The list shows at most 512 entries and marks partial results.
+ 
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -2,6 +2,7 @@
+  * Paths are complete or rejected. A painted label is never an input path. */
+ #define _GNU_SOURCE
+ #include <file_dialog.h>
++#include <launch.h>
+ #include <font.h>
+ #include <layout.h>
+ #include <dirent.h>
+@@ -42,6 +43,8 @@
+     [AUDIO] = "/apps/tunes/tunes", [VIDEO] = "/apps/video/video",
+     [TERMINAL] = "/apps/terminal/terminal"
+ };
++static glyph_launches_t launches;
++static unsigned pending_children;
+ static struct {
+     lumen_window_t *win;
+     surface_t surface;
+@@ -237,6 +240,30 @@
+     return glyph_file_write(path,out,used+n,replace);
+ }
+ 
++/* Files, not the display server, owns these children. Do not depend on
++ * keyboard focus to collect an exit. PID 1 adopts any surviving child
++ * if Files closes first; no other parent can attribute that wait. */
++static void reap_openers(void)
++{
++    while (pending_children) {
++        int status;
++        pid_t pid = waitpid(-1,&status,WNOHANG);
++        if (pid < 0 && errno == EINTR) continue;
++        if (pid <= 0) return;
++        glyph_launch_t *child = glyph_launch_child(&launches,pid);
++        if (!child || !(WIFEXITED(status) || WIFSIGNALED(status))) continue;
++        --pending_children;
++        uint64_t attempt = child->attempt;
++        const glyph_failure_t *failure = glyph_launch_waited(&launches,attempt,pid,status);
++        dprintf(2,"[FILES] reaped pid=%d attempt=%llu\n",pid,(unsigned long long)attempt);
++        if (failure) {
++            char detail[128];
++            snprintf(detail,sizeof(detail),"%s: %s %d",failure->app,failure->reason,failure->number);
++            message(detail,1);
++        }
++    }
++}
++
+ static int launch(const char *path, int id)
+ {
+     const char *ext = extension(path);
+@@ -255,10 +282,18 @@
+         }
+     }
+     extern char **environ;
++    /* Each fixed opener is /apps/<bundle>/<bundle>. Never use a title,
++     * association file value or document argument as the diagnostic ID. */
++    glyph_launch_t *child = glyph_launch_begin(&launches,glyph_leaf(opener[id]),opener[id]);
++    if (!child) return -errno;
+     char *args[] = {(char *)opener[id],(char *)path,NULL};
+     long pid = syscall(SYS_SPAWN,opener[id],args,environ,2,0);
+-    if (pid < 0) return -errno;
+-    dprintf(2,"[FILES] open=%s %s_pid=%ld\n",path,glyph_leaf(opener[id]),pid);
++    int error = errno;
++    glyph_launch_started(&launches,child->attempt,pid,error);
++    if (pid < 0) return -error;
++    ++pending_children;
++    dprintf(2,"[FILES] open=%s %s_pid=%ld attempt=%llu\n",path,child->app,pid,
++            (unsigned long long)child->attempt);
+     message(id == TERMINAL ? "Opened Terminal here" : "Opened document",0);
+     return 0;
+ }
+@@ -773,9 +808,10 @@
+     dprintf(2,"[FILES] connected %dx%d at %d,%d cwd=%s\n",fm.win->w,fm.win->h,fm.win->x,fm.win->y,fm.cwd);
+     while (!done) {
+         lumen_event_t ev;
+-        int n = lumen_wait_event(fd,&ev,-1);
++        int n = lumen_wait_event(fd,&ev,pending_children ? 250 : -1);
++        reap_openers();
+         if (n < 0) break;
+-        if (!n) continue;
++        if (!n) { if (fm.dirty) paint(); continue; }
+         if (ev.type == LUMEN_EV_THEME) {
+             glyph_theme_load();
+             fm.dirty = 1;
+@@ -799,7 +835,6 @@
+         else if (ev.type == LUMEN_EV_KEY && ev.key.pressed) key(ev.key.keycode);
+         else if (ev.type == LUMEN_EV_MOUSE) mouse(&ev);
+         else if (ev.type == LUMEN_EV_FOCUS && ev.focus.focused && fm.press < 0) {
+-            while (waitpid(-1,NULL,WNOHANG) > 0) {}
+             refresh(NULL);
+         }
+         else if (ev.type == LUMEN_EV_PASTE) {
+@@ -814,6 +849,7 @@
+         else if (ev.type == LUMEN_EV_DRAG_OVER || ev.type == LUMEN_EV_DROP) drop(&ev);
+         paint();
+     }
++    reap_openers();
+     lumen_window_destroy(fm.win);
+     close(fd);
+     dprintf(2,"[FILES] exit\n");
+diff --git a/lumen-terminal/README.md b/lumen-terminal/README.md
+--- a/lumen-terminal/README.md
++++ b/lumen-terminal/README.md
+@@ -30,6 +30,8 @@
+ 
+ Files can pass the initial working directory as `argv[1]`. Terminal
+ changes directory before launching stsh, preserving the account home.
++Closing the PTY requests hangup. Terminal allows up to half a second
++to collect its shell's wait status; EOF alone is not evidence of a reap.
+ The footer shows the **launch** directory and the live grid dimensions.
+ Resizing and font changes refit the PTY. Scroll using the wheel or thumb.
+ 
+diff --git a/lumen-terminal/src/main.c b/lumen-terminal/src/main.c
+--- a/lumen-terminal/src/main.c
++++ b/lumen-terminal/src/main.c
+@@ -28,6 +28,7 @@
+ #include <stdint.h>
+ #include <errno.h>
+ #include <poll.h>
++#include <sys/wait.h>
+ #include <time.h>
+ 
+ #include <glyph.h>
+@@ -280,7 +281,6 @@
+ 
+     /* ── Event loop: poll(2) over the Lumen socket and the PTY ────── */
+     int done = 0;
+-    int shell_gone = 0;
+     int conn_lost = 0;
+     int last_blink = -1;
+     char pty_buf[512];
+@@ -402,7 +402,6 @@
+                     dirty = 1;
+                 }
+                 if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+-                    shell_gone = 1;
+                     done = 1;
+                 }
+                 /* The shell may have emitted the admin OSC in that output;
+@@ -429,22 +428,34 @@
+         }
+     }
+ 
+-    if (shell_gone)
+-        dprintf(2, "[TERM] shell exited\n");
+     if (conn_lost)
+         dprintf(2, "[TERM] compositor connection lost\n");
+ 
+-    /* Hang up the shell if it's still alive (close request / SIGTERM
+-     * path). Closing the master also makes the slave read EIO, so the
+-     * shell unblocks and exits; the PTY pair is then reclaimed. */
+-    if (!shell_gone && shell_pid > 0)
+-        kill(shell_pid, SIGHUP);
++    /* The PTY owner may close the master, not signal arbitrary processes.
++     * An idle shell sees EIO and can report jobs it couldn't finish. */
+     if (mfd >= 0)
+         close(mfd);
++
++    /* Slave EOF is not a wait. Leave a slow shell to PID 1 rather than
++     * hanging this client indefinitely or signalling an unverified job. */
++    int unresolved = 0;
++    if (shell_pid > 0) {
++        long start = mono_ms();
++        pid_t pid;
++        int status = 0;
++        do {
++            pid = waitpid(shell_pid,&status,WNOHANG);
++            if (pid == shell_pid || (pid < 0 && errno != EINTR)) break;
++            usleep(10000);
++        } while (mono_ms() - start < 500);
++        if (pid == shell_pid) dprintf(2,"[TERM] shell reaped pid=%d\n",shell_pid);
++        unresolved = pid != shell_pid || !WIFEXITED(status) || WEXITSTATUS(status) == 124;
++        if (unresolved) dprintf(2,"[TERM] shell or job wait unresolved\n");
++    }
+ 
+     glyph_term_destroy(term);
+     lumen_window_destroy(lwin);
+     close(lfd);
+     dprintf(2, "[TERM] exit\n");
+-    return 0;
+-}
++    return unresolved ? 124 : 0;
++}

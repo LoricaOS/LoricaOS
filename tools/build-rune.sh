@@ -1,48 +1,29 @@
 #!/bin/bash
 # build-rune.sh — Build rune text editor as a static x86-64 binary.
 #
-# Output: user/bin/rune (ET_EXEC, statically linked, musl)
+# Output: build/rune (ET_EXEC, statically linked, musl)
 #
 # Must run on Linux with Rust + musl target installed.
 # Install musl target: rustup target add x86_64-unknown-linux-musl
 
 set -euo pipefail
 
-RUNE_REPO="https://github.com/exec/rune.git"
-RUNE_SRC="references/rune"
-RUNE_BIN="user/bin/rune"
-
-# Skip if already built
-if [ -f "$RUNE_BIN" ]; then
-    echo "[rune] binary already exists, skipping."
-    exit 0
+# Rune 1.8.0. Its published static PIE is not the non-PIE binary we need.
+revision=3a037d605776b3a74a0ca435f49a94cb8ceeeda4
+digest=bc59ceeeecc3a3ddf364bc6a3608d7797ef18c2c42dbe761f254f5d29368202c
+archive="references/rune-$revision.tar.gz"
+mkdir -p references build
+RUNE_SRC=$(mktemp -d build/rune-source.XXXXXX)
+trap 'rm -rf "$RUNE_SRC"' EXIT
+if [[ ! -f $archive ]]; then
+    curl -fsSL --retry 2 "https://codeload.github.com/exec/rune/tar.gz/$revision" -o "$RUNE_SRC/download"
+    mv "$RUNE_SRC/download" "$archive"
 fi
-
-# Clone or update. Check for Cargo.toml, not just directory existence —
-# a cache restore might create references/rune/target/ without the source.
-if [ -f "$RUNE_SRC/Cargo.toml" ] && [ -d "$RUNE_SRC/.git" ]; then
-    echo "[rune] updating existing checkout..."
-    git -C "$RUNE_SRC" pull --ff-only || true
-else
-    echo "[rune] cloning from $RUNE_REPO..."
-    # Preserve target/ across clone for cache benefit
-    if [ -d "$RUNE_SRC/target" ]; then
-        mv "$RUNE_SRC/target" "${RUNE_SRC}.target.tmp"
-        rm -rf "$RUNE_SRC"
-        git clone "$RUNE_REPO" "$RUNE_SRC"
-        mv "${RUNE_SRC}.target.tmp" "$RUNE_SRC/target"
-    else
-        rm -rf "$RUNE_SRC"
-        git clone "$RUNE_REPO" "$RUNE_SRC"
-    fi
-fi
-
-# Ensure musl target is installed
-rustup target add x86_64-unknown-linux-musl 2>/dev/null || true
+echo "$digest  $archive" | sha256sum -c -
+tar xzf "$archive" --strip-components=1 -C "$RUNE_SRC"
 
 # Build as non-PIE static binary (ET_EXEC for Aegis ELF loader compatibility)
 echo "[rune] building for x86_64-unknown-linux-musl (static, non-PIE)..."
-cd "$RUNE_SRC"
 # Size-optimized release: opt-level=z (size), fat LTO + 1 codegen unit (cross-
 # crate dead-code elim), panic=abort (drops unwinding tables/landing pads —
 # Aegis doesn't catch_unwind). Overrides the repo's [profile.release] via env so
@@ -54,8 +35,7 @@ CARGO_PROFILE_RELEASE_LTO=true \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 CARGO_PROFILE_RELEASE_PANIC=abort \
 RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
-    cargo build --release --target x86_64-unknown-linux-musl
+    cargo build --locked --manifest-path "$RUNE_SRC/Cargo.toml" --target-dir build/rune-target \
+        --release --target x86_64-unknown-linux-musl
 
-cd - > /dev/null
-cp "$RUNE_SRC/target/x86_64-unknown-linux-musl/release/rune" "$RUNE_BIN"
-echo "[rune] built: $RUNE_BIN ($(du -h "$RUNE_BIN" | cut -f1))"
+cp build/rune-target/x86_64-unknown-linux-musl/release/rune build/rune

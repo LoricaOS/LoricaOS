@@ -1,7 +1,6 @@
 
- LoricaOS is v1 software -- a first public release, not
- production-hardened. The C kernel likely contains real,
- exploitable vulnerabilities.
+ LoricaOS is experimental software, not a production system.
+ The kernel may contain exploitable vulnerabilities.
 
  WARNING: This system is restricted to authorized users.
  All activity is monitored and logged. Unauthorized access

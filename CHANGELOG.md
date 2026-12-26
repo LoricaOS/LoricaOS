@@ -1,5 +1,18 @@
 # LoricaOS Changelog
 
+## 2.0.0-alpha.1 — Stride source preview
+
+- [Fetch and verify the matching sources](docs/alpha.md). No distribution
+  images, signed catalog, kernel or SDK binaries accompany these tags.
+- [Stride](docs/v2-stride.md) adds Files previews and Trash, multi-document
+  editing, keyboard window controls and more selective repainting.
+- The development kernel and userland pair adds supervised logins, storage
+  and networking work. The kernel snapshot predates two audit-fix commits
+  on Aegis `main`; it is not suitable for production use.
+- All graphical clients use Glyph 2.0.0 and Lumen protocol 2. No mixed
+  v1/v2 session or in-place upgrade is supported. The distribution lock
+  still names the old packages.
+
 ## 1.7.0 — unreleased
 
 **No-ambient-authority release. Requires Aegis v1.6.0.** The kernel no longer
@@ -546,7 +559,7 @@ by one large read that reaches the device as one command.
   reaps crashed services immediately (SIGCHLD wakes the supervisor) instead
   of up to 1 s late.
 - **Slimming:** startup.mp3 + sample.bmp moved to the desktop skeleton
-  (server image drops ~150 KB); unused Inter-Regular.otf removed from the
+  (server image drops ~150 KB); unused OpenType font removed from the
   repo (only the .ttf was ever packaged).
 - Gates: ostest (desktop→greeter), servertest, selftest (CAPTEST 10/10 —
   proving the cmdline gate still fires with the token present), x86+arm64

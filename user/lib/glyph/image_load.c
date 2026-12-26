@@ -59,8 +59,8 @@ read_whole_file(const char *path, long *len)
     return buf;
 }
 
-int
-glyph_pixbuf_load_file(const char *path, glyph_pixbuf_t *out)
+static int
+load_pixels(const char *path, glyph_pixbuf_t *out, int icon)
 {
     if (!path || !out) return -EINVAL;
     out->px = NULL; out->w = out->h = 0;
@@ -70,7 +70,7 @@ glyph_pixbuf_load_file(const char *path, glyph_pixbuf_t *out)
     if (!file) return -errno;
 
     int w = 0, h = 0, comp = 0;
-    /* Force 4 channels (RGBA); we drop A below. */
+    /* Request RGBA; comp still describes the source, including PNG tRNS. */
     unsigned char *rgba = stbi_load_from_memory(file, (int)flen, &w, &h,
                                                 &comp, 4);
     free(file);
@@ -84,13 +84,17 @@ glyph_pixbuf_load_file(const char *path, glyph_pixbuf_t *out)
     uint32_t *px = malloc((size_t)w * (size_t)h * sizeof(uint32_t));
     if (!px) { stbi_image_free(rgba); return -ENOMEM; }
 
-    /* RGBA bytes → 0x00RRGGBB. stb gives R,G,B,A in memory order. */
+    int has_alpha = comp == 2 || comp == 4;
     long n = (long)w * h;
     for (long i = 0; i < n; i++) {
         unsigned char r = rgba[i * 4 + 0];
         unsigned char g = rgba[i * 4 + 1];
         unsigned char b = rgba[i * 4 + 2];
         px[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        if (icon) {
+            uint32_t alpha = has_alpha ? rgba[i * 4 + 3] : (px[i] ? 255 : 0);
+            px[i] |= alpha << 24;
+        }
     }
     stbi_image_free(rgba);
 
@@ -98,6 +102,16 @@ glyph_pixbuf_load_file(const char *path, glyph_pixbuf_t *out)
     out->w  = w;
     out->h  = h;
     return 0;
+}
+
+int glyph_pixbuf_load_file(const char *path, glyph_pixbuf_t *out)
+{
+    return load_pixels(path, out, 0);
+}
+
+int glyph_pixbuf_load_icon(const char *path, glyph_pixbuf_t *out)
+{
+    return load_pixels(path, out, 1);
 }
 
 void

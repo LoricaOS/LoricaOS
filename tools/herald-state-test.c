@@ -91,7 +91,7 @@ int main(int argc, char **argv)
     assert(fsync(owner) == 0 && close(owner) == 0);
     char owner_path[768];
     assert(txn_stage_path(owner_path, sizeof(owner_path),
-                         HERALD_DB_DIR "/owners/demo.list" + 1) == 0);
+                         &(HERALD_DB_DIR "/owners/demo.list")[1]) == 0);
     assert(txn_remove_stale("demo", owner_path) == 0);
     db_set_path(HERALD_TXN_STAGE HERALD_DB_PATH);
     strcpy(entry.version, "2");
@@ -104,11 +104,46 @@ int main(int argc, char **argv)
     equals(HERALD_DB_DIR "/owners/demo.list", "bin/demo\n");
     assert(access(HERALD_TXN_DIR, F_OK) != 0);
 
-    /* Interrupted protected recovery restores the backup and leaves legacy bait. */
-    put(HERALD_TXN_DIR "/state", "applying\n");
+    /* Unknown state must leave live files, backups and the pending marker
+     * alone, including when a caller explicitly requests recovery. */
     put(HERALD_TXN_DIR "/journal", "R\tbin/demo\nN\tbin/extra\n");
     put(HERALD_TXN_DIR "/backup/bin/demo", "before interruption");
     put("/bin/extra", "partial");
+    put(HERALD_UPDATE_PENDING, "pending\n");
+    const char *bad[] = {"", "applying", "future\n", "committed-extra\n",
+                         "applying\nschema=2\n", "pending-kernel\nschema=99\n",
+                         "committed\nschema=1\nextra\n", "pending-kernelx\n"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        put(HERALD_TXN_DIR "/state", bad[i]);
+        assert(txn_recover() < 0 && txn_begin() < 0 && txn_commit() < 0);
+        assert(txn_finalize() < 0 && txn_rollback() < 0);
+        equals(HERALD_TXN_DIR "/state", bad[i]);
+        equals(HERALD_TXN_DIR "/backup/bin/demo", "before interruption");
+        equals(HERALD_UPDATE_PENDING, "pending\n");
+        equals("/bin/demo", "new");
+        equals("/bin/extra", "partial");
+    }
+    assert(unlink(HERALD_UPDATE_PENDING) == 0);
+    /* A late bad entry must not allow a prefix to restore or delete. */
+    put(HERALD_TXN_DIR "/state", "applying\nschema=1\n");
+    const char *journals[] = {
+        "N\tbin/extra\nR\tbin/demo\nR\tbin/missing\n",
+        "R\tbin/demo\nN\tbin/extra",
+        "N\tbin/extra\nR\t../bad\n",
+        "N\tbin/extra\nN\tetc/aegis/herald/transaction/state\n",
+        "N\tbin/extra\nN\tetc/aegis/herald/transaction.retired/state\n",
+    };
+    for (size_t i = 0; i < sizeof(journals)/sizeof(*journals); ++i) {
+        put(HERALD_TXN_DIR "/journal", journals[i]);
+        assert(txn_recover() < 0);
+        equals("/bin/demo", "new");
+        equals("/bin/extra", "partial");
+        equals(HERALD_TXN_DIR "/journal", journals[i]);
+    }
+    put(HERALD_TXN_DIR "/journal", "R\tbin/demo\nN\tbin/extra\n");
+    put(HERALD_TXN_DIR "/restore.tmp", "interrupted restore");
+    /* A complete pre-schema record can still be recovered. */
+    put(HERALD_TXN_DIR "/state", "applying\n");
     assert(txn_recover() == 0);
     equals("/bin/demo", "before interruption");
     assert(access("/bin/extra", F_OK) != 0);
@@ -116,20 +151,26 @@ int main(int argc, char **argv)
 
     /* Pending kernel rollback and completion retain their protected metadata. */
     assert(txn_begin() == 0);
+    equals(HERALD_TXN_DIR "/state", "prepared\nschema=1\n");
     stage("bin/demo", "pending replacement");
-    stage(HERALD_UPDATE_PENDING + 1, "pending\n");
+    stage(&HERALD_UPDATE_PENDING[1], "pending\n");
     assert(txn_commit() == 0 && txn_recover() == 1);
+    equals(HERALD_TXN_DIR "/state", "pending-kernel\nschema=1\n");
     assert(txn_rollback() == 0);
     equals("/bin/demo", "before interruption");
     assert(access(HERALD_UPDATE_PENDING, F_OK) != 0);
     assert(txn_begin() == 0);
     stage("bin/demo", "finished replacement");
-    stage(HERALD_UPDATE_PENDING + 1, "pending\n");
+    stage(&HERALD_UPDATE_PENDING[1], "pending\n");
     assert(txn_commit() == 0 && txn_recover() == 1);
     assert(txn_finalize() == 0 && txn_recover() == 0);
     equals("/bin/demo", "finished replacement");
     assert(access(HERALD_UPDATE_PENDING, F_OK) != 0);
     assert(access(HERALD_TXN_DIR, F_OK) != 0);
+    put(HERALD_DB_DIR "/transaction.retired/backup/bin/demo", "old");
+    assert(txn_recover() == 0 && txn_recover() == 0);
+    assert(access(HERALD_DB_DIR "/transaction.retired", F_OK) != 0);
+    equals("/bin/demo", "finished replacement");
     equals("/bin/victim", "original");
     puts("herald state: forged legacy inputs ignored; protected commit/recovery/rollback/owners PASS");
     return 0;

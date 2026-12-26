@@ -16,50 +16,66 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include "../../lib/netcfg.h"
 
 #define NTP_PORT       123
 #define NTP_EPOCH_DIFF 2208988800UL
 /* time.google.com primary */
 #define NTP_SERVER     "216.239.35.0"
 
-static uint32_t ntohl_manual(uint32_t n)
-{
-    return ((n & 0xFF) << 24) | ((n & 0xFF00) << 8) |
-           ((n >> 8) & 0xFF00) | ((n >> 24) & 0xFF);
-}
-
 /* "Set Automatically" toggle: /etc/aegis/ntp = "off" disables time sync.
- * Missing file or any other content = enabled (the default). Written by
- * Settings via sys_set_ntp (admin-gated). */
+ * Missing file = enabled. Do not mistake an I/O error for consent. */
 static int ntp_enabled(void)
 {
     int fd = open("/etc/aegis/ntp", O_RDONLY);
-    if (fd < 0)
-        return 1;                 /* no file → enabled by default */
+    if (fd < 0) return errno == ENOENT;
     char buf[8] = {0};
     int n = (int)read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (n >= 3 && buf[0] == 'o' && buf[1] == 'f' && buf[2] == 'f')
-        return 0;
-    return 1;
+    return (n == 2 && !memcmp(buf,"on",2)) || (n == 3 && !memcmp(buf,"on\n",3));
+}
+
+static int reply_time(const unsigned char pkt[48], const unsigned char nonce[8],
+                      const struct sockaddr_in *from, const struct sockaddr_in *server,
+                      time_t *result)
+{
+    unsigned version = (pkt[0] >> 3) & 7;
+    if (from->sin_family != AF_INET || from->sin_addr.s_addr != server->sin_addr.s_addr ||
+        from->sin_port != server->sin_port || (version != 3 && version != 4) ||
+        pkt[1] == 0 || pkt[1] > 15 || (pkt[0] & 7) != 4 || (pkt[0] >> 6) == 3 ||
+        memcmp(pkt+24, nonce, 8)) return -1;
+
+    /* Interpret the 32-bit NTP seconds in the 2020..2099 window, including
+     * the February 2036 era rollover. Never accept an unset timestamp. */
+    uint32_t seconds;
+    memcpy(&seconds,pkt+40,sizeof seconds);
+    uint32_t unix_sec = ntohl(seconds) - (uint32_t)NTP_EPOCH_DIFF;
+    if (!seconds || unix_sec < 1577836800u || unix_sec >= 4102444800u) return -1;
+    *result = (time_t)unix_sec;
+    return 0;
 }
 
 int main(void)
 {
-    /* Wait for the network before the first sync. DHCP writes /etc/resolv.conf
-     * immediately after it configures the interface + gateway (SYS_NETCFG), so
-     * the file's presence means a usable route exists. Firing an NTP request
-     * before then makes the kernel spend ~5s on a doomed ARP resolve and log a
-     * spurious "chronos: sendto failed" during boot. Bounded to ~30s so a box
-     * that never gets a lease still falls through to the normal 60s retry loop. */
-    for (int i = 0; i < 300 && access("/etc/resolv.conf", F_OK) != 0; i++) {
-        struct timespec w = { 0, 100 * 1000 * 1000 };  /* 100 ms */
-        nanosleep(&w, NULL);
-    }
+    struct sockaddr_in srv = { .sin_family = AF_INET, .sin_port = htons(NTP_PORT) };
+    inet_aton(NTP_SERVER, &srv.sin_addr);
 
     for (;;) {
         if (!ntp_enabled()) {
             sleep(60);            /* automatic time sync disabled */
+            continue;
+        }
+
+        /* A local-only lease can still install resolv.conf. This destination
+         * is numeric; require a route, not a resolver. Recheck on each retry. */
+        int route = netcfg_route(srv.sin_addr.s_addr);
+        if (route < 0 && (errno == EINVAL || errno == ENOSYS)) {
+            netcfg_info_t net;
+            if (!netcfg_read(&net) && netcfg_has_route(&net, srv.sin_addr.s_addr))
+                route = 1;
+        }
+        if (route < 0) {
+            sleep(5);
             continue;
         }
 
@@ -78,12 +94,6 @@ int main(void)
             continue;
         }
 
-        struct sockaddr_in srv;
-        memset(&srv, 0, sizeof(srv));
-        srv.sin_family = AF_INET;
-        srv.sin_port = htons(NTP_PORT);
-        inet_aton(NTP_SERVER, &srv.sin_addr);
-
         /* NTP request: LI=0, VN=4, Mode=3 (client). Stamp a random 8-byte nonce
          * into the transmit-timestamp field (bytes 40-47); a genuine server
          * copies it verbatim into the response's ORIGINATE field (bytes 24-31).
@@ -98,15 +108,13 @@ int main(void)
         {
             int rfd = open("/dev/urandom", O_RDONLY);
             if (rfd < 0 || read(rfd, nonce, sizeof(nonce)) != (ssize_t)sizeof(nonce)) {
-                /* Fall back to a monotonic+pid nonce rather than a predictable
-                 * all-zero one. */
-                struct timespec mono;
-                clock_gettime(CLOCK_MONOTONIC, &mono);
-                uint64_t m = (uint64_t)mono.tv_nsec ^ ((uint64_t)mono.tv_sec << 20)
-                             ^ ((uint64_t)getpid() << 40);
-                memcpy(nonce, &m, sizeof(nonce));
+                if (rfd >= 0) close(rfd);
+                close(fd);
+                fprintf(stderr,"chronos: entropy unavailable\n");
+                sleep(60);
+                continue;
             }
-            if (rfd >= 0) close(rfd);
+            close(rfd);
         }
         memcpy(&pkt[40], nonce, sizeof(nonce));
 
@@ -133,49 +141,22 @@ int main(void)
             continue;
         }
 
-        /* Source must be the NTP server:123 we queried. */
-        if (from.sin_addr.s_addr != srv.sin_addr.s_addr ||
-            from.sin_port != srv.sin_port) {
-            fprintf(stderr, "chronos: NTP response from unexpected source\n");
-            sleep(60);
-            continue;
-        }
-
-        /* Must be a server reply (Mode=4) and not an unsynchronized alarm
-         * (LI=3), and the ORIGINATE field must echo our nonce. */
-        if ((pkt[0] & 0x07) != 4 || (pkt[0] >> 6) == 3 ||
-            memcmp(&pkt[24], nonce, sizeof(nonce)) != 0) {
+        struct timespec ts = {0};
+        if (fromlen < sizeof(from) || reply_time(pkt,nonce,&from,&srv,&ts.tv_sec)) {
             fprintf(stderr, "chronos: NTP response failed validation\n");
             sleep(60);
             continue;
         }
-
-        /* Extract transmit timestamp (bytes 40-43 = seconds since 1900) */
-        uint32_t ntp_sec;
-        memcpy(&ntp_sec, &pkt[40], 4);
-        ntp_sec = ntohl_manual(ntp_sec);
-
-        /* Sanity-bound: reject a timestamp before the NTP epoch base or after a
-         * far-future ceiling (~year 2100) so a validated-but-absurd reply can't
-         * jump the clock wildly. 6.1e9 s past 1970 ≈ 2163. */
-        if (ntp_sec < NTP_EPOCH_DIFF ||
-            (uint64_t)ntp_sec - NTP_EPOCH_DIFF > 6100000000ULL) {
-            fprintf(stderr, "chronos: invalid NTP timestamp\n");
+        if (!ntp_enabled()) continue;
+        if (clock_settime(CLOCK_REALTIME, &ts)) {
+            perror("chronos: cannot set clock");
             sleep(60);
             continue;
         }
 
-        uint64_t unix_sec = (uint64_t)ntp_sec - NTP_EPOCH_DIFF;
-
-        /* Set system clock */
-        struct timespec ts;
-        ts.tv_sec = (time_t)unix_sec;
-        ts.tv_nsec = 0;
-        clock_settime(CLOCK_REALTIME, &ts);
-
         /* Format time for display */
         {
-            time_t t = (time_t)unix_sec;
+            time_t t = ts.tv_sec;
             struct tm *tm = gmtime(&t);
             if (tm) {
                 fprintf(stderr,
@@ -184,7 +165,7 @@ int main(void)
                         tm->tm_hour, tm->tm_min, tm->tm_sec);
             } else {
                 fprintf(stderr, "[CHRONOS] time synced: epoch=%lu\n",
-                        (unsigned long)unix_sec);
+                        (unsigned long)t);
             }
         }
 

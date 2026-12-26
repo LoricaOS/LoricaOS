@@ -1,0 +1,26 @@
+--- a/src/sync/main.c
++++ b/src/sync/main.c
+@@ -1,9 +1,22 @@
+ /* sync — flush filesystem buffers. */
++#include <fcntl.h>
++#include <stdio.h>
+ #include <unistd.h>
+ 
+ int
+ main(void)
+ {
+-    sync();
++    /* Aegis implements fsync as a checked filesystem-wide flush. Unlike
++     * void sync(), it can signal writeback errors on either architecture. */
++    int fd = open("/", O_RDONLY);
++    if (fd < 0 || fsync(fd) < 0) {
++        perror("sync");
++        if (fd >= 0) close(fd);
++        return 1;
++    }
++    if (close(fd) < 0) {
++        perror("sync");
++        return 1;
++    }
+     return 0;
+ }

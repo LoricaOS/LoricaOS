@@ -1,0 +1,222 @@
+diff --git a/lumen-filemanager/pkg/etc/aegis/caps.d/filemanager b/lumen-filemanager/pkg/etc/aegis/caps.d/filemanager
+--- a/lumen-filemanager/pkg/etc/aegis/caps.d/filemanager
++++ b/lumen-filemanager/pkg/etc/aegis/caps.d/filemanager
+@@ -1 +1 @@
+-service
++service VOLUME
+diff --git a/lumen-editor/pkg/etc/aegis/caps.d/editor b/lumen-editor/pkg/etc/aegis/caps.d/editor
+--- a/lumen-editor/pkg/etc/aegis/caps.d/editor
++++ b/lumen-editor/pkg/etc/aegis/caps.d/editor
+@@ -1 +1 @@
+-service
++service VOLUME
+diff --git a/lumen-filemanager/src/main.c b/lumen-filemanager/src/main.c
+--- a/lumen-filemanager/src/main.c
++++ b/lumen-filemanager/src/main.c
+@@ -24,7 +24,8 @@ enum action {
+     FOLDER = 1, DOCUMENT, RENAME, REMOVE, COPY, CUT, PASTE, CLOSE,
+     BACK, FORWARD, UP, HOME, ROOT, TERMINAL, REFRESH, HIDDEN, OPEN,
+     CHOOSE, OPEN_WITH, DEFAULT, EDITOR, IMAGE, AUDIO, VIDEO, REPLACE, DUPLICATE,
++    VOLUMES, DISKS,
+     BREAD = 64
+ };
+-typedef struct { char name[GLYPH_PATH]; off_t bytes; int folder; } entry_t;
++typedef struct { char name[GLYPH_PATH]; off_t bytes; int folder, volume; } entry_t;
+ typedef struct { int cmd; const char *label; } item_t;
+@@ -33,7 +34,8 @@ static const item_t file[] = {
+     {TERMINAL,"Open Terminal Here"}, {RENAME,"Rename…"}, {REMOVE,"Delete…"}, {CLOSE,"Close"}
+ };
+ static const item_t edit[] = {{COPY,"Copy"}, {CUT,"Cut"}, {PASTE,"Paste"}};
+-static const item_t go[] = {{BACK,"Back"}, {FORWARD,"Forward"}, {UP,"Up"}, {HOME,"Home"}};
++static const item_t go[] = {{BACK,"Back"}, {FORWARD,"Forward"}, {UP,"Up"}, {HOME,"Home"},
++                            {VOLUMES,"Volumes"}, {DISKS,"Disk Utility"}};
+ static const item_t view[] = {{REFRESH,"Refresh"}, {HIDDEN,"Show Hidden"}};
+ static const char *opener[] = {
+     [EDITOR] = "/apps/editor/editor", [IMAGE] = "/apps/imageviewer/imageviewer",
+@@ -106,12 +108,36 @@ static void select_name(const char *name)
+     for (int i=0; i<fm.count; ++i)
+         if (!strcmp(fm.entries[i].name,name)) { select_row(i); return; }
+ }
+ 
++/* This is a virtual list. Never offer the empty directories left on
++ * the system disk after unmount as if they were still external media. */
++static int volume_mode(const char *path)
++{
++    FILE *fp = fopen("/proc/volumes","r");
++    if (!fp) return 0;
++    char line[192], target[64], mode[12];
++    int result = 0;
++    while (fgets(line,sizeof(line),fp)) {
++        if (sscanf(line,"%*s %63s %*s %*s %11s",target,mode) != 2 ||
++            !path_within(path,target)) continue;
++        result = !strcmp(mode,"rw") ? 2 : !strcmp(mode,"ro") ? 1 : 0;
++        break;
++    }
++    fclose(fp);
++    return result;
++}
++
+ static int navigate(const char *path, int record)
+ {
+     if (!path || !*path || strlen(path) >= GLYPH_PATH) { failed(-ENAMETOOLONG); return 0; }
+     char dir[GLYPH_PATH];
+     strcpy(dir,path);
++    int volumes = !strcmp(dir,"/mnt");
++    int mounted = !strncmp(dir,"/mnt/",5) ? volume_mode(dir) : 0;
++    if (!strncmp(dir,"/mnt/",5) && !mounted) {
++        message("Volume unavailable. Refresh Volumes or open Disk Utility.",1);
++        return 0;
++    }
+     DIR *d = opendir(dir);
+-    if (!d) { failed(-errno); return 0; }
++    if (!d && !(volumes && errno==ENOENT)) { failed(-errno); return 0; }
+     strcpy(fm.cwd,dir);
+@@ -118,7 +143,7 @@ static int navigate(const char *path, int record)
+     fm.count = fm.selected = fm.first = fm.limited = 0;
+     fm.hover = fm.press = fm.last = fm.drop = -1;
+     fm.nmenu = 0;
+-    for (;;) {
++    while (d) {
+         errno = 0;
+         struct dirent *de = readdir(d);
+         if (!de) { if (errno) fm.limited = 1; break; }
+@@ -128,10 +153,14 @@ static int navigate(const char *path, int record)
+         if (fm.count == MAX_ENTRIES) { fm.limited = 1; break; }
+         char full[GLYPH_PATH];
+         struct stat st;
+-        if (glyph_path_join(full,dir,de->d_name) || stat(full,&st)) {
++        if (glyph_path_join(full,dir,de->d_name)) { fm.limited=1; continue; }
++        int mode = volumes ? volume_mode(full) : 0;
++        if (volumes && !mode) continue;
++        if (stat(full,&st)) {
+             fm.limited = 1;
+             continue;
+         }
+         entry_t *e = &fm.entries[fm.count++];
+         strcpy(e->name,de->d_name);
++        e->volume = mode;
+         e->folder = S_ISDIR(st.st_mode);
+@@ -138,6 +164,6 @@ static int navigate(const char *path, int record)
+         e->bytes = st.st_size;
+     }
+-    closedir(d);
++    if (d) closedir(d);
+     qsort(fm.entries,fm.count,sizeof(entry_t),compare);
+     if (record && (!fm.history_len || strcmp(fm.history[fm.history_pos],dir))) {
+         if (fm.history_len && fm.history_pos+1 == HISTORY) {
+@@ -148,6 +174,10 @@ static int navigate(const char *path, int record)
+         fm.history_len = fm.history_pos+1;
+     }
+     message(fm.limited ? "Partial list · Some items could not be shown" : "",fm.limited);
++    if (!fm.limited && volumes) message(fm.count ? "Select a volume to browse" : "Mount a disk in Disk Utility",0);
++    if (!fm.limited && mounted) message(mounted==1 ? "Read-only volume" : "Writable volume",0);
++    if (volumes || mounted)
++        dprintf(2,"[FILES] volumes cwd=%s count=%d mode=%d\n",dir,fm.count,mounted);
+     return 1;
+ }
+ 
+@@ -156,6 +186,7 @@ static void refresh(const char *name)
+     char keep[GLYPH_PATH] = "";
+     if (name) strcpy(keep,name);
+     else if (current()) strcpy(keep,current()->name);
++    if (!strncmp(fm.cwd,"/mnt/",5) && !volume_mode(fm.cwd)) { navigate("/mnt",0); return; }
+     if (navigate(fm.cwd,0)) select_name(keep);
+ }
+ 
+@@ -241,6 +273,11 @@ static void transfer(const char *source, const char *dir, int cut)
+ static void transfer(const char *source, const char *dir, int cut)
+ {
++    if (!strcmp(dir,"/mnt") || (!strncmp(dir,"/mnt/",5) && volume_mode(dir)!=2) ||
++        (!strncmp(source,"/mnt/",5) && !strchr(source+5,'/'))) {
++        message("Choose a writable folder, not a drive",1);
++        return;
++    }
+     char to[GLYPH_PATH];
+     int rc = glyph_path_join(to,dir,glyph_leaf(source));
+     if (rc) { failed(rc); return; }
+     struct stat st;
+@@ -357,6 +388,15 @@ static void action(int cmd)
+     fm.nmenu = 0;
+     fm.dirty = 1;
+     entry_t *e = current();
++    if (cmd==VOLUMES) { navigate("/mnt",1); return; }
++    if (cmd==DISKS) { lumen_invoke(fm.win->fd,"disk-utility"); return; }
++    if ((cmd==REMOVE || cmd==RENAME || cmd==CUT || cmd==PASTE || cmd==DOCUMENT || cmd==FOLDER) &&
++        (!strcmp(fm.cwd,"/mnt") || (!strncmp(fm.cwd,"/mnt/",5) && volume_mode(fm.cwd)!=2))) {
++        message(!strcmp(fm.cwd,"/mnt") ? "Open a volume first" : "Volume unavailable or read-only",1);
++        return;
++    }
++    if (!strcmp(fm.cwd,"/mnt") && (cmd==COPY || cmd==TERMINAL))
++        { message("Open a volume first",1); return; }
+     char full[GLYPH_PATH];
+     int rc = 0;
+     if (e && glyph_path_join(full,fm.cwd,e->name)) { failed(-ENAMETOOLONG); return; }
+@@ -432,6 +472,8 @@ static void key(int k)
+     case 0xf3: case '\r': case '\n': action(OPEN); break;
+     case 0xf4: action(BACK); break;
+     case 8: case 127: action(UP); break;
++    case 'v': case 'V': action(VOLUMES); break;
++    case 'g': case 'G': action(DISKS); break;
+     case 14: action(FOLDER); break;
+     case 5: action(DOCUMENT); break;
+     case 15: action(CHOOSE); break;
+@@ -584,12 +626,14 @@ static void paint(void)
+         glyph_ui_text(u,(glyph_rect_t){20,14,120,32},23,GLYPH_LEFT,"Places",p.ink);
+         int home = strcmp(fm.home,"/") && path_within(fm.cwd,fm.home);
+         sidebar(HOME,62,"Home",GLYPH_HOME,home);
+-        sidebar(ROOT,102,"System",GLYPH_DISK,!home);
+-        draw_fill_rect(s,18,152,left-36,1,p.line);
+-        glyph_ui_text(u,(glyph_rect_t){19,164,left-28,26},15,GLYPH_LEFT,"This folder",p.muted);
+-        sidebar(TERMINAL,196,"Terminal",GLYPH_TERMINAL,0);
+-        sidebar(REFRESH,236,"Refresh",GLYPH_REFRESH,0);
+-        if (h > 345) sidebar(HIDDEN,h-54,"Hidden files",GLYPH_EYE,fm.hidden);
++        int media = path_within(fm.cwd,"/mnt");
++        sidebar(ROOT,102,"System",GLYPH_DISK,!home && !media);
++        sidebar(VOLUMES,142,"Volumes",GLYPH_DISK,media);
++        sidebar(DISKS,182,"Disk Utility",GLYPH_GRID,0);
++        draw_fill_rect(s,18,232,left-36,1,p.line);
++        if (h > 282) sidebar(TERMINAL,244,"Terminal",GLYPH_TERMINAL,0);
++        if (h > 322) sidebar(REFRESH,284,"Refresh",GLYPH_REFRESH,0);
++        if (h > 385) sidebar(HIDDEN,h-54,"Hidden files",GLYPH_EYE,fm.hidden);
+     }
+     int x = left+12;
+     button(BACK,x,12,34,"",GLYPH_BACK,GLYPH_SUBTLE,fm.history_pos <= 0);
+@@ -596,7 +639,11 @@ static void paint(void)
+     button(FORWARD,x+36,12,34,"",GLYPH_NEXT,GLYPH_SUBTLE,fm.history_pos+1>=fm.history_len);
+     button(UP,x+74,12,44,"Up",GLYPH_NONE,GLYPH_NEUTRAL,!strcmp(fm.cwd,"/"));
+-    button(DOCUMENT,w-142,12,126,"New document",GLYPH_NONE,GLYPH_PRIMARY,0);
+-    if (w-left > 398) button(FOLDER,w-254,12,104,"New folder",GLYPH_NONE,GLYPH_NEUTRAL,0);
++    int volumes = !strcmp(fm.cwd,"/mnt");
++    if (volumes) button(DISKS,w-142,12,126,"Manage disks",GLYPH_NONE,GLYPH_PRIMARY,0);
++    else {
++        button(DOCUMENT,w-142,12,126,"New document",GLYPH_NONE,GLYPH_PRIMARY,0);
++        if (w-left > 398) button(FOLDER,w-254,12,104,"New folder",GLYPH_NONE,GLYPH_NEUTRAL,0);
++    }
+     char path[GLYPH_PATH];
+     strcpy(path,fm.cwd);
+     int avail = w-left-106, used = 0;
+@@ -626,12 +673,12 @@ static void paint(void)
+         glyph_ui_text(u,r,16,GLYPH_CENTER,label,i?p.muted:p.ink);
+         x += width+10;
+     }
+-    glyph_ui_text(u,(glyph_rect_t){w-90,54,62,32},15,GLYPH_RIGHT,"Size",p.muted);
++    glyph_ui_text(u,(glyph_rect_t){w-90,54,62,32},15,GLYPH_RIGHT,volumes?"Access":"Size",p.muted);
+     draw_fill_rect(s,left,TOP-1,w-left,1,p.line);
+     if (!fm.count) {
+         int y = TOP+(h-TOP-FOOT)/2;
+         glyph_file_symbol(u,(left+w)/2-11,y-48,1,p.accent);
+-        glyph_ui_text(u,(glyph_rect_t){left,y-13,w-left,28},20,GLYPH_CENTER,"No visible items",p.ink);
+-        glyph_ui_text(u,(glyph_rect_t){left,y+16,w-left,24},15,GLYPH_CENTER,"Ctrl+E creates a document here",p.muted);
++        glyph_ui_text(u,(glyph_rect_t){left,y-13,w-left,28},20,GLYPH_CENTER,volumes?"No mounted volumes":"No visible items",p.ink);
++        glyph_ui_text(u,(glyph_rect_t){left,y+16,w-left,24},15,GLYPH_CENTER,volumes?"Choose Manage disks to mount a drive":"Ctrl+E creates a document here",p.muted);
+     }
+     for (int i=0; i<visible() && fm.first+i<fm.count; ++i) {
+@@ -642,6 +689,8 @@ static void paint(void)
+         if (n == fm.drop) glyph_ui_outline(u,r,9,2,p.accent);
+         glyph_file_symbol(u,left+20,y+8,e->folder,e->folder?p.accent:p.muted);
+         glyph_ui_text(u,(glyph_rect_t){left+54,y,w-left-158,ROW},17,GLYPH_LEFT,e->name,p.ink);
++        if (e->volume) glyph_ui_text(u,(glyph_rect_t){w-148,y,120,ROW},15,GLYPH_RIGHT,
++                                     e->volume==1?"Read only":"Read and write",p.muted);
+         if (!e->folder) {
+             char size[32];
+             if (e->bytes < 1024) snprintf(size,sizeof(size),"%ld B",(long)e->bytes);

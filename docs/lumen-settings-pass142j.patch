@@ -1,0 +1,14 @@
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -479,9 +479,8 @@ static void interface_card(const glyph_network_t *n, int y, int head, int cell)
+     text(rect(x+79,mid+3,width-97,24),16,network_note(n),p.muted);
+     y += head;
+     if (cell) {
+-        /* eth0 is the interface name, not evidence of a wired link. */
+         box(rect(x+width-76,mid-26,58,26),9,p.recessed);
+-        center(rect(x+width-76,mid-26,58,26),15,"eth0",p.muted);
++        center(rect(x+width-76,mid-26,58,26),15,n->interface,p.muted);
+         rule(y);
+         box(rect(x+width/2,y+10,1,2*cell-20),0,p.line);
+         const char *names[] = {"IPv4 address","Subnet mask","Default gateway","MAC address"};

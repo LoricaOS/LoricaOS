@@ -17,6 +17,9 @@ typedef struct {
     char id[64];        /* bundle dir under /apps; required */
     char name[64];      /* display name; required */
     char version[32];   /* required */
+    char arch[16];
+    char update_schema[8];   /* loricaos-release only */
+    char update_profile[16];
     char exec[64];      /* ELF basename inside apps/<id>/; required UNLESS system */
     int  is_system;     /* class=system: a first-party, signature-trusted system
                          * package (the desktop stack). Installs its whole payload
@@ -43,6 +46,10 @@ typedef struct {
  * Returns 0 on success (id, name, version, exec all present & non-empty),
  * negative if a required key is missing or input malformed. */
 int manifest_parse(const void *buf, size_t len, herald_manifest_t *out);
+
+/* Schema 1 upgrades the existing profile; it never converts it. */
+int release_compatible(const herald_manifest_t *m, const char *arch,
+                       int desktop, const char *installed_version);
 
 /* Returns 1 if `s` is usable as a single path component — non-empty, no '/',
  * and not "." or "..". Anything pasted into a path as a name (id, exec, a

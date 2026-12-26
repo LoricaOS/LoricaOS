@@ -1,0 +1,80 @@
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -20,7 +20,7 @@ const category_t pages[PAGE_COUNT] = {
+     [DESKTOP] = {"Desktop & Dock","display resolution screen",GLYPH_DISPLAY,0x3668c8},
+     [POINTER] = {"Pointer","input trackpad",GLYPH_POINTER,0x207c88},
+     [TERMINAL] = {"Terminal","shell",GLYPH_TERMINAL,0x505774},
+-    [NETWORK] = {"Network","internet wifi wi-fi ethernet address gateway mac connection dns resolver subnet mask eth0",GLYPH_NETWORK,0x217ec6},
++    [NETWORK] = {"Network","internet wifi wi-fi ethernet address gateway mac connection dns resolver subnet mask eth0 link carrier",GLYPH_NETWORK,0x217ec6},
+     [ALERTS] = {"Sound & Alerts","notifications",GLYPH_SPEAKER,0xc24d69},
+     [CLOCK] = {"Date & Time","menu bar sync ntp",GLYPH_CLOCK,0x4d60bd},
+     [STORAGE] = {"Storage","drives disk mounts filesystem health space nvme smart",GLYPH_DISK,0x287c6a},
+@@ -436,8 +436,12 @@ int main(void)
+     while (!stopped && !app.done) {
+         lumen_event_t ev;
+         int live = app.page == CLOCK && !app.confirm && !*app.query;
+-        int network = watch_network();
+-        int n = lumen_wait_event(fd,&ev,live || network ? 1000 : -1);
++        int wait = live ? 1000 : -1;
++        if (watch_network()) {
++            long long remaining = next_network - milliseconds();
++            wait = remaining > 0 ? (int)remaining : 0;
++        }
++        int n = lumen_wait_event(fd,&ev,wait);
+         if (n < 0) break;
+         if (n && app.choosing && (ev.type == LUMEN_EV_MOUSE || ev.type == LUMEN_EV_KEY))
+             choose(&ev);
+@@ -460,7 +464,7 @@ int main(void)
+         case LUMEN_EV_MOUSE: pointer(&ev); break;
+         }
+         if (live && time(NULL) != last) { last = time(NULL); app.dirty = 1; }
+-        if (network && watch_network() && milliseconds() >= next_network) {
++        if (watch_network() && milliseconds() >= next_network) {
+             network_info_t before = app.info.network;
+             inspect(NETWORK);
+             if (memcmp(&before,&app.info.network,sizeof(before))) app.dirty = 1;
+diff --git a/src/view.c b/src/view.c
+--- a/src/view.c
++++ b/src/view.c
+@@ -449,9 +449,12 @@ static void system_page(void)
+     hint(y+43,"Changing the name requires permission and lasts until restart.");
+ }
+ 
+-static const char *network_note(enum glyph_ipv4_state state)
++static const char *network_note(const glyph_network_t *n)
+ {
+-    switch (state) {
++    if (n->link == GLYPH_LINK_DOWN)
++        return *n->address ? "IPv4 is still configured. Check the cable or Wi-Fi." :
++                             "Check the cable or Wi-Fi. No IPv4 address is set.";
++    switch (n->state) {
+     case GLYPH_NET_CONFIGURED: return "An IPv4 address and a default gateway are set.";
+     case GLYPH_NET_LOCAL: return "No router is set for addresses outside this subnet.";
+     case GLYPH_NET_NO_ADDRESS: return "Check DHCP or set an address in Configure IPv4.";
+@@ -466,8 +469,14 @@ static void interface_card(const glyph_network_t *n, int y, int head, int cell)
+     int mid = y+head/2;
+     box(rect(x+18,mid-23,46,46),13,p.tint);
+     symbol(rect(x+26,mid-15,30,30),GLYPH_NETWORK,p.accent);
+-    text(rect(x+79,mid-28,width-168,31),24,glyph_network_status(n),p.ink);
+-    text(rect(x+79,mid+3,width-97,24),16,network_note(n->state),p.muted);
++    const char *title = glyph_network_status(n);
++    char summary[64];
++    if (cell && n->link != GLYPH_LINK_DOWN) {
++        snprintf(summary,sizeof(summary),"%s  ·  %s",title,glyph_link_status(n));
++        title = summary;
++    }
++    text(rect(x+79,mid-28,width-168,31),24,title,p.ink);
++    text(rect(x+79,mid+3,width-97,24),16,network_note(n),p.muted);
+     y += head;
+     if (cell) {
+         /* eth0 is the interface name, not evidence of a wired link. */
+@@ -542,7 +551,7 @@ static void network_page(void)
+     symbol(rect(x+18,y,24,step),GLYPH_NETWORK,p.accent);
+     text(rect(x+54,y,width-256,step),16,"Use DHCP or set a manual address",p.ink);
+     button(IPCONFIG,rect(x+width-190,y+(step-bh)/2,172,bh),"Configure IPv4",GLYPH_SUBTLE);
+-    hint(y+step+5,"Link state isn’t reported. Internet access hasn’t been tested.");
++    hint(y+step+5,"Internet access hasn’t been tested.");
+ }
+ 
+ static void other_pages(void)

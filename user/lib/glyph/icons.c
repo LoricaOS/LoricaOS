@@ -12,7 +12,6 @@
 #include "font.h"
 #include "image_load.h"
 #include <string.h>
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -22,8 +21,6 @@
 #define ICON_FOLDER_DARK 0x00BB8833
 #define ICON_DARK_TINT   0x001A1A2E   /* == C_BAR; gear hub + term bg */
 #define ICON_GREEN_LT    0x0050FA7B
-#define ICON_ORANGE      0x00FF7744
-#define ICON_PURPLE      0x00CC66FF
 #define ICON_CALC_BODY   0x00323848
 #define ICON_CALC_KEY    0x00C0C8D0
 #define ICON_PAPER       0x00E8E8F0
@@ -40,18 +37,17 @@ at_least(int v, int min)
 
 /* ── Authored PNG icons (portable: ship in the app bundle) ─────────────────
  *
- * Before falling back to the procedural artwork below, glyph_icon_draw tries
- * /apps/<id>/icon.png so a package can ship its own icon (it travels with the
- * bundle, no toolkit change needed). Decoding + scaling per frame is wasteful,
+ * Try the desktop's theme first, then the package's portable /apps/<id>/icon.png.
+ * This keeps package files intact during desktop customization and updates.
+ * Decoding + scaling per frame is wasteful,
  * so results are cached — positively (the scaled size×size pixels) and
  * negatively (NULL: there is no PNG for this id) — keyed by (id,size).
  *
- * ponytail: a fixed round-robin ring of ICON_CACHE_MAX slots, no LRU. The
- * working set (dock + launcher icons at two sizes) fits comfortably; a larger
- * churning set just re-decodes on eviction. Pixels are 0x00RRGGBB (alpha
- * dropped by image_load); the icon is blitted with pure black (0x000000) keyed
- * out so the bundle's transparent background lets the desktop show through. */
-#define ICON_CACHE_MAX 16
+ * Cache straight ARGB, not a tile flattened against a particular theme,
+ * selection or hover state. The ring re-decodes on eviction. */
+/* A single launcher page can show the full installed catalog. Avoid
+ * evicting its first row on every hover repaint. */
+#define ICON_CACHE_MAX 48
 typedef struct {
     char     id[64];
     int      size;
@@ -72,7 +68,8 @@ icon_png_cached(const char *id, int size)
     uint32_t *scaled = NULL;
     int i;
 
-    if (size <= 0)
+    if (!*id || *id == '.' || strchr(id, '/') ||
+        strlen(id) >= sizeof(s_icon_cache[0].id))
         return NULL;
 
     for (i = 0; i < ICON_CACHE_MAX; i++) {
@@ -81,19 +78,16 @@ icon_png_cached(const char *id, int size)
             return slot->px;   /* hit (NULL when negatively cached) */
     }
 
-    snprintf(path, sizeof(path), "/apps/%s/icon.png", id);
-    if (glyph_pixbuf_load_file(path, &img) == 0 &&
-        img.px && img.w > 0 && img.h > 0) {
-        scaled = malloc((size_t)size * size * 4);
-        if (scaled) {
-            surface_t tmp;
-            tmp.buf = scaled;
-            tmp.w = size;
-            tmp.h = size;
-            tmp.pitch = size;
-            memset(scaled, 0, (size_t)size * size * 4);
-            draw_blit_scaled(&tmp, 0, 0, size, size, img.px, img.w, img.h);
-        }
+    snprintf(path, sizeof(path), "/usr/share/icons/lorica/%s.png", id);
+    if (glyph_pixbuf_load_icon(path, &img) != 0) {
+        snprintf(path, sizeof(path), "/apps/%s/icon.png", id);
+        if (glyph_pixbuf_load_icon(path, &img) != 0)
+            img.px = NULL;
+    }
+    if (img.px) {
+        scaled = malloc((size_t)size * size * sizeof(*scaled));
+        if (scaled)
+            draw_resample_argb(scaled, size, size, img.px, img.w, img.h);
     }
     glyph_pixbuf_free(&img);
 
@@ -285,48 +279,52 @@ icon_applications(surface_t *s, int x, int y, int size)
                               cell, cell, cr, accents[(row + col) % 3]);
 }
 
-/* Unknown id: rounded tile in a color hashed from id, with the first
- * letter of label (or id) centered, uppercased. No font scaling — one
- * UI-font glyph centered in the box. */
-static void
-icon_fallback(surface_t *s, const char *id, const char *label,
-              int x, int y, int size)
+const char *glyph_window_icon_id(const char *title)
 {
-    /* Non-static: C_ACCENT is runtime-themed (see icon_applications). */
-    const uint32_t palette[6] = {
-        C_ACCENT, C_GREEN, C_YELLOW, C_RED, ICON_PURPLE, ICON_ORANGE,
+    static const struct { const char *title, *id; } known[] = {
+        {"Applications", "applications"}, {"Settings", "settings"}, {"Files", "filemanager"},
+        {"Terminal", "terminal"}, {"Calculator", "calculator"}, {"Text Editor", "editor"},
+        {"Install LoricaOS", "gui-installer"}, {"Disk Utility", "disk-utility"},
+        {"System Monitor", "sysmon"}, {"Network Manager", "netman"},
+        {"IPv4 Preferences", "ipconfig"}, {"Calendar", "calendar"}, {"Images", "imageviewer"},
+        {"Tunes", "tunes"}, {"Video", "video"}, {"Feeds", "feeds"}, {"Run", "run"},
+        {"Snake", "snake"}, {"Minesweeper", "minesweeper"}, {"2048", "2048"},
+        {"LoricaOS", "LoricaOS"}
     };
-    unsigned hash = 0;
-    const char *p, *src;
-    char letter[2];
-    int inset = size / 16;
+    if (title)
+        for (size_t i = 0; i < sizeof(known)/sizeof(known[0]); ++i)
+            if (!strcmp(title, known[i].title)) return known[i].id;
+    return NULL;
+}
 
-    for (p = id; *p; p++)
-        hash += (unsigned char)*p;
-    draw_rounded_rect(s, x + inset, y + inset, size - 2 * inset,
-                      size - 2 * inset, size / 8,
-                      palette[hash % 6]);
-
-    src = (label && label[0]) ? label : id;
-    letter[0] = src[0] ? (char)toupper((unsigned char)src[0]) : '?';
-    letter[1] = '\0';
-    draw_text_ui(s, x + (size - glyph_text_width(letter)) / 2,
-                 y + (size - glyph_text_height()) / 2, letter, C_TITLE_T);
+/* Unknown bundles get a small window, not the first byte of a UTF-8 label. */
+static void
+icon_fallback(surface_t *s, int x, int y, int size)
+{
+    int inset = size / 5, t = at_least(size / 20, 1);
+    draw_rounded_rect(s,x,y,size,size,size/4,0x465380);
+    draw_rounded_outline(s,x,y,size,size,size/4,1,0x8695c5);
+    draw_rounded_rect(s,x+inset,y+size/4,size-2*inset,size/2,size/12,0xebf3ff);
+    draw_fill_rect(s,x+inset,y+size*2/5,size-2*inset,t,0x465380);
+    draw_fill_rect(s,x+size*2/5,y+size*2/5,t,size/3,0x465380);
 }
 
 void
 glyph_icon_draw(surface_t *s, const char *id, const char *label,
                 int x, int y, int size)
 {
+    (void)label;  /* Retained for source compatibility with app callers. */
+    if (size <= 0 || size > 4096) return;
     if (!id)
         id = "";
 
-    /* Authored PNG (ships in the app bundle) wins over the procedural icons:
-     * /apps/<id>/icon.png, decoded + scaled + cached, black keyed out. */
+    /* Blend the already filtered sprite over this frame's background. */
     {
-        const uint32_t *png = icon_png_cached(id, size);
+        /* Bound cached bytes even for scaled illustrations on big screens. */
+        int edge = size > 256 ? 256 : size;
+        const uint32_t *png = icon_png_cached(id, edge);
         if (png) {
-            draw_blit_keyed(s, x, y, png, size, size, 0x000000);
+            draw_blit_alpha_scaled(s, x, y, size, size, png, edge, edge);
             return;
         }
     }
@@ -346,5 +344,5 @@ glyph_icon_draw(surface_t *s, const char *id, const char *label,
     else if (strcmp(id, "gui-installer") == 0)
         icon_installer(s, x, y, size);
     else
-        icon_fallback(s, id, label, x, y, size);
+        icon_fallback(s, x, y, size);
 }

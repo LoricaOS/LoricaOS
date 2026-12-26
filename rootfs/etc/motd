@@ -1,10 +1,9 @@
 
  LoricaOS __LORICA_VERSION__
 
- This is v1 software -- a first public release, not
- production-hardened. The C kernel likely contains real,
- exploitable vulnerabilities. Do not deploy on untrusted
- networks or with real secrets.
+ This is experimental software, not a production system.
+ The kernel may contain exploitable vulnerabilities.
+ Keep this system off untrusted networks and do not use
+ real secrets or irreplaceable data.
 
- A gradual Rust migration is underway. Contributions welcome
- at https://github.com/LoricaOS/LoricaOS
+ Feedback and contributions: https://github.com/LoricaOS/LoricaOS

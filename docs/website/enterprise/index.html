@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LoricaOS Enterprise — Design partners</title>
+  <meta name="description" content="Help shape the LoricaOS Enterprise roadmap. Discuss fleet management, workload isolation, and the evidence you need to evaluate a build.">
+  <link rel="canonical" href="https://loricaos.com/">
+  <meta property="og:title" content="LoricaOS Enterprise — Design partners">
+  <meta property="og:description" content="An invitation to shape proposed services for the open-source LoricaOS project.">
+  <meta property="og:url" content="https://loricaos.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://loricaos.com/assets/social.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0b1026">
+  <link rel="icon" href="assets/mark.png">
+  <link rel="apple-touch-icon" href="assets/mark.png">
+  <link rel="preload" as="font" type="font/ttf" crossorigin href="assets/LoricaSans-Regular.ttf">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="enterprise.css">
+  <script src="nav.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="assets/logo.svg" width="149" height="28" alt="LoricaOS"><span>Enterprise</span></a>
+      <button class="menu" hidden aria-controls="navigation" aria-expanded="false">Menu</button>
+      <nav id="navigation" aria-label="Main">
+        <a href="#enterprise">Roadmap</a>
+        <a href="#model">Open source</a>
+        <a href="https://loricaos.org/" class="external">Community</a>
+        <a href="#contact" class="source">Get in touch</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="wrap invitation" aria-labelledby="intro">
+      <div>
+        <p class="eyebrow">Design partners</p>
+        <h1 id="intro">What should a<br>program be<br>allowed to do?</h1>
+        <p class="lede">LoricaOS grants permissions to individual programs. We’re looking for teams to help design the tools to manage those permissions across a fleet.</p>
+        <div class="actions">
+          <a class="button primary" href="#contact">Talk to us <span aria-hidden="true">→</span></a>
+          <a class="button" href="https://docs.loricaos.org/security-model/">Security model</a>
+        </div>
+      </div>
+      <div class="availability">
+        <div>
+          <h2>Enterprise is a proposal.</h2>
+          <p>There’s no commercial release, certification, supported hardware list or service agreement today.</p>
+          <a class="text-link" href="https://loricaos.org/try/">Try the experimental Community desktop <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+    <section class="band" id="enterprise" aria-labelledby="roadmap-title">
+      <div class="wrap section">
+        <p class="eyebrow">Roadmap</p>
+        <h2 id="roadmap-title">Questions we’re exploring.</h2>
+        <dl>
+          <div>
+            <dt>Workload isolation</dt>
+            <dd>Which parts of a workload need the network, storage or a device? We want to explore how a minimal hypervisor could keep those responsibilities separate.</dd>
+          </div>
+          <div>
+            <dt>Fleet policy</dt>
+            <dd>What should change when a machine joins or leaves a fleet? Warden is our proposal for managing enrollment, identity and capability grants.</dd>
+          </div>
+          <div>
+            <dt>Builds and support</dt>
+            <dd>What evidence would you need before rolling out an update? We’re considering reproducible builds, attestation and longer support windows for specific hardware.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+    <section id="model" class="wrap section model" aria-labelledby="model-title">
+      <div>
+        <p class="eyebrow">Open source</p>
+        <h2 id="model-title">One shared system.</h2>
+      </div>
+      <div id="mission">
+        <p>The kernel, userland, drivers and desktop are open source. The Community edition is available now for experiments in an offline virtual machine.</p>
+        <p>We want paid support and management tools to fund independent audits and engineering in the open project. We won’t move community contributions into a commercial product without prior agreement.</p>
+        <a class="text-link" href="https://github.com/LoricaOS">Explore the source <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+    <section class="band" id="contact" aria-labelledby="contact-title">
+      <div class="wrap section">
+        <p class="eyebrow">Get in touch</p>
+        <h2 id="contact-title">Tell us about one workload.</h2>
+        <p class="summary">Describe what needs to run, what it should be able to access, and what you would test first. A short example is enough. Leave out private data and credentials.</p>
+        <a class="button primary" href="mailto:enterprise@loricaos.com?subject=LoricaOS%20design%20partner">enterprise@loricaos.com <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap footer">
+    <div><a class="brand" href="#top"><img src="assets/logo.svg" width="144" height="27" alt="LoricaOS"></a>
+      <p>Created by Dylan Hart.</p></div>
+    <nav aria-label="Project">
+      <a href="https://loricaos.org/">Community</a>
+      <a href="https://docs.loricaos.org/">Documentation</a>
+      <a href="https://github.com/LoricaOS">GitHub</a>
+    </nav>
+  </footer>
+</body>
+</html>
