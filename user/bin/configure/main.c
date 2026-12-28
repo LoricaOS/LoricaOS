@@ -26,43 +26,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <termios.h>
-#include <sys/stat.h>
 
+#include "../../lib/first_boot.h"
 #include "libinstall.h"
+#include "password_input.h"
 
-#define CONFIGURED_MARK "/etc/aegis/configured"
 #define AUTOLOGIN_FILE  "/etc/aegis/autologin"
-
-/* read a password with asterisk echo (termios raw), like the installer. */
-static int read_password(const char *prompt, char *buf, int bufsize)
-{
-    struct termios orig, raw;
-    int pi = 0; char c;
-    int tty = (tcgetattr(0, &orig) == 0);
-    if (tty) { raw = orig; raw.c_lflag &= ~(unsigned)(ECHO | ICANON); tcsetattr(0, TCSANOW, &raw); }
-    printf("%s", prompt); fflush(stdout);
-    while (pi < bufsize - 1) {
-        int n = (int)read(0, &c, 1);
-        if (n <= 0) break;
-        if (c == '\n' || c == '\r') break;
-        if (c == '\b' || c == 127) { if (pi > 0) { pi--; if (tty) write(1, "\b \b", 3); } continue; }
-        buf[pi++] = c;
-        if (tty) write(1, "*", 1);
-    }
-    buf[pi] = '\0';
-    write(1, "\n", 1);
-    if (tty) tcsetattr(0, TCSANOW, &orig);
-    return pi;
-}
-
-static void read_line(const char *prompt, char *buf, int bufsize)
-{
-    printf("%s", prompt); fflush(stdout);
-    if (!fgets(buf, bufsize, stdin)) { buf[0] = '\0'; return; }
-    buf[strcspn(buf, "\n")] = '\0';
-}
 
 int main(void)
 {
@@ -71,6 +40,10 @@ int main(void)
     if (access(CONFIGURED_MARK, F_OK) == 0) {
         printf("LoricaOS is already configured.\n");
         return 0;
+    }
+    if (errno != ENOENT) {
+        perror("configure: cannot check " CONFIGURED_MARK);
+        return 1;
     }
 
     printf("\n");
@@ -83,7 +56,8 @@ int main(void)
 
     char user[64];
     for (;;) {
-        read_line("Username: ", user, sizeof user);
+        if (install_prompt("Username: ", user, sizeof user, INPUT_PLAIN) < 0)
+            return 1;
         if (install_username_valid(user)) break;
         printf("  Invalid name. Use a-z, 0-9, '_' or '-', starting with a letter"
                " or '_', <=31 chars.\n");
@@ -91,55 +65,56 @@ int main(void)
 
     char pw[128], confirm[128];
     for (;;) {
-        if (read_password("Password: ", pw, sizeof pw) == 0) {
+        int len = install_prompt("Password: ", pw, sizeof pw, INPUT_MASKED);
+        if (len < 0) return 1;
+        if (len == 0) {
             printf("  Empty password rejected.\n"); continue;
         }
-        read_password("Confirm password: ", confirm, sizeof confirm);
-        if (strcmp(pw, confirm) == 0) break;
+        len = install_prompt("Confirm password: ", confirm, sizeof confirm, INPUT_MASKED);
+        int match = len >= 0 && strcmp(pw, confirm) == 0;
+        wipe_secret(confirm, sizeof confirm);
+        if (match) break;
+        wipe_secret(pw, sizeof pw);
+        if (len < 0) return 1;
         printf("  Passwords do not match. Try again.\n");
     }
 
     char hash[256];
-    if (install_hash_password(pw, hash, sizeof hash) != 0) {
-        fprintf(stderr, "\nError: could not hash the password (no secure salt "
-                        "from /dev/urandom). Aborting - nothing was written.\n");
+    int hrc = install_hash_password(pw, hash, sizeof hash);
+    wipe_secret(pw, sizeof pw);
+    if (hrc != 0) {
+        fprintf(stderr, "\nError: could not hash the password. Nothing was written.\n");
+        return 1;
+    }
+
+    /* Remove live autologin before creating a user it could log in as. */
+    if (remove_boot_file(AUTOLOGIN_FILE) != 0) {
+        perror("configure: cannot disable autologin");
+        wipe_secret(hash, sizeof hash);
         return 1;
     }
 
     /* Write the account + the /etc/aegis/admin elevation credential (defaults to
      * the user's own hash — pass NULL) + the home dir, in one call. Needs
      * CAP_KIND_AUTH + CAP_KIND_INSTALL, held here via the first-boot exception. */
-    if (install_write_credentials(user, hash, NULL) != 0) {
-        fprintf(stderr, "\nError: could not write the account files. If the "
-                        "system is already configured the first-boot exception "
-                        "is gone - nothing was written.\n");
+    int rc = install_write_credentials(user, hash, NULL);
+    wipe_secret(hash, sizeof hash);
+    if (rc != 0) {
+        fprintf(stderr, "\nError: account setup failed. Some files may have been written.\n");
         return 1;
     }
 
-    /* Force the greeter from now on: drop any live passwordless autologin. */
-    unlink(AUTOLOGIN_FILE);
-
-    /* Mark configured — this flips the kernel's first-boot exception off on every
-     * subsequent boot, so this program can never write /etc/aegis again. Write it
-     * before the self-cleanup so idempotency holds even if a delete below fails. */
-    {
-        int fd = open(CONFIGURED_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { write(fd, "1\n", 2); close(fd); }
+    if (mark_configured() != 0) {
+        perror("configure: account written but setup incomplete, cannot save " CONFIGURED_MARK);
+        return 1;
     }
 
-    /* Self-cleanup: delete our own caps grant so nothing carrying the first-boot
-     * exception's AUTH+INSTALL lingers on a configured system. We still hold
-     * INSTALL this boot (caps were applied at exec), so the /etc/aegis/caps.d
-     * write is permitted. Best-effort — the marker above already closed the
-     * exception and blocks a re-run, so a failure here is harmless.
-     *
-     * NOTE: we deliberately do NOT unlink our OWN binary (/bin/configure) here.
-     * Deleting the running executable and then exiting deadlocked process
-     * teardown (the exec mapping is backed by an inode whose link count just
-     * hit zero). vigil removes /bin/configure after we exit — when it is no
-     * longer mapped — gated on the configured marker (see run_first_boot_setup). */
-    unlink("/etc/aegis/caps.d/configure");   /* our capability grant */
-    sync();
+    /* The marker disables the exception. Drop the policy too, leaving
+     * the running binary inert. PID 1 has no grant to unlink it after exit. */
+    if (remove_boot_file("/etc/aegis/caps.d/configure") == 0)
+        sync();
+    else
+        perror("configure: warning: could not remove inactive first-boot grant");
 
     printf("\nOK: Account '%s' created and LoricaOS configured.\n", user);
     printf("  You'll log in with this password from now on"

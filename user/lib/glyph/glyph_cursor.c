@@ -103,6 +103,10 @@ void glyph_cursor_show(int x, int y)
 {
     if (!s_fb)
         return;
+    /* Never save the previous arrow as part of the background. */
+    glyph_cursor_hide();
+    if (x >= s_fb->w || y >= s_fb->h || x <= -CW || y <= -CH)
+        return;
     s_x = x;
     s_y = y;
 
@@ -148,8 +152,5 @@ void glyph_cursor_show(int x, int y)
 
 void glyph_cursor_move(int x, int y)
 {
-    if (!s_fb)
-        return;
-    glyph_cursor_hide();
     glyph_cursor_show(x, y);
 }

@@ -1,7 +1,6 @@
-/* ffsmoke.c — FFmpeg port smoke test: demux + threaded-decode a video file,
- * swscale one frame to RGB32, print stats. No display, no audio out — proves
- * the static libs work (avformat/avcodec/swscale) on musl before the player
- * app exists. Run: ffsmoke <file>. Exits 0 only if frames actually decoded. */
+/* ffsmoke [file] — threaded video decode, one RGB32 conversion and, when
+ * present, audio decode and playback against the Aegis audio clock. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +13,7 @@
 static long now_ms(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
@@ -69,16 +68,36 @@ static int probe(const char *path)
     return 0;
 }
 
+/* Ask for more input only once all output from the last packet is consumed.
+ * At demux EOF, send one flush packet so delayed frames take the same path. */
+static int next_frame(AVFormatContext *fmt, int stream, AVCodecContext *ctx,
+                      AVPacket *pkt, AVFrame *frm)
+{
+    int rc;
+    while ((rc = avcodec_receive_frame(ctx, frm)) == AVERROR(EAGAIN)) {
+        while ((rc = av_read_frame(fmt, pkt)) >= 0 && pkt->stream_index != stream)
+            av_packet_unref(pkt);
+        if (rc < 0 && rc != AVERROR_EOF) return rc;
+        rc = avcodec_send_packet(ctx, rc == AVERROR_EOF ? NULL : pkt);
+        av_packet_unref(pkt);
+        if (rc < 0) return rc;
+    }
+    return rc;
+}
+
 /* -audio: decode the AUDIO stream, resample to 48k/s16/stereo (swresample —
  * the same path the video player uses), feed /dev/audio, and sample the kernel
  * A/V clock (syscall 505). Proves decode→resample→sink→clock end to end.
- * PASS = the clock advances to within ~15% of the audio actually fed. Needs
+ * PASS = the clock reaches the duration of the audio actually fed. Needs
  * QEMU `-device intel-hda -device hda-duplex`. */
 #include <sys/syscall.h>
 #include <libswresample/swresample.h>
 #include <libavutil/opt.h>
 #include <libavutil/channel_layout.h>
 #define SYS_AUDIO_POSITION 505
+/* Aegis 1.6 reports raw DMA position, including silence until the 100 Hz
+ * poll stops HDA. Allow two ticks for a delayed poll under emulation. */
+#define HDA_TAIL_MS 20
 
 static int audio_clock_test(const char *path)
 {
@@ -114,42 +133,65 @@ static int audio_clock_test(const char *path)
     static short obuf[48000 * 2];         /* up to 1 s of stereo per convert */
     long fed_frames = 0, last_pos = 0;
 
-    while (av_read_frame(fmt, pkt) >= 0) {
-        if (pkt->stream_index == aidx && avcodec_send_packet(ctx, pkt) >= 0) {
-            while (avcodec_receive_frame(ctx, frm) >= 0) {
-                uint8_t *out = (uint8_t *)obuf;
-                int got = swr_convert(swr, &out, 48000,
-                                      (const uint8_t **)frm->extended_data,
-                                      frm->nb_samples);
-                if (got > 0) {
-                    size_t want = (size_t)got * 4, done = 0;
-                    while (done < want) {
-                        ssize_t n = write(fd, (char *)obuf + done, want - done);
-                        if (n <= 0) break;
-                        done += (size_t)n;
-                    }
-                    fed_frames += got;
-                    last_pos = (long)syscall(SYS_AUDIO_POSITION);
-                }
-            }
+    int rc = 0;
+    for (;;) {
+        if (rc != AVERROR_EOF) rc = next_frame(fmt, aidx, ctx, pkt, frm);
+        if (rc < 0 && rc != AVERROR_EOF) {
+            fprintf(stderr, "[FFSMOKE] audio: FAIL decode\n"); return 1;
         }
-        av_packet_unref(pkt);
+        /* After the decoder, flush the resampler's own delayed samples. */
+        uint8_t *out = (uint8_t *)obuf;
+        int got = swr_convert(swr, &out, 48000,
+                              rc == AVERROR_EOF ? NULL : (const uint8_t **)frm->extended_data,
+                              rc == AVERROR_EOF ? 0 : frm->nb_samples);
+        if (got < 0) { fprintf(stderr, "[FFSMOKE] audio: FAIL resample\n"); return 1; }
+        if (!got && rc == AVERROR_EOF) break;
+        if (!got) continue;
+        size_t want = (size_t)got * 4, done = 0;
+        while (done < want) {
+            ssize_t n = write(fd, (char *)obuf + done, want - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { fprintf(stderr, "[FFSMOKE] audio: FAIL write\n"); return 1; }
+            done += (size_t)n;
+        }
+        fed_frames += got;
+        long pos = (long)syscall(SYS_AUDIO_POSITION);
+        if (pos < last_pos || pos > fed_frames / 48) {
+            fprintf(stderr, "[FFSMOKE] audio: FAIL invalid clock during write\n"); return 1;
+        }
+        last_pos = pos;
     }
-    close(fd);                            /* drains the tail */
+    if (close(fd) < 0) { fprintf(stderr, "[FFSMOKE] audio: FAIL close\n"); return 1; }
 
     long fed_ms = fed_frames * 1000 / 48000;
-    /* After drain the clock should be near the total fed. Allow slack for the
-     * in-flight ring tail at the last sample and timer granularity. */
-    long final_pos = (long)syscall(SYS_AUDIO_POSITION);
+    /* HDA close starts an asynchronous drain. Short clips may not even
+     * start DMA until close. Allow three seconds without progress, with a
+     * total limit based on the amount of audio still queued. */
+    long now = now_ms(), stall = now + 3000;
+    long deadline = stall + 2 * (fed_ms - last_pos);
+    long final_pos = last_pos;
+    const struct timespec delay = { .tv_nsec = 20000000 };
+    while (now >= 0 && now < deadline && now < stall) {
+        long pos = (long)syscall(SYS_AUDIO_POSITION);
+        if (pos < final_pos || pos > fed_ms + HDA_TAIL_MS) {
+            fprintf(stderr, "[FFSMOKE] audio: FAIL invalid clock (previous=%ld now=%ld fed=%ld)\n",
+                    final_pos, pos, fed_ms);
+            return 1;
+        }
+        if (pos > final_pos) stall = now + 3000;
+        if (!last_pos) last_pos = pos;
+        final_pos = pos;
+        if (final_pos >= fed_ms) break;
+        if (nanosleep(&delay, NULL) < 0 && errno != EINTR) break;
+        now = now_ms();
+    }
     fprintf(stderr, "[FFSMOKE] audio: codec=%s fed_ms=%ld clock_mid=%ld clock_final=%ld\n",
             dec->name, fed_ms, last_pos, final_pos);
     if (fed_ms < 500) { fprintf(stderr, "[FFSMOKE] audio: FAIL too little audio\n"); return 1; }
     if (last_pos <= 0) { fprintf(stderr, "[FFSMOKE] audio: FAIL clock never advanced\n"); return 1; }
-    /* Clock should reach at least 60% of fed audio (it lags by the ring depth
-     * during play; we sampled mid-stream, so allow generous slack). */
-    if (final_pos < fed_ms * 6 / 10) {
+    if (final_pos < fed_ms) {
         fprintf(stderr, "[FFSMOKE] audio: FAIL clock lagged (%ld < %ld)\n",
-                final_pos, fed_ms * 6 / 10);
+                final_pos, fed_ms);
         return 1;
     }
     fprintf(stderr, "[FFSMOKE] audio: PASS\n");
@@ -205,33 +247,42 @@ static int video_decode_test(const char *path)
     long frames = 0;
     unsigned long rgbsum = 0;
 
-    while (av_read_frame(fmt, pkt) >= 0) {
-        if (pkt->stream_index == vidx && avcodec_send_packet(ctx, pkt) >= 0) {
-            while (avcodec_receive_frame(ctx, frm) >= 0) {
-                frames++;
-                if (frames == 30) {           /* swscale one frame to RGB32 */
-                    struct SwsContext *sws = sws_getContext(
-                        frm->width, frm->height, frm->format,
-                        frm->width, frm->height, AV_PIX_FMT_BGRA,
-                        SWS_BILINEAR, NULL, NULL, NULL);
-                    uint8_t *rgb = malloc((size_t)frm->width * frm->height * 4);
-                    uint8_t *dst[4] = { rgb }; int ls[4] = { frm->width * 4 };
-                    sws_scale(sws, (const uint8_t * const *)frm->data,
-                              frm->linesize, 0, frm->height, dst, ls);
-                    for (long i = 0; i < (long)frm->width * frm->height * 4; i++)
-                        rgbsum += rgb[i];
-                    free(rgb); sws_freeContext(sws);
-                }
-            }
+    AVFrame *sample = av_frame_alloc();
+    if (!sample) { fprintf(stderr, "[FFSMOKE] FAIL: sample allocation\n"); return 1; }
+    int rc;
+    while ((rc = next_frame(fmt, vidx, ctx, pkt, frm)) == 0) {
+        /* Keep frame 30, or the last frame of a shorter clip. */
+        if (++frames <= 30) {
+            av_frame_unref(sample);
+            av_frame_move_ref(sample, frm);
         }
-        av_packet_unref(pkt);
     }
-    avcodec_send_packet(ctx, NULL);           /* drain */
-    while (avcodec_receive_frame(ctx, frm) >= 0) frames++;
+    if (rc != AVERROR_EOF) { fprintf(stderr, "[FFSMOKE] FAIL: video decode\n"); return 1; }
+    if (frames == 0) { fprintf(stderr, "[FFSMOKE] FAIL: 0 frames\n"); return 1; }
+
+    int w = sample->width, h = sample->height;
+    struct SwsContext *sws = sws_getContext(w, h, sample->format, w, h,
+                                            AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+    uint8_t *dst[4];
+    int ls[4];
+    if (!sws || av_image_alloc(dst, ls, w, h, AV_PIX_FMT_BGRA, 32) < 0 ||
+        sws_scale(sws, (const uint8_t *const *)sample->data, sample->linesize,
+                  0, h, dst, ls) != h) {
+        fprintf(stderr, "[FFSMOKE] FAIL: RGB conversion\n"); return 1;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w * 4; x++)
+            rgbsum += dst[0][(long)y * ls[0] + x];
+    av_freep(&dst[0]);
+    sws_freeContext(sws);
+    av_frame_free(&sample);
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
 
     fprintf(stderr, "[FFSMOKE] codec=%s %dx%d frames=%ld rgbsum=%lu decode_ms=%ld\n",
-           dec->name, ctx->width, ctx->height, frames, rgbsum, now_ms() - t0);
-    if (frames == 0) { fprintf(stderr, "[FFSMOKE] FAIL: 0 frames\n"); return 1; }
+           dec->name, w, h, frames, rgbsum, now_ms() - t0);
     fprintf(stderr, "[FFSMOKE] PASS\n");
     return 0;
 }

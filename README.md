@@ -28,15 +28,27 @@ closed on any mismatch. So the order matters:
 
 ## Build
 
-Requires `musl-gcc`, `nasm`-free userland toolchain, `xorriso`, `mtools`,
-`dosfstools`, the vendored Limine in `tools/`, and `curl` (to fetch the kernel).
+The Linux build uses GNU Make, Bash, Python 3, `musl-gcc`, `xorriso`,
+`e2fsprogs` and `mtools`. It fetches the pinned Limine bootloader and kernel
+with `curl`. See [CI](.github/workflows/build.yml) for the full toolchain.
 
 ```
 make           # build/loricaos-desktop.iso  (live, bootable)
-make test      # boot the ISO headless; expect "[BASTION] greeter ready"
-make version   # LoricaOS <ver> (kernel <ver>)
+make test      # boot desktop, server and userland capability tests
+make migration-test  # disposable server guest, process launches, shell and account checks
+make version   # LoricaOS <ver> (kernel <pinned version>)
 make clean
 ```
+
+The desktop test follows the live account through Bastion into Lumen and
+requires the shell and dock to start. The server test requires a console
+login prompt and the SSH listener. [SSH sessions remain blocked on strict
+Aegis](docs/tinyssh-strict-aegis.md). The capability test checks each operation
+and its error code. Rebuild the test ISO after changing the guest probes.
+
+`make migration-test` repeats the baseline checks after login and after an
+administrative command. It creates temporary accounts in the guest RAM disk.
+Run `python3 tools/test-boot-harness.py` to test the verdicts without QEMU.
 
 To build offline, drop the kernel image at `vendor/aegis-<KERNEL_VERSION>.elf`.
 
@@ -59,9 +71,10 @@ stop the build without release fallback, even if an older destination exists.
 Every kernel build invocation revalidates and recopies the selected input, so
 downstream images rebuild too.
 
-Local provenance is recorded in `build/.kernel-local` (source and SHA-256), not
-in release pins or `build/.kernel-version`. It does not claim a published kernel
-version; `KERNEL_VERSION` remains the release default, not the local identity.
+The local source path and full SHA-256 stay in `build/.kernel-local`.
+The image and update package record `local-<first 12 SHA-256 digits>` in
+`/etc/lorica-release` and `/etc/aegis/update/kernel-version`. The release
+pin in `KERNEL_VERSION` stays unchanged.
 Omit both overrides (and unset them if exported in your environment) to restore
 the checksum-locked release kernel on the next build, removing local provenance.
 This only selects an artifact: it does not build, publish, or sign a kernel, or
@@ -90,6 +103,34 @@ Herald keeps its installed database, ownership lists, and recovery transaction
 under `/etc/aegis/herald`, where writes require INSTALL authority. Downloads and
 reverified repository lists remain under `/var/lib/herald`. The system-update
 marker lives at `/etc/aegis/update/pending`.
+
+### Updating an installed x86-64 system
+
+Run `lorica-update` to upgrade packages. It can finish a system release that
+uses the same kernel as the installed primary. It checks the padded kernel
+bytes again after flushing the disk, then asks Herald to complete the update.
+Rerun `lorica-update` after a read or flush failure. If Herald cannot start
+inside the updater, run `herald sync` and `herald upgrade` directly from the
+login shell, then rerun `lorica-update`. Only if the updater explicitly reports
+that the kernel matches and cleanup failed, run `herald recover complete`
+from that shell.
+
+Both EFI loaders enroll the boot configuration, which pins the primary and
+previous kernel files. A kernel change needs a matching boot configuration
+and EFI loaders alongside the kernel slots and recovery image. The installer
+build includes this complete set. The `loricaos-release` package carries
+only the kernel and release metadata. If the kernel differs, `lorica-update`
+leaves both boot entries intact, requests rollback of the **whole pending
+package transaction** and exits with an error. If rollback fails, run
+`herald recover rollback` before retrying an upgrade. Use matching installation
+media for a new kernel. An in-place kernel upgrade is currently unsupported.
+
+For a read-only check using a disposable installed disk image and the
+corresponding unpadded kernel, run
+`bash tools/test-system-update.sh --slots-only disk.img build/aegis-stripped.elf`.
+The host check simulates Herald outcomes and disk errors without booting.
+
+### Legacy installations
 
 Legacy `/var/lib/herald/{db,owners,transaction}` state is never imported or
 recovered: an unelevated uid-0 process could have forged it. Transition using a

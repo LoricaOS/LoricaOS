@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host integration check for the signed package upgrade and FAT kernel swap.
+# Host integration check for the signed release and installed kernel slots.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 tmp="$(mktemp -d)"; server_pid=""
@@ -9,17 +9,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Exercise the exact FAT16 parser/writer against an installed-disk-shaped image.
-dd if=/dev/zero of="$tmp/disk.img" bs=1M count=9 status=none
-dd if=build/esp-server.img of="$tmp/disk.img" bs=1M seek=1 conv=notrunc status=none
-make -C user/bin/lorica-update selftest ESP_IMAGE="$tmp/disk.img"
+# The slot check needs neither chroot nor a package repository. Exercise the
+# production ELF loader, including padding the staged kernel to its ESP size.
+${HOSTCC:-cc} -O2 -Wall -Wextra -Werror -DHOST_SELFTEST \
+    -o "$tmp/update-slots" user/bin/lorica-update/main.c
+if [[ ${1:-} == --slots-only ]]; then
+    [[ $# == 3 ]] || { echo 'usage: --slots-only disk.img staged-kernel.elf' >&2; exit 2; }
+    "$tmp/update-slots" "$2" "$3"
+    exit 0
+fi
+dd if=build/esp-server.img of="$tmp/disk.img" bs=512 seek=2048 status=none
 
 version="$(cat VERSION)"
 port="${UPDATE_TEST_PORT:-18081}"
 pkg="build/pkgs/loricaos-release_${version}_x86_64.hpkg"
 repo="$tmp/repo"; root="$tmp/root"
 mkdir -p "$repo/dists/stable/main/binary-x86_64" "$repo/pool" \
-         "$root/bin" "$root/lib" "$root/etc/herald" "$root/etc/aegis/herald"
+         "$root/bin" "$root/lib" "$root/etc/herald" "$root/etc/aegis/herald" \
+         "$root/etc/aegis/update"
 cp "$pkg" "$repo/pool/"
 pkg_sha="$(sha256sum "$pkg" | cut -d' ' -f1)"
 printf 'Package: loricaos-release\nVersion: %s\nArchitecture: x86_64\nFilename: pool/%s\nSHA256: %s\nDisplay-Name: LoricaOS System Release\n\n' \
@@ -39,6 +46,12 @@ cp build/curl/curl "$root/bin/curl"
 cp build/musl-dynamic/usr/lib/libc.so "$root/lib/ld-musl-x86_64.so.1"
 printf 'http://127.0.0.1:%s stable main\n' "$port" > "$root/etc/herald/sources.list"
 printf 'loricaos-release\t0.0.0\t\told\n' > "$root/etc/aegis/herald/db"
+# The installed image already has a release record and a staged kernel.
+# Check that rollback restores these files together with the package DB.
+printf 'NAME=LoricaOS\nVERSION=0.0.0\nKERNEL_VERSION=previous\n' > "$tmp/old-release"
+cp "$tmp/old-release" "$root/etc/lorica-release"
+printf 'previous\n' > "$root/etc/aegis/update/kernel-version"
+printf 'previous payload\n' > "$root/etc/aegis/update/aegis.elf"
 
 # Even an elevated read command must ignore attacker-writable legacy recovery.
 mkdir -p "$root/var/lib/herald/transaction/backup/bin"
@@ -84,12 +97,19 @@ grep -Fq pending-kernel "$root/etc/aegis/herald/transaction/state"
 grep -Fq etc/lorica-release "$root/etc/aegis/herald/owners/loricaos-release.list"
 chroot "$root" /bin/herald recover rollback
 grep -Fq $'loricaos-release\t0.0.0' "$root/etc/aegis/herald/db"
-test ! -e "$root/etc/lorica-release"
+cmp "$tmp/old-release" "$root/etc/lorica-release"
+grep -Fxq previous "$root/etc/aegis/update/kernel-version"
+grep -Fxq 'previous payload' "$root/etc/aegis/update/aegis.elf"
+test ! -e "$root/etc/aegis/update/pending"
+test ! -e "$root/etc/aegis/herald/transaction"
 
 chroot "$root" /bin/herald upgrade
+"$tmp/update-slots" "$tmp/disk.img" "$root/etc/aegis/update/aegis.elf"
 chroot "$root" /bin/herald recover complete
 grep -Fq $'loricaos-release\t'"$version" "$root/etc/aegis/herald/db"
 cmp build/aegis-stripped.elf "$root/etc/aegis/update/aegis.elf"
+cmp build/kernel-version "$root/etc/aegis/update/kernel-version"
+cmp build/lorica-release "$root/etc/lorica-release"
 grep -Fq "VERSION=$version" "$root/etc/lorica-release"
 test ! -e "$root/etc/aegis/herald/transaction"
 test ! -e "$root/etc/aegis/update/pending"

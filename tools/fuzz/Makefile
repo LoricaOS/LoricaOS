@@ -28,9 +28,9 @@ fuzz_manifest: fuzz_manifest.c $(HERALD)/manifest.c $(HERALD)/manifest.h
 # tar.c is built with its filesystem calls redirected into the harness, so
 # extraction does no real I/O and the harness can assert containment on every
 # path tar.c would create.
-tar_pure.o: $(HERALD)/tar.c
+tar_pure.o: $(HERALD)/tar.c $(HERALD)/tar.h $(HERALD)/dirs.h
 	$(CC) $(CFLAGS) -I$(HERALD) \
-	  -Dopen=fz_open -Dmkdir=fz_mkdir -Dwrite=fz_write -Dclose=fz_close \
+	  -Dopen=fz_open -Dmkdir=fz_mkdir -Dlstat=fz_lstat -Dwrite=fz_write -Dclose=fz_close \
 	  -c -o $@ $<
 
 fuzz_tar: fuzz_tar.c tar_pure.o
@@ -39,7 +39,7 @@ fuzz_tar: fuzz_tar.c tar_pure.o
 # repo.c and dhcp/main.c are #included by their harnesses (for the statics), so
 # they MUST be listed as prerequisites — otherwise make reuses a binary built
 # from stale source and a re-run silently proves nothing.
-fuzz_repo: fuzz_repo.c trusted_key.h $(HERALD)/repo.c $(HERALD)/repo.h
+fuzz_repo: fuzz_repo.c trusted_key.h $(HERALD)/repo.c $(HERALD)/repo.h $(HERALD)/dirs.h
 	$(CC) $(CFLAGS) -I. -I$(HERALD) -o $@ fuzz_repo.c
 
 trusted_key.h:

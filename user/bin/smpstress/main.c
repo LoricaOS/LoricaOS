@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <string.h>
+#include "../../lib/boot_cmdline.h"
 
 #define BURST  16
 #define ROUNDS 30
@@ -41,33 +42,14 @@ con_num(int n)
     con(&b[i + 1]);
 }
 
-/* Only run under the smp_sched diagnostic boot — inert everywhere else, so
- * the service can ship in every rootfs without firing in production. */
-static int
-smp_sched_on_cmdline(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0)
-        return 0;
-    char buf[512];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0)
-        return 0;
-    buf[n] = 0;
-    /* Separate token from smp_sched so the diagnostic SMP boot can run the
-     * fix WITHOUT the aggressive amplifier (validate the real-boot bug), and
-     * turn the amplifier on independently. */
-    return strstr(buf, "smp_stress") != 0;
-}
-
 int
 main(void)
 {
     static const char *child = "/bin/true";
     char *const argv[] = { (char *)child, 0 };
 
-    if (!smp_sched_on_cmdline())
+    /* smp_sched alone must not start this stress test. */
+    if (!boot_has_token("smp_stress"))
         return 0;
 
     int c = open("/dev/console", O_WRONLY);

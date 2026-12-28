@@ -13,15 +13,32 @@ int main() {
     std::vector<std::string> v;
     for (int i = 0; i < 5; i++) v.push_back("item" + std::to_string(i));
     std::string joined;
-    for (auto& s : v) joined += s + " ";
+    for (const auto& s : v) {
+        if (!joined.empty()) joined += " ";
+        joined += s;
+    }
     std::cout << "vec: " << joined << "\n";
 
     std::unique_ptr<Shape> sh = std::make_unique<Circle>();
-    std::cout << "poly: " << sh->name() << "\n";
+    const auto name = sh->name();
+    std::cout << "poly: " << name << "\n";
 
-    try { risky(-1); } catch (const std::exception& e) { std::cout << "caught: " << e.what() << "\n"; }
-    std::cout << "doubled: " << risky(21) << "\n";
+    std::string caught;
+    try {
+        risky(-1);
+    } catch (const std::exception& e) {
+        caught = e.what();
+        std::cout << "caught: " << caught << "\n";
+    }
+    const int doubled = risky(21);
+    std::cout << "doubled: " << doubled << std::endl;
 
-    std::cout << "CPPTEST_OK\n";
-    return 0;
+    if (joined != "item0 item1 item2 item3 item4" || name != "circle" ||
+        !dynamic_cast<Circle*>(sh.get()) || caught != "negative" ||
+        doubled != 42 || !std::cout) {
+        std::cerr << "CPPTEST_FAIL\n";
+        return 1;
+    }
+    std::cout << "CPPTEST_OK" << std::endl;
+    return std::cout ? 0 : 1;
 }

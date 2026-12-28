@@ -44,8 +44,7 @@ hist_init(int privileged)
         if (line[0] == '\0')
             continue;
 
-        strncpy(s_entries[s_head], line, LINE_SIZE - 1);
-        s_entries[s_head][LINE_SIZE - 1] = '\0';
+        memcpy(s_entries[s_head], line, len + 1);
         s_head = (s_head + 1) % HIST_SIZE;
         if (s_count < HIST_SIZE)
             s_count++;

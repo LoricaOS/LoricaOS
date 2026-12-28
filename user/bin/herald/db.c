@@ -6,43 +6,24 @@
  * db_put / db_remove rewrite the whole file atomically: write the new
  * contents to HERALD_DB_PATH ".tmp", then rename() it over HERALD_DB_PATH.
  */
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 
 #include "db.h"
+#include "dirs.h"
 
-#define HERALD_DB_CAP  256
 static char db_path[512] = HERALD_DB_PATH;
 
-void db_set_path(const char *path)
+int db_set_path(const char *path)
 {
-    snprintf(db_path, sizeof(db_path), "%s", path ? path : HERALD_DB_PATH);
-}
-
-/* Create `path` and all missing parent directories (mkdir -p). Errors other
- * than EEXIST are ignored here; the caller's subsequent fopen surfaces a real
- * failure. Needed because HERALD_DB_DIR is several levels deep (/etc/aegis/...)
- * and the parents may not exist on a fresh root. */
-static void
-mkdir_p(const char *path)
-{
-    char tmp[256];
-    size_t i;
-
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-    for (i = 1; tmp[i] != '\0'; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            mkdir(tmp, 0755);
-            tmp[i] = '/';
-        }
-    }
-    mkdir(tmp, 0755);
+    if (!path) path = HERALD_DB_PATH;
+    if (strlen(path) >= sizeof(db_path)) { errno = ENAMETOOLONG; return -1; }
+    strcpy(db_path, path);
+    return 0;
 }
 
 /* Parse one TAB-separated line into *e. Returns 0 on success, -1 if the line
@@ -86,14 +67,31 @@ parse_line(const char *line, herald_db_entry_t *e)
     return 0;
 }
 
-/* Load all entries into out[] (capacity max). Missing file => 0 entries.
- * Returns count (>=0) or negative on error. Single internal loader used by
- * every public function to avoid duplication. */
+/* The number of installed packages is independent of the transaction size.
+ * Keep snapshots off the small user stack and grow them as needed. */
 static int
-db_load(herald_db_entry_t *out, int max)
+append(herald_db_t *db, const herald_db_entry_t *entry)
 {
-    if (!out || max <= 0)
+    if (db->count == db->capacity) {
+        if (db->capacity > SIZE_MAX / sizeof(*db->entries) / 2)
+            return -1;
+        size_t capacity = db->capacity ? db->capacity * 2 : 32;
+        herald_db_entry_t *entries = realloc(db->entries, capacity * sizeof(*entries));
+        if (!entries)
+            return -1;
+        db->entries = entries;
+        db->capacity = capacity;
+    }
+    db->entries[db->count++] = *entry;
+    return 0;
+}
+
+int
+db_read(herald_db_t *db)
+{
+    if (!db)
         return -1;
+    *db = (herald_db_t){0};
 
     FILE *f = fopen(db_path, "r");
     if (!f) {
@@ -102,9 +100,9 @@ db_load(herald_db_entry_t *out, int max)
         return -1;
     }
 
-    int n = 0;
     char line[512];
-    while (n < max && fgets(line, sizeof(line), f)) {
+    int failed = 0;
+    while (fgets(line, sizeof(line), f)) {
         char *nl = strchr(line, '\n');
         if (nl)
             *nl = '\0';
@@ -121,60 +119,65 @@ db_load(herald_db_entry_t *out, int max)
         if (cr)
             *cr = '\0';
 
-        if (parse_line(line, &out[n]) == 0)
-            n++;
-        /* malformed/blank lines are skipped */
+        herald_db_entry_t entry = {0};
+        if (parse_line(line, &entry) != 0)
+            continue;   /* malformed/blank lines are skipped */
+        if (append(db, &entry) != 0) {
+            failed = 1;
+            break;
+        }
     }
 
-    fclose(f);
-    return n;
+    /* Never return a partial database to a caller that may rewrite it. */
+    if (ferror(f))
+        failed = 1;
+    if (fclose(f) != 0 || failed) {
+        free(db->entries);
+        *db = (herald_db_t){0};
+        return -1;
+    }
+    return 0;
 }
 
-int
-db_read(herald_db_entry_t *out, int max)
+static herald_db_entry_t *
+find_entry(const herald_db_t *db, const char *id)
 {
-    return db_load(out, max);
+    for (size_t i = 0; i < db->count; i++) {
+        if (strcmp(db->entries[i].id, id) == 0)
+            return &db->entries[i];
+    }
+    return NULL;
 }
 
 int
 db_find(const char *id, herald_db_entry_t *out)
 {
-    if (!id || !out)
+    herald_db_t db;
+    if (!id || !out || db_read(&db) < 0)
         return -1;
 
-    static herald_db_entry_t entries[HERALD_DB_CAP];
-    int n = db_load(entries, HERALD_DB_CAP);
-    if (n < 0)
-        return -1;
-
-    for (int i = 0; i < n; i++) {
-        if (strcmp(entries[i].id, id) == 0) {
-            *out = entries[i];
-            return 1;
-        }
-    }
-    return 0;
+    herald_db_entry_t *entry = find_entry(&db, id);
+    int found = entry != NULL;
+    if (found)
+        *out = *entry;
+    free(db.entries);
+    return found;
 }
 
-/* Write the entry array to HERALD_DB_TMP, then atomically rename over the
- * real db path. Creates HERALD_DB_DIR first. Returns 0 / negative. */
+/* Write beside the selected database, then atomically replace it. */
 static int
-db_write_all(const herald_db_entry_t *entries, int n)
+db_write_all(const herald_db_entry_t *entries, size_t n)
 {
-    char dir[512], tmp[516], *slash;
-    /* Ensure the directory (and any missing parents) exists. */
-    snprintf(dir, sizeof(dir), "%s", db_path);
-    slash = strrchr(dir, '/');
-    if (!slash || snprintf(tmp, sizeof(tmp), "%s.tmp", db_path) >= (int)sizeof(tmp))
+    char tmp[sizeof(db_path) + 4];
+    if (!strchr(db_path, '/') || mkdir_parents(db_path) != 0)
         return -1;
-    *slash = '\0';
-    mkdir_p(dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", db_path);
 
     FILE *f = fopen(tmp, "w");
     if (!f)
         return -1;
 
-    for (int i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         if (fprintf(f, "%s\t%s\t%s\t%s\n",
                     entries[i].id, entries[i].version,
                     entries[i].exec, entries[i].sha256) < 0) {
@@ -205,61 +208,41 @@ db_write_all(const herald_db_entry_t *entries, int n)
 int
 db_put(const herald_db_entry_t *e)
 {
-    if (!e || !e->id[0])
+    herald_db_t db;
+    if (!e || !e->id[0] || db_read(&db) < 0)
         return -1;
 
-    static herald_db_entry_t entries[HERALD_DB_CAP];
-    int n = db_load(entries, HERALD_DB_CAP);
-    if (n < 0)
+    herald_db_entry_t *entry = find_entry(&db, e->id);
+    if (entry)
+        *entry = *e;
+    else if (append(&db, e) != 0) {
+        free(db.entries);
         return -1;
-
-    /* Replace if id already present. */
-    int found = 0;
-    for (int i = 0; i < n; i++) {
-        if (strcmp(entries[i].id, e->id) == 0) {
-            entries[i] = *e;
-            found = 1;
-            break;
-        }
     }
 
-    if (!found) {
-        if (n >= HERALD_DB_CAP)
-            return -1;             /* table full */
-        entries[n++] = *e;
-    }
-
-    return db_write_all(entries, n);
+    int rc = db_write_all(db.entries, db.count);
+    free(db.entries);
+    return rc;
 }
 
 int
 db_remove(const char *id)
 {
-    if (!id || !id[0])
-        return -1;
-
-    static herald_db_entry_t entries[HERALD_DB_CAP];
-    int n = db_load(entries, HERALD_DB_CAP);
-    if (n < 0)
+    herald_db_t db;
+    if (!id || !id[0] || db_read(&db) < 0)
         return -1;
 
     /* Compact out the matching id. */
-    int out = 0;
-    int removed = 0;
-    for (int i = 0; i < n; i++) {
-        if (strcmp(entries[i].id, id) == 0) {
-            removed = 1;
+    size_t out = 0;
+    for (size_t i = 0; i < db.count; i++) {
+        if (strcmp(db.entries[i].id, id) == 0)
             continue;
-        }
         if (out != i)
-            entries[out] = entries[i];
+            db.entries[out] = db.entries[i];
         out++;
     }
 
-    if (!removed)
-        return 1;                  /* id not present */
-
-    if (db_write_all(entries, out) < 0)
-        return -1;
-    return 0;
+    int rc = out == db.count ? 1 : db_write_all(db.entries, out);
+    free(db.entries);
+    return rc;
 }

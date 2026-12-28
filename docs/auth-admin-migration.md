@@ -94,12 +94,11 @@ installer/disk/crypto implementation.
 
 ### Factory granting-anchor invariant
 
-The common `tools/build-rootfs.sh` creates real `/bin`, `/sbin`, and `/apps`
-directories for **both server and desktop**, even when no profile payload
-uses a directory. It rejects file/symlink skeleton entries at those anchors,
-creates the directories before copying payloads, and checks the final ext2
-inodes are directories before publishing the image. An empty `/apps` adds no
-GUI payload to server.
+The server base provides real `/bin`, `/sbin`, and `/apps` directories before
+any payload is copied. The desktop inherits them from that base. Both
+builders use `tools/rootfs-common.sh` to reject files and symlinks at those
+paths and to check the final ext2 inodes before publishing an image. An empty
+`/apps` adds no GUI payload to the server.
 
 This is security-significant: ext2 records builtin protected-root inodes at
 mount. If `/apps` were absent then, a baseline uid-0 process with owner-write
@@ -179,7 +178,7 @@ side.
 Done:
 
 - All host suites in this document, plus `user/tests/factory-anchors/run.py`,
-  `make -C user/bin/stsh host-test` (24 tests), and `tools/test-local-kernel.sh`.
+  `make -C user/bin/stsh host-test`, and `tools/test-local-kernel.sh`.
 - Patched musl 1.2.5, Vigil and vforkstress built with a real Linux musl
   toolchain; server ISO assembled from a checksum-verified, explicitly
   selected unpublished kernel.
@@ -191,8 +190,14 @@ Done:
   That kernel bug is fixed and covered by a deterministic regression; it is not
   a migration regression.
 
-Still required: a full interactive guest run of the rebuilt image — logins as
-primary and nonzero users, redirections/heredocs/subshells/`command`, spawn
-failure reporting, admin credential failure then success, account creation and
-home ownership, and the baseline-user `/apps` planting denial.
-`tools/migration-servertest.py` exercises this set over the serial console.
+The interactive guest run now passes on Aegis 1.6.0 and 2.0.0-alpha.2. Run
+`make migration-test` to repeat it. This builds a separate server ISO with
+`vfork_stress` enabled. Vigil runs the spawn test once at boot. The serial
+harness waits for the complete result, logs in with the public live credentials,
+checks the protected `/apps` directory and exercises shell redirections,
+pipelines, heredocs, command substitution, subshells and `command`.
+
+It then checks a rejected admin password and a successful authorization, creates
+a nonzero user, logs in as that user, writes and reads a file in their home
+directory and provisions another account with explicit authorization. The guest
+uses a RAM filesystem with no network or host disks attached.

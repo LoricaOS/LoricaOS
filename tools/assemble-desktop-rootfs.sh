@@ -1,105 +1,76 @@
 #!/usr/bin/env bash
-# assemble-desktop-rootfs.sh — build the desktop rootfs by ASSEMBLING fetched
-# component packages, not by compiling graphical source.
-#
-#   desktop rootfs = server base
-#                  + the fetched component overlay (build/desktop-overlay/)
-#                  + the in-tree gui-installer (the live-only installer, not peeled)
-#                  + a pre-seeded herald db (build/desktop-overlay.db)
-#
-# The overlay comes from tools/fetch-components.sh (the per-component repos'
-# released .hpkgs). The kernel zero-extends the ramdisk to the ext2 superblock's
-# block count, so we grow the fs to a fixed logical size and let trailing zeros
-# be truncated for the ISO.
-set -eu
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+# Layer the verified component packages, local installer and Herald database
+# onto a copy of the server base. The package overlay remains read-only.
+set -euo pipefail
+cd "$(dirname "$0")/.."
 
 OUT="${1:?usage: assemble-desktop-rootfs.sh <out.img>}"
+PROFILE=desktop
 SERVER=build/rootfs-server.img
 OVERLAY=build/desktop-overlay
 DB=build/desktop-overlay.db
 GUI_ELF=user/bin/gui-installer/gui-installer.elf
 GUI_INI=rootfs-desktop/apps/gui-installer/app.ini
 GUI_CAPS=rootfs-desktop/etc/aegis/caps.d/gui-installer
-DEBUGFS="${DEBUGFS:-debugfs}"
-STRIP="${STRIP_TOOL:-$(command -v x86_64-linux-gnu-strip || command -v strip || true)}"
-FS_KIB=49152   # 48 MiB logical fs (kernel zero-extends to this in RAM)
+source tools/rootfs-common.sh
+ext2_build_options desktop
 
-[ -f "$SERVER" ]  || { echo "assemble: need $SERVER (build the server rootfs first)" >&2; exit 1; }
-[ -d "$OVERLAY" ] || { echo "assemble: need $OVERLAY (run fetch-components.sh first)" >&2; exit 1; }
-[ -f "$GUI_ELF" ] || { echo "assemble: need $GUI_ELF (build gui-installer first)" >&2; exit 1; }
+check_anchor_sources rootfs-desktop "$OVERLAY"
+for file in "$SERVER" "$OVERLAY/bin/lumen" "$OVERLAY/bin/bastion" "$DB" "$GUI_ELF" "$GUI_INI" "$GUI_CAPS"; do
+    if [[ ! -f "$file" || ! -s "$file" || -L "$file" ]]; then
+        echo "[assemble] expected a non-empty regular file at $file. Run 'make rootfs' to prepare the desktop." >&2
+        exit 1
+    fi
+done
+if ! grep -q $'^desktop\t' "$DB" || ! grep -q $'^loricaos-release\t' "$DB"; then
+    echo "[assemble] incomplete $DB. Run 'make rootfs' to refresh the desktop metadata." >&2
+    exit 1
+fi
+if [[ "$OUT" -ef "$SERVER" ]]; then
+    echo "[assemble] desktop output must differ from $SERVER" >&2
+    exit 1
+fi
 
-# Server base, grown so there's room for the graphical overlay.
-cp "$SERVER" "$OUT"
-truncate -s "${FS_KIB}K" "$OUT"
-e2fsck -fy "$OUT" >/dev/null 2>&1 || true
-resize2fs "$OUT" "${FS_KIB}K" >/dev/null 2>&1 || { echo "assemble: resize2fs failed" >&2; exit 1; }
+begin_image
+cp "$SERVER" "$ROOTFS_IMG"
+truncate -s 48M "$ROOTFS_IMG"
+e2fsck -fy "$ROOTFS_IMG" >/dev/null || [[ $? == 1 ]]  # 1 = errors corrected
+resize2fs "$ROOTFS_IMG" 48M >/dev/null
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    # e2fsck records wall time even with a fixed build epoch.
+    printf 'set_super_value lastcheck @%s\nset_super_value uuid %s\n' \
+        "$SOURCE_DATE_EPOCH" "$EXT2_UUID" >> "$COMMANDS"
+fi
 
-declare -A MKDIRD
-ensure_dir() {
-    local d="$1"
-    [ -n "${MKDIRD[$d]:-}" ] && return
-    local p; p="$(dirname "$d")"
-    if [ "$p" != "/" ] && [ "$p" != "." ]; then ensure_dir "$p"; fi
-    $DEBUGFS -w -R "mkdir $d" "$OUT" >/dev/null 2>&1 || true
-    MKDIRD["$d"]=1
-}
-write_file() {   # <src> <dest-abs> <octal-mode>
-    local src="$1" dest="$2" mode="$3"
-    ensure_dir "$(dirname "$dest")"
-    $DEBUGFS -w -R "rm $dest" "$OUT" >/dev/null 2>&1 || true
-    $DEBUGFS -w -R "write $src $dest" "$OUT" >/dev/null 2>&1
-    $DEBUGFS -w -R "set_inode_field $dest mode $mode" "$OUT" >/dev/null 2>&1
-}
-
-# 1. The fetched component overlay. Executables (under /bin, and the app binary
-#    in each /apps/<id>/ bundle — anything not *.ini) get the exec bit.
-n=0
-while IFS= read -r f; do
-    rel="${f#"$OVERLAY"/}"; dest="/$rel"; mode=0100644
+# Stage the replacement fonts and legacy aliases separately. Skip only the
+# corresponding package files, leaving any additional packaged fonts intact.
+bash tools/stage-desktop-fonts.sh "$STAGE_DIR/fonts"
+find "$OVERLAY" -type f -print0 | LC_ALL=C sort -z > "$STAGE_DIR/overlay"
+while IFS= read -r -d '' file; do
+    dest="${file#"$OVERLAY"}"
+    mode=0100644
     case "$dest" in
-        /bin/*)  mode=0100755 ;;
+        /usr/share/fonts/*) [[ -f "$STAGE_DIR/fonts/${dest#/usr/share/fonts/}" ]] && continue ;;
+        /bin/*) mode=0100755 ;;
         /apps/*) [[ "$dest" != *.ini ]] && mode=0100755 ;;
     esac
-    write_file "$f" "$dest" "$mode"
-    n=$((n+1))
-done < <(find "$OVERLAY" -type f)
-echo "[assemble] wrote $n overlay files"
+    write_file "$file" "$dest" "$mode"
+done < "$STAGE_DIR/overlay"
+for font in "$STAGE_DIR"/fonts/*.ttf; do
+    write_file "$font" "/usr/share/fonts/${font##*/}" 0100644
+done
 
-# 2. gui-installer (built in-tree; the live-only installer, not a herald package).
-tmpelf="$(mktemp)"
+# The live-only installer is built in-tree, outside the Herald packages.
+tmpelf="$STAGE_DIR/gui-installer"
 "$STRIP" -o "$tmpelf" "$GUI_ELF" 2>/dev/null || cp "$GUI_ELF" "$tmpelf"
 write_file "$tmpelf" "/apps/gui-installer/gui-installer" 0100755
-rm -f "$tmpelf"
-[ -f "$GUI_INI" ]  && write_file "$GUI_INI"  "/apps/gui-installer/app.ini"        0100644
-[ -f "$GUI_CAPS" ] && write_file "$GUI_CAPS" "/etc/aegis/caps.d/gui-installer"     0100644
+write_file "$GUI_INI" "/apps/gui-installer/app.ini" 0100644
+write_file "$GUI_CAPS" "/etc/aegis/caps.d/gui-installer" 0100644
+write_file "$DB" "/etc/aegis/herald/db" 0100644
 
-# 3. Pre-seed the herald db (components + the desktop meta).
-if [ -f "$DB" ]; then
-    ensure_dir "/etc/aegis/herald"
-    write_file "$DB" "/etc/aegis/herald/db" 0100644
-    echo "[assemble] seeded herald db ($(grep -c . "$DB") packages)"
+# Make sets AUTOLOGIN=live for the live ISO. The installer removes it before copying.
+if [[ -n "${AUTOLOGIN:-}" ]]; then
+    printf '%s\n' "$AUTOLOGIN" > "$STAGE_DIR/autologin"
+    write_file "$STAGE_DIR/autologin" "/etc/aegis/autologin" 0100644
 fi
-
-# 4. Developer autologin — opt-in via the AUTOLOGIN env var, NEVER set for
-#    production builds. Injects /etc/aegis/autologin=<user> so bastion skips the
-#    greeter and auto-logs-in that user (the same production file Settings →
-#    Users writes). A real install STRIPS this on the first installed boot
-#    (vigil's remove_installers_if_installed), so installed systems always force
-#    the greeter. Used by `make desktop-dev-iso` for boot profiling.
-if [ -n "${AUTOLOGIN:-}" ]; then
-    altmp="$(mktemp)"; printf '%s\n' "$AUTOLOGIN" > "$altmp"
-    ensure_dir "/etc/aegis"
-    write_file "$altmp" "/etc/aegis/autologin" 0100644
-    rm -f "$altmp"
-    echo "[assemble] DEV autologin=$AUTOLOGIN -> /etc/aegis/autologin (stripped on install)"
-fi
-
-# Truncate trailing zero blocks (kernel re-expands from the superblock).
-python3 - "$OUT" <<'PYEOF'
-import os, sys
-p = sys.argv[1]; d = open(p,'rb').read(); i = len(d)
-while i > 0 and d[i-1] == 0: i -= 1
-os.truncate(p, max(4096, ((i+4095)//4096)*4096))
-PYEOF
-echo "[assemble] desktop rootfs -> $OUT"
+finish_image

@@ -156,18 +156,6 @@ auth_set_identity(int uid, int gid)
     return syscall(105, (long)uid) == 0 ? 0 : -1;
 }
 
-void
-auth_grant_shell_caps(void)
-{
-    /* No-op. Pre-46c this issued sys_cap_grant_exec (syscall 361) to
-     * pre-register shell capabilities; the Phase 46c cap-policy redesign
-     * removed that syscall (it now returns ENOSYS) and moved capability
-     * declaration into /etc/aegis/caps.d/<binary>, read by the kernel at
-     * execve time. The four syscalls here were dead ENOSYS round-trips on
-     * every login/unlock. The symbol is kept so existing callers in
-     * libauth / libcitadel need not change in lockstep. */
-}
-
 int
 auth_elevate_session(int uid, int gid)
 {

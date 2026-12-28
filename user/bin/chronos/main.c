@@ -8,6 +8,8 @@
  * once the network (DHCP) is up. */
 
 #include <stdio.h>
+#include <errno.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -19,29 +21,84 @@
 
 #define NTP_PORT       123
 #define NTP_EPOCH_DIFF 2208988800UL
+#define SYNC_INTERVAL  3600
+#define RETRY_INTERVAL 60
 /* time.google.com primary */
 #define NTP_SERVER     "216.239.35.0"
 
-static uint32_t ntohl_manual(uint32_t n)
+/* Read up to len bytes, including short reads, and close the descriptor.
+ * A partial result followed by an I/O error is not usable. */
+static ssize_t read_and_close(int fd, unsigned char *buf, size_t len)
 {
-    return ((n & 0xFF) << 24) | ((n & 0xFF00) << 8) |
-           ((n >> 8) & 0xFF00) | ((n >> 24) & 0xFF);
+    size_t used = 0;
+    while (used < len) {
+        ssize_t n = read(fd, buf + used, len - used);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            close(fd);
+            errno = err;
+            return -1;
+        }
+        used += (size_t)n;
+    }
+    return close(fd) < 0 ? -1 : (ssize_t)used;
 }
 
-/* "Set Automatically" toggle: /etc/aegis/ntp = "off" disables time sync.
- * Missing file or any other content = enabled (the default). Written by
- * Settings via sys_set_ntp (admin-gated). */
+/* Settings writes "on\n" or "off\n" via sys_set_ntp. Only an absent
+ * setting enables the default. Retry unreadable or malformed settings. */
 static int ntp_enabled(void)
 {
     int fd = open("/etc/aegis/ntp", O_RDONLY);
-    if (fd < 0)
-        return 1;                 /* no file → enabled by default */
-    char buf[8] = {0};
-    int n = (int)read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n >= 3 && buf[0] == 'o' && buf[1] == 'f' && buf[2] == 'f')
+    if (fd < 0) {
+        if (errno == ENOENT) return 1;
+        perror("chronos: open /etc/aegis/ntp");
         return 0;
-    return 1;
+    }
+    unsigned char buf[5];  /* one byte beyond the longest valid setting */
+    ssize_t n = read_and_close(fd, buf, sizeof buf);
+    if (n < 0) {
+        perror("chronos: read /etc/aegis/ntp");
+        return 0;
+    }
+    if (n && buf[n - 1] == '\n') n--;
+    if (n == 2 && !memcmp(buf, "on", 2)) return 1;
+    if (n == 3 && !memcmp(buf, "off", 3)) return 0;
+    fprintf(stderr, "chronos: invalid /etc/aegis/ntp setting\n");
+    return 0;
+}
+
+/* Relative sleeps follow elapsed time across wall-clock changes. Resume
+ * the unslept fraction if a signal interrupts startup, retry or resync. */
+static void wait_for(time_t seconds, long nanoseconds)
+{
+    struct timespec delay = { seconds, nanoseconds };
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+}
+
+/* Anchor each successful poll to the previous monotonic deadline. Neither
+ * the time spent on the exchange nor late wakeups should accumulate. */
+static void wait_for_poll(struct timespec *next, time_t delay)
+{
+    struct timespec now;
+    if (delay == SYNC_INTERVAL && next->tv_nsec >= 0 &&
+        clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        next->tv_sec += delay;
+        time_t sec = next->tv_sec - now.tv_sec;
+        long nsec = next->tv_nsec - now.tv_nsec;
+        if (nsec < 0) { sec--; nsec += 1000000000; }
+        /* A very late wake must not cause two polls in quick succession. */
+        if (sec >= RETRY_INTERVAL) {
+            wait_for(sec, nsec);
+            return;
+        }
+    }
+
+    /* First poll is immediate. Keep the full retry backoff and restart
+     * the schedule after a missed deadline or an unavailable clock. */
+    if (delay) wait_for(delay, 0);
+    if (clock_gettime(CLOCK_MONOTONIC, next) < 0) next->tv_nsec = -1;
 }
 
 int main(void)
@@ -53,20 +110,19 @@ int main(void)
      * spurious "chronos: sendto failed" during boot. Bounded to ~30s so a box
      * that never gets a lease still falls through to the normal 60s retry loop. */
     for (int i = 0; i < 300 && access("/etc/resolv.conf", F_OK) != 0; i++) {
-        struct timespec w = { 0, 100 * 1000 * 1000 };  /* 100 ms */
-        nanosleep(&w, NULL);
+        wait_for(0, 100 * 1000 * 1000);  /* 100 ms */
     }
 
+    struct timespec next = { .tv_nsec = -1 };
+    time_t delay = 0;
     for (;;) {
-        if (!ntp_enabled()) {
-            sleep(60);            /* automatic time sync disabled */
-            continue;
-        }
+        wait_for_poll(&next, delay);
+        delay = RETRY_INTERVAL;
+        if (!ntp_enabled()) continue;
 
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
         if (fd < 0) {
             fprintf(stderr, "chronos: socket failed\n");
-            sleep(60);
             continue;
         }
         struct timeval timeout = { 10, 0 };
@@ -74,7 +130,6 @@ int main(void)
                        &timeout, sizeof(timeout)) < 0) {
             fprintf(stderr, "chronos: receive timeout setup failed\n");
             close(fd);
-            sleep(60);
             continue;
         }
 
@@ -95,18 +150,11 @@ int main(void)
         unsigned char nonce[8];
         memset(pkt, 0, sizeof(pkt));
         pkt[0] = 0x23;  /* VN=4, Mode=3 */
-        {
-            int rfd = open("/dev/urandom", O_RDONLY);
-            if (rfd < 0 || read(rfd, nonce, sizeof(nonce)) != (ssize_t)sizeof(nonce)) {
-                /* Fall back to a monotonic+pid nonce rather than a predictable
-                 * all-zero one. */
-                struct timespec mono;
-                clock_gettime(CLOCK_MONOTONIC, &mono);
-                uint64_t m = (uint64_t)mono.tv_nsec ^ ((uint64_t)mono.tv_sec << 20)
-                             ^ ((uint64_t)getpid() << 40);
-                memcpy(nonce, &m, sizeof(nonce));
-            }
-            if (rfd >= 0) close(rfd);
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd < 0 || read_and_close(rfd, nonce, sizeof nonce) != sizeof nonce) {
+            fprintf(stderr, "chronos: cannot read NTP nonce from /dev/urandom\n");
+            close(fd);
+            continue;
         }
         memcpy(&pkt[40], nonce, sizeof(nonce));
 
@@ -114,64 +162,65 @@ int main(void)
                    (struct sockaddr *)&srv, sizeof(srv)) != 48) {
             fprintf(stderr, "chronos: sendto failed\n");
             close(fd);
-            sleep(60);
             continue;
         }
 
         /* Read response, capturing the sender so we can reject datagrams that
          * did not come from the server we queried. */
         memset(pkt, 0, sizeof(pkt));
-        struct sockaddr_in from;
+        struct sockaddr_in from = {0};
         socklen_t fromlen = sizeof(from);
         int n = (int)recvfrom(fd, pkt, 48, 0,
                               (struct sockaddr *)&from, &fromlen);
+        if (n < 0) perror("chronos: recvfrom");
         close(fd);
 
         if (n < 48) {
-            fprintf(stderr, "chronos: short NTP response (%d bytes)\n", n);
-            sleep(60);
+            if (n >= 0) fprintf(stderr, "chronos: short NTP response (%d bytes)\n", n);
             continue;
         }
 
         /* Source must be the NTP server:123 we queried. */
-        if (from.sin_addr.s_addr != srv.sin_addr.s_addr ||
+        if (fromlen != sizeof from || from.sin_family != AF_INET ||
+            from.sin_addr.s_addr != srv.sin_addr.s_addr ||
             from.sin_port != srv.sin_port) {
             fprintf(stderr, "chronos: NTP response from unexpected source\n");
-            sleep(60);
             continue;
         }
 
-        /* Must be a server reply (Mode=4) and not an unsynchronized alarm
-         * (LI=3), and the ORIGINATE field must echo our nonce. */
+        /* Only synchronized v3/v4 server replies can supply the time.
+         * Stratum 0 is a denial (Kiss-o'-Death), 16+ is unsynchronized. */
+        unsigned version = (pkt[0] >> 3) & 7;
         if ((pkt[0] & 0x07) != 4 || (pkt[0] >> 6) == 3 ||
+            (version != 3 && version != 4) || !pkt[1] || pkt[1] >= 16 ||
             memcmp(&pkt[24], nonce, sizeof(nonce)) != 0) {
             fprintf(stderr, "chronos: NTP response failed validation\n");
-            sleep(60);
             continue;
         }
 
-        /* Extract transmit timestamp (bytes 40-43 = seconds since 1900) */
-        uint32_t ntp_sec;
+        /* Transmit time is seconds since 1900 plus a binary fraction. */
+        uint32_t ntp_sec, ntp_frac;
         memcpy(&ntp_sec, &pkt[40], 4);
-        ntp_sec = ntohl_manual(ntp_sec);
+        memcpy(&ntp_frac, &pkt[44], 4);
+        ntp_sec = ntohl(ntp_sec);
 
-        /* Sanity-bound: reject a timestamp before the NTP epoch base or after a
-         * far-future ceiling (~year 2100) so a validated-but-absurd reply can't
-         * jump the clock wildly. 6.1e9 s past 1970 ≈ 2163. */
-        if (ntp_sec < NTP_EPOCH_DIFF ||
-            (uint64_t)ntp_sec - NTP_EPOCH_DIFF > 6100000000ULL) {
+        /* This client only handles NTP era 0 (through February 2036). */
+        if (ntp_sec < NTP_EPOCH_DIFF) {
             fprintf(stderr, "chronos: invalid NTP timestamp\n");
-            sleep(60);
             continue;
         }
 
         uint64_t unix_sec = (uint64_t)ntp_sec - NTP_EPOCH_DIFF;
 
-        /* Set system clock */
+        /* Settings may have turned sync off while we waited for the reply. */
+        if (!ntp_enabled()) continue;
         struct timespec ts;
         ts.tv_sec = (time_t)unix_sec;
-        ts.tv_nsec = 0;
-        clock_settime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec = (long)(((uint64_t)ntohl(ntp_frac) * 1000000000) >> 32);
+        if (clock_settime(CLOCK_REALTIME, &ts) < 0) {
+            perror("chronos: clock_settime");
+            continue;
+        }
 
         /* Format time for display */
         {
@@ -189,7 +238,7 @@ int main(void)
         }
 
         /* Re-sync in 1 hour */
-        sleep(3600);
+        delay = SYNC_INTERVAL;
     }
 
     return 0;

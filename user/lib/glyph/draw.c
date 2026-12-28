@@ -6,6 +6,7 @@
 #include "draw.h"
 #include "font.h"
 #include "terminus20.h"
+#include "text_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,13 +15,21 @@
 /* UI font size used by Glyph widgets */
 #define UI_FONT_SIZE 14
 
+static int bitmap_text_width(const char *text)
+{
+    int len = 0;
+    while (*text) {
+        next_text_char(&text);
+        len++;
+    }
+    return len * FONT_W;
+}
+
 int glyph_text_width(const char *text)
 {
     if (g_font_ui)
         return font_text_width(g_font_ui, UI_FONT_SIZE, text);
-    int len = 0;
-    while (text[len]) len++;
-    return len * FONT_W;
+    return bitmap_text_width(text);
 }
 
 int glyph_text_height(void)
@@ -103,42 +112,45 @@ void draw_gradient_v(surface_t *s, int x, int y, int w, int h,
     }
 }
 
-void draw_char(surface_t *s, int x, int y, char ch, uint32_t fg, uint32_t bg)
+static void draw_bitmap_char(surface_t *s, int x, int y, int ch,
+                             uint32_t fg, uint32_t bg, int transparent)
 {
-    const uint8_t *glyph = &font_terminus[(unsigned char)ch * FONT_H * 2];
+    /* Match the hyphen and period rows of the 10x20 fallback font. */
+    static const uint8_t dash[FONT_H * 2] = { [2 * 9] = 0xff, [2 * 9 + 1] = 0xc0 };
+    static const uint8_t dots[FONT_H * 2] = { [2 * 14] = 0x49, [2 * 15] = 0x49 };
+    const uint8_t *glyph = ch == 0x2014 ? dash : ch == 0x2026 ? dots :
+                           &font_terminus[ch * FONT_H * 2];
     int row, col;
     for (row = 0; row < FONT_H; row++) {
         uint16_t bits = ((uint16_t)glyph[row * 2] << 8) | glyph[row * 2 + 1];
         for (col = 0; col < FONT_W; col++) {
-            uint32_t c = (bits & (0x8000 >> col)) ? fg : bg;
-            draw_px(s, x + col, y + row, c);
+            if (bits & (0x8000 >> col))
+                draw_px(s, x + col, y + row, fg);
+            else if (!transparent)
+                draw_px(s, x + col, y + row, bg);
         }
     }
+}
+
+void draw_char(surface_t *s, int x, int y, char ch, uint32_t fg, uint32_t bg)
+{
+    draw_bitmap_char(s, x, y, (unsigned char)ch, fg, bg, 0);
 }
 
 void draw_text(surface_t *s, int x, int y, const char *str,
                uint32_t fg, uint32_t bg)
 {
     while (*str) {
-        draw_char(s, x, y, *str, fg, bg);
+        draw_bitmap_char(s, x, y, next_text_char(&str), fg, bg, 0);
         x += FONT_W;
-        str++;
     }
 }
 
 void draw_text_t(surface_t *s, int x, int y, const char *str, uint32_t fg)
 {
     while (*str) {
-        const uint8_t *glyph = &font_terminus[(unsigned char)*str * FONT_H * 2];
-        int row, col;
-        for (row = 0; row < FONT_H; row++) {
-            uint16_t bits = ((uint16_t)glyph[row * 2] << 8) | glyph[row * 2 + 1];
-            for (col = 0; col < FONT_W; col++)
-                if (bits & (0x8000 >> col))
-                    draw_px(s, x + col, y + row, fg);
-        }
+        draw_bitmap_char(s, x, y, next_text_char(&str), fg, 0, 1);
         x += FONT_W;
-        str++;
     }
 }
 
@@ -373,9 +385,6 @@ void draw_blit_scaled(surface_t *dst, int dx, int dy, int dw, int dh,
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
         return;
 
-    /* Fixed-point 16.16 stepping — eliminates per-pixel division in inner loop */
-    int x_step = (sw << 16) / dw;
-
     /* Clamp destination to surface bounds for row-level skip */
     int y0 = 0, y1 = dh;
     if (dy < 0) y0 = -dy;
@@ -383,15 +392,29 @@ void draw_blit_scaled(surface_t *dst, int dx, int dy, int dw, int dh,
     int x0 = 0, x1 = dw;
     if (dx < 0) x0 = -dx;
     if (dx + dw > dst->w) x1 = dst->w - dx;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    /* Keep the remainder so column x samples exactly x * sw / dw without
+     * dividing per pixel. A truncated step skews icons at e.g. 32 -> 48. */
+    int step = sw / dw;
+    unsigned rem = sw % dw;
+    int sx0 = (int64_t)x0 * sw / dw;
+    unsigned err0 = (int64_t)x0 * sw % dw;
 
     for (y = y0; y < y1; y++) {
         int src_y = y * sh / dh;
         const uint32_t *src_row = src + src_y * sw;
-        uint32_t *dst_row = dst->buf + (dy + y) * dst->pitch + dx;
-        int x_acc = x0 * x_step;
+        uint32_t *dst_row = dst->buf + (dy + y) * dst->pitch + (dx + x0);
+        int sx = sx0;
+        unsigned err = err0;
         for (int x = x0; x < x1; x++) {
-            dst_row[x] = src_row[x_acc >> 16];
-            x_acc += x_step;
+            *dst_row++ = src_row[sx];
+            sx += step;
+            err += rem;
+            if (err >= (unsigned)dw) {
+                err -= dw;
+                sx++;
+            }
         }
     }
 }
@@ -399,10 +422,7 @@ void draw_blit_scaled(surface_t *dst, int dx, int dy, int dw, int dh,
 void draw_text_center(surface_t *s, int x, int y, int w, const char *str,
                       uint32_t fg, uint32_t bg)
 {
-    int len = 0;
-    const char *p = str;
-    while (*p++) len++;
-    int text_w = len * FONT_W;
+    int text_w = bitmap_text_width(str);
     int offset = (w - text_w) / 2;
     if (offset < 0) offset = 0;
     draw_text(s, x + offset, y, str, fg, bg);
@@ -654,6 +674,12 @@ void draw_blit_keyed(surface_t *dst, int dx, int dy,
 void draw_blend_rect(surface_t *s, int x, int y, int w, int h,
                      uint32_t color, int alpha)
 {
+    if (alpha <= 0) return;
+    if (alpha >= 255) {
+        draw_fill_rect(s, x, y, w, h, color);
+        return;
+    }
+
     /* Clamp region to surface bounds */
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
@@ -662,10 +688,10 @@ void draw_blend_rect(surface_t *s, int x, int y, int w, int h,
     if (w <= 0 || h <= 0)
         return;
 
-    if (alpha < 0) alpha = 0;
-    if (alpha > 255) alpha = 255;
-    uint32_t a = (uint32_t)alpha;
-    uint32_t inv = 255u - a;
+    /* The packed blend divides by 256. Scale the weights to the same
+     * denominator so tinting a surface its own color never darkens it. */
+    uint32_t a = (uint32_t)(alpha + (alpha >> 7));
+    uint32_t inv = 256u - a;
 
     /* Packed alpha blend: process the R+B lanes together and G separately, so
      * each pixel costs 2 multiplies (was 3 with per-channel unpack) and a
@@ -789,7 +815,8 @@ draw_blit_scaled_alpha(surface_t *s, int dx, int dy, int dw, int dh,
     if (global_alpha <= 0) return;
     if (global_alpha > 255) global_alpha = 255;
     int a = global_alpha, inv = 255 - a;
-    uint32_t key = key_color & 0x00FFFFFF;
+    /* Keep the no-key sentinel distinct from an explicit white key. */
+    uint32_t key = key_color == 0xFFFFFFFFu ? key_color : key_color & 0x00FFFFFF;
     for (int row = 0; row < dh; row++) {
         int y = dy + row;
         if (y < 0 || y >= s->h) continue;

@@ -43,31 +43,36 @@ env_get(const char *key)
 /*
  * env_set — add or update a KEY=VALUE pair.
  */
-void
+int
 env_set(const char *key, const char *value)
 {
-    int klen = (int)strlen(key);
+    size_t klen = strlen(key), vlen = strlen(value);
+    if (klen + vlen + 2 > sizeof(s_env_store[0])) {
+        fprintf(stderr, "stsh: environment entry too long\n");
+        return -1;
+    }
 
     /* Try to update existing */
     for (int i = 0; i < s_env_count; i++) {
         if (strncmp(s_env_store[i], key, klen) == 0 &&
             s_env_store[i][klen] == '=') {
-            snprintf(s_env_store[i], sizeof(s_env_store[0]),
-                     "%s=%s", key, value);
-            return;
+            memmove(s_env_store[i] + klen + 1, value, vlen + 1);
+            return 0;
         }
     }
 
     /* Add new */
     if (s_env_count >= ENV_MAX) {
         fprintf(stderr, "stsh: env full\n");
-        return;
+        return -1;
     }
-    snprintf(s_env_store[s_env_count], sizeof(s_env_store[0]),
-             "%s=%s", key, value);
+    memcpy(s_env_store[s_env_count], key, klen);
+    s_env_store[s_env_count][klen] = '=';
+    memcpy(s_env_store[s_env_count] + klen + 1, value, vlen + 1);
     s_env_ptrs[s_env_count] = s_env_store[s_env_count];
     s_env_count++;
     s_env_ptrs[s_env_count] = NULL;
+    return 0;
 }
 
 /*

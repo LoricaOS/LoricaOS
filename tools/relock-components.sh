@@ -26,7 +26,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     # Preserve comments and blank lines verbatim.
     case "$line" in ''|\#*) printf '%s\n' "$line" >> "$tmp"; continue ;; esac
     set -- $line
-    id="$1"; ver="$2"; oldpin="${3:-}"
+    id="$1"; ver="$2"; oldpin="${3:-}"; local_pin="${4:-}"
     cache="$VENDOR/${id}-${ver}.hpkg"
     if [ ! -f "$cache" ]; then
         echo "relock: WARN: $cache missing — leaving $id unchanged" >&2
@@ -34,7 +34,8 @@ while IFS= read -r line || [ -n "$line" ]; do
         continue
     fi
     fp="$(compute_fingerprint "$cache")"
-    printf '%s %s %s\n' "$id" "$ver" "$fp" >> "$tmp"
+    # The release cache must never change the separately approved local pin.
+    printf '%s %s %s%s\n' "$id" "$ver" "$fp" "${local_pin:+ $local_pin}" >> "$tmp"
     if [ "$fp" != "$oldpin" ]; then
         echo "relock: $id $ver -> $fp"
         changed=1

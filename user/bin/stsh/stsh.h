@@ -21,11 +21,16 @@
 #define LINE_SIZE       4096  /* input line buffer (configure scripts are wide) */
 #define ENV_MAX         64    /* max environment variables */
 #define HIST_SIZE       64    /* history ring buffer entries */
-#define CAP_TABLE_SIZE  16    /* max capability slots to query */
+#define CAP_TABLE_SIZE  64    /* Aegis cap_query and fixed-size spawn mask */
 #define MAX_TOKENS      256   /* max lexer tokens per line */
 #define LEX_ARENA       8192  /* expanded-word scratch arena per line */
 #define MAX_PARAMS      64    /* positional parameters $1..$n */
 #define STSH_STATE_MAX  65536 /* encoded argv bootstrap, including terminating NUL */
+#define STSH_DEFAULT_PATH "/bin:/usr/bin"
+#define STSH_COMMAND_SIZE 512
+#ifndef STSH_APPS
+#define STSH_APPS "/apps"
+#endif
 #ifndef STSH_PATH
 #define STSH_PATH "/bin/stsh"
 #endif
@@ -34,6 +39,7 @@
 
 #define SYS_CAP_QUERY   362
 #define SYS_SPAWN       514
+#define SYS_ADMIN_SESSION 517
 
 /* ── Types ── */
 
@@ -41,6 +47,7 @@ typedef struct {
     unsigned int kind;
     unsigned int rights;
 } cap_slot_t;
+_Static_assert(sizeof(cap_slot_t) == 8, "Aegis capability slot size");
 
 typedef enum { R_IN, R_OUT, R_APPEND, R_ERR, R_ERR_OUT, R_DUP, R_HERE } redir_kind;
 typedef struct {
@@ -76,12 +83,9 @@ typedef struct {
  * each pass). Returns token count (T_EOF appended), or -1 on overflow. */
 int tokenize(const char *text, tok_t *toks, int maxtoks, char *arena, int arenalen);
 
-/* Run `cmd` and append its stdout (trailing newlines stripped) to a buffer —
- * the $(...) / backtick capture primitive. Defined in run.c. */
-void sh_capture(const char *cmd, char *buf, int *used, int cap);
-
 /* ── run.c ── */
 
+extern const char *const sh_builtins[];
 extern int g_last_exit;
 extern int g_jobcontrol;
 extern int g_tty_fd;           /* private controlling descriptor, never exec'd */
@@ -99,7 +103,7 @@ int  command_bootstrap(cmd_t *cmd);
 
 void        env_init(char **envp);
 const char *env_get(const char *key);
-void        env_set(const char *key, const char *value);
+int         env_set(const char *key, const char *value);
 int         env_unset(const char *key);   /* remove a var entirely; 0=found, -1=absent */
 void        env_print_all(void);
 char      **env_as_array(void);
@@ -134,6 +138,8 @@ int  deadmin_builtin(void);
 
 /* ── exec.c ── */
 
+const char *sh_find_command(const char *name, char full[STSH_COMMAND_SIZE]);
+void sh_exec(char **argv, char **envp);
 void run_pipeline(cmd_t *cmds, int n, char **envp, int *last_exit);
 int  run_pipeline_bg(cmd_t *cmds, int n, char **envp);
 int  redir_prepare(const cmd_t *cmd, int fds[3], int input, int output);

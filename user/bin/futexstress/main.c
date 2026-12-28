@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include "../../lib/boot_cmdline.h"
 
 #define NTHREADS 32
 #define ITERS    50000
@@ -77,24 +78,11 @@ static void *cond_worker(void *arg)
     return 0;
 }
 
-static int
-futex_stress_on_cmdline(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "futex_stress") != 0;
-}
-
 static void con(const char *s) { write(1, s, strlen(s)); }
 
 int main(void)
 {
-    if (!futex_stress_on_cmdline())
+    if (!boot_has_token("futex_stress"))
         return 0;
 
     /* console for serial visibility (vigil oneshot stdio isn't wired). */

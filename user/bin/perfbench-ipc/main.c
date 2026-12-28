@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <time.h>
+#include "../../lib/boot_cmdline.h"
 
 #define TOTAL_BYTES  (64u * 1024u * 1024u)   /* 64 MiB per channel */
 #define CHUNK        (64u * 1024u)           /* user-side read/write size */
@@ -34,18 +35,6 @@ static void con_u64(uint64_t n)
     if (n == 0) { con("0"); return; }
     while (n > 0 && i >= 0) { b[i--] = (char)('0' + (int)(n % 10)); n /= 10; }
     con(&b[i + 1]);
-}
-
-static int armed(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    int n = (int)read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "perfbench_ipc") != 0;
 }
 
 static uint64_t now_ms(void)
@@ -119,7 +108,7 @@ static void run_channel(const char *label, int rfd, int wfd)
 int
 main(void)
 {
-    if (!armed())
+    if (!boot_has_token("perfbench_ipc"))
         return 0;
     int c = open("/dev/console", O_WRONLY);
     if (c >= 0) g_con = c;

@@ -4,86 +4,35 @@
  * format is chosen from argv[0]: "ifconfig" prints the classic net-tools
  * layout, anything else prints the iproute2-style `ip addr` layout.
  *
- * Config is read from the kernel via sys_netcfg op=1 (no capability needed),
- * which returns the eth0 MAC + the active IPv4 address/netmask/gateway. All
- * addresses are in network byte order, so the raw bytes are already the
- * dotted-quad in order (see user/bin/bastion greeter status line).
- *
  * Supported invocations:
- *   ip                 ip a / ip addr / ip address   -> show addresses
- *   ip link                                          -> show link (MAC) only
+ *   ip [show]          ip a / ip addr / ip address [show] -> show addresses
+ *   ip link [show]     ip l [show]                   -> show link (MAC) only
  *   ifconfig           ifconfig -a                    -> net-tools layout
  */
-#include <unistd.h>
-#include <string.h>
 #include <stdio.h>
-#include <stdint.h>
+#include "../../lib/aegis_netcfg.h"
 
-#define SYS_NETCFG 500
-
-/* Mirrors kernel netcfg_info_t (kernel/syscall/sys_socket.c). */
-typedef struct {
-    uint8_t  mac[6];
-    uint8_t  pad[2];
-    uint32_t ip;
-    uint32_t mask;
-    uint32_t gateway;
-} netcfg_info_t;
-
-static const char *basename_of(const char *p)
+static int link_up(const netcfg_info_t *info)
 {
-    const char *b = p;
-    for (; *p; p++)
-        if (*p == '/') b = p + 1;
-    return b;
+    return info->link == NETCFG_LINK_UP ||
+           (info->link == NETCFG_LINK_UNKNOWN && info->ip);
 }
 
-/* network-byte-order u32 -> dotted quad in caller buffer */
-static void fmt_ip(uint32_t addr, char *out, size_t n)
-{
-    const uint8_t *b = (const uint8_t *)&addr;
-    snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-}
-
-/* netmask (network byte order) -> CIDR prefix length */
-static int mask_to_prefix(uint32_t mask)
-{
-    /* mask bytes are MSB-first in memory; count set bits */
-    int bits = 0;
-    const uint8_t *b = (const uint8_t *)&mask;
-    for (int i = 0; i < 4; i++)
-        for (int k = 0; k < 8; k++)
-            if (b[i] & (1u << k)) bits++;
-    return bits;
-}
-
-static void print_ip_style(const netcfg_info_t *info, int link_only)
+static void print_ip_style(unsigned n, const netcfg_info_t *info, int link_only)
 {
     const uint8_t *m = info->mac;
-    int has_mac = m[0] || m[1] || m[2] || m[3] || m[4] || m[5];
 
-    /* loopback first, like iproute2 */
-    printf("1: lo: <LOOPBACK,UP> mtu 65536\n");
-    printf("    link/loopback 00:00:00:00:00:00\n");
-    if (!link_only)
-        printf("    inet 127.0.0.1/8 scope host lo\n");
-
-    if (!has_mac) {
-        printf("(no ethernet interface: driver did not register a netdev)\n");
-        return;
-    }
-
-    printf("2: eth0: <BROADCAST,MULTICAST%s> mtu 1500\n",
-           info->ip ? ",UP" : "");
+    printf("%u: eth%u: <BROADCAST,MULTICAST%s> mtu 1500\n",
+           n + 2, n, link_up(info) ? ",UP" : "");
     printf("    link/ether %02x:%02x:%02x:%02x:%02x:%02x\n",
            m[0], m[1], m[2], m[3], m[4], m[5]);
     if (!link_only && info->ip) {
-        char ip[16];
-        fmt_ip(info->ip, ip, sizeof ip);
-        printf("    inet %s/%d scope global eth0\n", ip, mask_to_prefix(info->mask));
+        char ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &info->ip, ip, sizeof ip);
+        printf("    inet %s/%d scope global eth%u\n", ip, netcfg_prefix(info->mask), n);
         if (info->gateway) {
-            char gw[16];
-            fmt_ip(info->gateway, gw, sizeof gw);
+            char gw[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &info->gateway, gw, sizeof gw);
             printf("    gateway %s\n", gw);
         }
     } else if (!link_only) {
@@ -91,58 +40,79 @@ static void print_ip_style(const netcfg_info_t *info, int link_only)
     }
 }
 
-static void print_ifconfig_style(const netcfg_info_t *info)
+static void print_ifconfig_style(unsigned n, const netcfg_info_t *info)
 {
     const uint8_t *m = info->mac;
-    int has_mac = m[0] || m[1] || m[2] || m[3] || m[4] || m[5];
 
-    if (has_mac) {
-        printf("eth0: flags=%s  mtu 1500\n",
-               info->ip ? "<UP,BROADCAST,RUNNING,MULTICAST>"
-                        : "<BROADCAST,MULTICAST>");
-        if (info->ip) {
-            char ip[16], nm[16];
-            fmt_ip(info->ip, ip, sizeof ip);
-            fmt_ip(info->mask, nm, sizeof nm);
-            printf("        inet %s  netmask %s\n", ip, nm);
-            if (info->gateway) {
-                char gw[16];
-                fmt_ip(info->gateway, gw, sizeof gw);
-                printf("        gateway %s\n", gw);
-            }
+    printf("eth%u: flags=%s  mtu 1500\n", n,
+           link_up(info) ? "<UP,BROADCAST,RUNNING,MULTICAST>"
+                         : "<BROADCAST,MULTICAST>");
+    if (info->ip) {
+        char ip[INET_ADDRSTRLEN], nm[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &info->ip, ip, sizeof ip);
+        inet_ntop(AF_INET, &info->mask, nm, sizeof nm);
+        printf("        inet %s  netmask %s\n", ip, nm);
+        if (info->gateway) {
+            char gw[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &info->gateway, gw, sizeof gw);
+            printf("        gateway %s\n", gw);
         }
-        printf("        ether %02x:%02x:%02x:%02x:%02x:%02x\n",
-               m[0], m[1], m[2], m[3], m[4], m[5]);
-        printf("\n");
     }
-
-    printf("lo: flags=<UP,LOOPBACK,RUNNING>  mtu 65536\n");
-    printf("        inet 127.0.0.1  netmask 255.0.0.0\n");
+    printf("        ether %02x:%02x:%02x:%02x:%02x:%02x\n\n",
+           m[0], m[1], m[2], m[3], m[4], m[5]);
 }
 
 int main(int argc, char **argv)
 {
-    netcfg_info_t info;
-    memset(&info, 0, sizeof info);
-    if (syscall(SYS_NETCFG, 1, (long)&info, 0, 0) < 0) {
-        /* ENODEV etc. — no interface; still show loopback for ip style. */
-        memset(&info, 0, sizeof info);
-    }
-
-    const char *prog = basename_of(argv[0]);
-    if (strcmp(prog, "ifconfig") == 0) {
-        print_ifconfig_style(&info);
-        return 0;
-    }
-
-    /* iproute2-style. Accept and loosely interpret a subcommand. */
+    const char *path = argc ? argv[0] : "ip";
+    const char *prog = strrchr(path, '/');
+    prog = prog ? prog + 1 : path;
+    int ifconfig = !strcmp(prog, "ifconfig");
     int link_only = 0;
-    if (argc > 1) {
-        const char *cmd = argv[1];
-        if (strcmp(cmd, "link") == 0 || strcmp(cmd, "l") == 0)
-            link_only = 1;
-        /* "a", "addr", "address", "show", etc. -> default address view */
+    if (ifconfig) {
+        if (argc > 2 || (argc == 2 && strcmp(argv[1], "-a"))) {
+            fprintf(stderr, "usage: ifconfig [-a]\n");
+            return 2;
+        }
+    } else {
+        if (argc > 1 && !strcmp(argv[argc - 1], "show")) argc--;
+        const char *cmd = argc > 1 ? argv[1] : "addr";
+        link_only = !strcmp(cmd, "link") || !strcmp(cmd, "l");
+        if (argc > 2 || (!link_only && strcmp(cmd, "a") &&
+                         strcmp(cmd, "addr") && strcmp(cmd, "address"))) {
+            fprintf(stderr, "usage: ip [a|addr|address|l|link] [show]\n");
+            return 2;
+        }
     }
-    print_ip_style(&info, link_only);
+
+    netcfg_info_t interfaces[NETCFG_MAX];
+    unsigned count = 0;
+    while (count < NETCFG_MAX) {
+        netcfg_adapter_t row;
+        if (netcfg_get(count + 1, &row) < 0) {
+            if (errno == ENODEV) break;
+            fprintf(stderr, "%s: netcfg: %s\n", prog, strerror(errno));
+            return 1;
+        }
+        if (!row.index && !netcfg_has_mac(&row.info)) break;
+        interfaces[count++] = row.info;
+        if (!row.index) break;
+    }
+
+    if (ifconfig) {
+        for (unsigned i = 0; i < count; i++) print_ifconfig_style(i, &interfaces[i]);
+        printf("lo: flags=<UP,LOOPBACK,RUNNING>  mtu 65536\n");
+        printf("        inet 127.0.0.1  netmask 255.0.0.0\n");
+    } else {
+        printf("1: lo: <LOOPBACK,UP> mtu 65536\n");
+        printf("    link/loopback 00:00:00:00:00:00\n");
+        if (!link_only) printf("    inet 127.0.0.1/8 scope host lo\n");
+        if (!count) printf("(no ethernet interface: driver did not register a netdev)\n");
+        for (unsigned i = 0; i < count; i++) print_ip_style(i, &interfaces[i], link_only);
+    }
+    if (fflush(stdout) < 0 || ferror(stdout)) {
+        fprintf(stderr, "%s: failed to write interface information\n", prog);
+        return 1;
+    }
     return 0;
 }

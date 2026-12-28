@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d)
@@ -14,22 +15,40 @@ cc -std=c99 -O2 -Wall -Wextra -Werror \
 truncate -s 44M "$TMP/base.ext2"
 mke2fs -q -t ext2 -F -b 4096 -i 32768 "$TMP/base.ext2"
 printf 'growth-check\n' > "$TMP/payload"
-debugfs -w -R "write $TMP/payload /growth-check" "$TMP/base.ext2" >/dev/null 2>&1
+debugfs -w -R "write \"$TMP/payload\" /growth-check" "$TMP/base.ext2" >/dev/null 2>&1
+
+# Reproduce Aegis 1.6's deleted installer inode on an otherwise valid image.
+image="$TMP/base.ext2"
+debugfs -w -R 'write /dev/null /installer' "$image" >/dev/null 2>&1
+ino=$(debugfs -R 'stat /installer' "$image" 2>/dev/null | awk '/^Inode:/ { print $2 }')
+test -n "$ino"
+debugfs -w -R 'rm /installer' "$image" >/dev/null 2>&1
+debugfs -w -R "set_inode_field <$ino> dtime 1" "$image" >/dev/null 2>&1
+if e2fsck -fn "$image" >"$TMP/orphan" 2>&1; then
+    echo "ext2-grow: failed to reproduce legacy deletion marker" >&2
+    exit 1
+fi
+grep -q "Inode $ino was part of the orphaned inode list" "$TMP/orphan"
 
 check_size() {
     size=$1 expected=$2 name=$3
-    cp "$TMP/base.ext2" "$TMP/$name.ext2"
-    truncate -s "$size" "$TMP/$name.ext2"
-    "$TMP/ext2-grow-file" "$TMP/$name.ext2"
-    e2fsck -fn "$TMP/$name.ext2" > "$TMP/e2fsck-$name.log" 2>&1
-    blocks=$(dumpe2fs -h "$TMP/$name.ext2" 2>/dev/null |
-        awk -F: '/Block count:/ { gsub(/ /, "", $2); print $2 }')
-    [ "$blocks" = "$expected" ] || {
-        echo "ext2-grow: $name has wrong block count: $blocks" >&2
+    image="$TMP/$name.ext2"
+    cp "$TMP/base.ext2" "$image"
+    truncate -s "$size" "$image"
+    "$TMP/ext2-grow-file" "$image"
+    e2fsck -fn "$image" >/dev/null
+    dumpe2fs -h "$image" >"$TMP/header" 2>/dev/null
+    awk -v expected="$expected" '
+        /^Block count:/ { count++; blocks = (NF == 3 && $3 == expected) }
+        /^Block size:/ { size++; bytes = (NF == 3 && $3 == 4096) }
+        /^Filesystem state:/ { state++; clean = (NF == 3 && $3 == "clean") }
+        END { exit !(count == 1 && size == 1 && state == 1 && blocks && bytes && clean) }
+    ' "$TMP/header" || {
+        echo "ext2-grow: expected a clean $name filesystem with $expected 4 KiB blocks" >&2
         exit 1
     }
-    debugfs -R 'cat /growth-check' "$TMP/$name.ext2" 2>/dev/null |
-        grep -qx 'growth-check'
+    debugfs -R 'cat /growth-check' "$image" >"$TMP/actual" 2>/dev/null
+    cmp "$TMP/payload" "$TMP/actual"
 }
 
 check_size 96M  24576  partial-first-group

@@ -28,6 +28,7 @@
 #include <sys/syscall.h>
 
 #include "tar.h"
+#include "dirs.h"
 #include "verify.h"
 #include "manifest.h"
 #include "db.h"
@@ -206,23 +207,6 @@ static int load_verified_pkg(const char *path, unsigned char **buf,
 
 /* ---- repository helpers ----------------------------------------------- */
 
-/* mkdir -p: create `path` and any missing parents (errors but EEXIST ignored). */
-static void mkdir_p(const char *path)
-{
-    char tmp[256];
-    size_t i;
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-    for (i = 1; tmp[i] != '\0'; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            mkdir(tmp, 0755);
-            tmp[i] = '/';
-        }
-    }
-    mkdir(tmp, 0755);
-}
-
 /* Register a non-/apps install prefix as a trusted-path anchor by appending its
  * absolute path to /etc/aegis/anchors (deduped). The kernel reloads the file on
  * sys_install_commit, after which it BOTH grants policy caps to and write-
@@ -235,6 +219,7 @@ static int anchor_register(const char *relprefix)
     char abspath[128];
     char line[160];
     size_t n = strlen(relprefix);
+    int separator = 0;
     FILE *f;
 
     while (n > 0 && relprefix[n - 1] == '/')
@@ -250,49 +235,47 @@ static int anchor_register(const char *relprefix)
     if (f) {
         while (fgets(line, sizeof(line), f)) {
             size_t l = strlen(line);
+            separator = l && line[l - 1] != '\n';
             while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' ||
                              line[l - 1] == ' ' || line[l - 1] == '\t'))
                 line[--l] = '\0';
-            if (strcmp(line, abspath) == 0) {
-                fclose(f);
-                return 0;
-            }
+            if (strcmp(line, abspath) == 0) return fclose(f);
         }
-        fclose(f);
+        int failed = ferror(f);
+        if (fclose(f) != 0 || failed) return -1;
+    } else if (errno != ENOENT) {
+        return -1;
     }
 
     f = fopen(HERALD_TXN_STAGE HERALD_ANCHORS_FILE, "a");
-    if (!f) {
-        fprintf(stderr, "herald: warning: could not register anchor %s: %s\n",
-                abspath, strerror(errno));
-        return -1;
-    }
-    fprintf(f, "%s\n", abspath);
-    fclose(f);
-    printf("registered trusted-path anchor %s\n", abspath);
+    if (!f) return -1;
+    int failed = fprintf(f, "%s%s\n", separator ? "\n" : "", abspath) < 0;
+    if (fclose(f) != 0 || failed) return -1;
+    printf("staged trusted-path anchor %s\n", abspath);
     return 0;
 }
 
 static int transaction_begin(void)
 {
-    if (txn_begin() != 0 || txn_stage_existing("etc/aegis/anchors") != 0) {
+    if (txn_begin() != 0 || txn_stage_existing("etc/aegis/anchors") != 0 ||
+        mkdir_p(HERALD_TXN_STAGE "/etc/aegis/caps.d") != 0 ||
+        db_set_path(staged_db) != 0) {
         fprintf(stderr, "herald: cannot start update transaction\n");
-        txn_abort();
+        if (txn_abort() != 0)
+            fprintf(stderr, "herald: transaction recovery failed\n");
         return -1;
     }
-    mkdir_p(HERALD_TXN_STAGE "/etc/aegis/caps.d");
-    db_set_path(staged_db);
     return 0;
 }
 
 static int transaction_finish(int ok)
 {
-    int rc = -1;
-    if (ok && txn_commit() == 0) rc = 0;
-    else txn_abort();
     db_set_path(NULL);
-    if (rc != 0) {
-        fprintf(stderr, "herald: update transaction rolled back\n");
+    if (!ok || txn_commit() != 0) {
+        if (txn_abort() != 0)
+            fprintf(stderr, "herald: update failed and rollback is incomplete\n");
+        else
+            fprintf(stderr, "herald: update transaction rolled back\n");
         return -1;
     }
     if (syscall(SYS_INSTALL_COMMIT) != 0)
@@ -334,6 +317,17 @@ static int policy_exists(const char *name)
             access(staged, F_OK) == 0);
 }
 
+static int stage_policy(int owner_fd, const char *name, const char *caps)
+{
+    char path[HERALD_PATH_MAX];
+    if (staged_policy_path(path, sizeof(path), name) != 0) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    int failed = fprintf(f, "service %s\n", caps) < 0;
+    if (fclose(f) != 0 || failed) return -1;
+    return txn_owner_add(owner_fd, path + strlen(HERALD_TXN_STAGE) + 1);
+}
+
 /* ---- commands --------------------------------------------------------- */
 
 static int cmd_verify(const char *path)
@@ -348,6 +342,18 @@ static int cmd_verify(const char *path)
     printf("OK: %s %s — signature valid\n", m.id, m.version);
     free(buf);
     return 0;
+}
+
+static int require_installed(const char *id, herald_db_entry_t *entry)
+{
+    int rc = db_find(id, entry);
+    if (rc == 1)
+        return 0;
+    if (rc < 0)
+        fprintf(stderr, "herald: database error\n");
+    else
+        fprintf(stderr, "herald: %s is not installed\n", id);
+    return -1;
 }
 
 static int cmd_info(const char *arg)
@@ -374,15 +380,8 @@ static int cmd_info(const char *arg)
         return 0;
     } else {
         herald_db_entry_t e;
-        int f = db_find(arg, &e);
-        if (f < 0) {
-            fprintf(stderr, "herald: database error\n");
+        if (require_installed(arg, &e) != 0)
             return 1;
-        }
-        if (f == 0) {
-            fprintf(stderr, "herald: %s is not installed\n", arg);
-            return 1;
-        }
         printf("id:      %s\n", e.id);
         printf("version: %s\n", e.version);
         printf("exec:    %s\n", e.exec);
@@ -393,23 +392,40 @@ static int cmd_info(const char *arg)
 
 static int cmd_list(void)
 {
-    /* static, not on the stack: 256 entries is ~56KB and Aegis user stacks
-     * are small — an on-stack array of this size overflows the stack. */
-    static herald_db_entry_t ents[256];
-    int n, i;
-
-    n = db_read(ents, 256);
-    if (n < 0) {
+    herald_db_t db;
+    if (db_read(&db) < 0) {
         fprintf(stderr, "herald: database error\n");
         return 1;
     }
-    if (n == 0) {
+    if (!db.count)
         printf("no packages installed\n");
-        return 0;
+    for (size_t i = 0; i < db.count; i++)
+        printf("%-24s %s\n", db.entries[i].id, db.entries[i].version);
+    free(db.entries);
+    return 0;
+}
+
+/* Both package classes finish their file list before staging the DB entry. */
+static int record_package(const herald_manifest_t *m, const unsigned char *buf,
+                          size_t len, int owner_fd)
+{
+    herald_db_entry_t e;
+    unsigned char dg[32];
+
+    _Static_assert(sizeof(e.id) == sizeof(m->id) &&
+                   sizeof(e.version) == sizeof(m->version) &&
+                   sizeof(e.exec) == sizeof(m->exec),
+                   "manifest and database field sizes must match");
+    memcpy(e.id, m->id, sizeof(e.id));
+    memcpy(e.version, m->version, sizeof(e.version));
+    memcpy(e.exec, m->exec, sizeof(e.exec));
+    herald_sha256(buf, len, dg);
+    hex32(dg, e.sha256);
+    if (owner_finish(owner_fd, m->id) != 0 || db_put(&e) != 0) {
+        fprintf(stderr, "herald: failed to stage package database\n");
+        return -1;
     }
-    for (i = 0; i < n; i++) {
-        printf("%-24s %s\n", ents[i].id, ents[i].version);
-    }
+
     return 0;
 }
 
@@ -423,9 +439,7 @@ static int install_bytes(const unsigned char *buf, size_t len)
     const unsigned char *md;
     size_t ms;
     const char *err = NULL;
-    char prefix[80], badcap[64], cp[768], hex[65];
-    unsigned char dg[32];
-    herald_db_entry_t e;
+    char prefix[80], badcap[64], cp[768];
     int owner_fd;
 
     if (tar_find_mem(buf, len, "manifest", &md, &ms) != 1) {
@@ -447,8 +461,12 @@ static int install_bytes(const unsigned char *buf, size_t len)
      * intentional downgrade can set HERALD_ALLOW_DOWNGRADE=1. */
     {
         herald_db_entry_t cur;
-        if (db_find(m.id, &cur) == 1 &&
-            herald_version_gt(cur.version, m.version) &&
+        int installed = db_find(m.id, &cur);
+        if (installed < 0) {
+            fprintf(stderr, "herald: database error\n");
+            return -1;
+        }
+        if (installed && herald_version_gt(cur.version, m.version) &&
             getenv("HERALD_ALLOW_DOWNGRADE") == NULL) {
             fprintf(stderr, "herald: refusing to downgrade %s (%s installed, "
                     "%s offered); set HERALD_ALLOW_DOWNGRADE=1 to override\n",
@@ -497,20 +515,7 @@ static int install_bytes(const unsigned char *buf, size_t len)
             return -1;
         }
 
-        herald_sha256(buf, len, dg);
-        hex32(dg, hex);
-        memset(&e, 0, sizeof(e));
-        strncpy(e.id, m.id, sizeof(e.id) - 1);
-        strncpy(e.version, m.version, sizeof(e.version) - 1);
-        strncpy(e.exec, m.exec, sizeof(e.exec) - 1);   /* "" for system pkgs */
-        strncpy(e.sha256, hex, sizeof(e.sha256) - 1);
-        if (owner_finish(owner_fd, m.id) != 0 || db_put(&e) != 0) {
-            fprintf(stderr, "herald: failed to stage package database\n");
-            return -1;
-        }
-
-        printf("installed system package %s %s\n", m.id, m.version);
-        return 0;
+        return record_package(&m, buf, len, owner_fd);
     }
 
     /* Capability escalation guard — checked before anything is written. */
@@ -663,6 +668,7 @@ static int install_bytes(const unsigned char *buf, size_t len)
                 if (strncmp(prefixes[pi], "apps/", 5) == 0)
                     continue;
                 if (anchor_register(prefixes[pi]) != 0) {
+                    fprintf(stderr, "herald: failed to stage anchor %s\n", prefixes[pi]);
                     close(owner_fd);
                     return -1;
                 }
@@ -670,68 +676,22 @@ static int install_bytes(const unsigned char *buf, size_t len)
         }
     }
 
-    if (m.caps[0]) {
-        FILE *cf;
-        if (staged_policy_path(cp, sizeof(cp), m.exec) != 0) {
-            close(owner_fd);
-            return -1;
-        }
-        cf = fopen(cp, "w");
-        if (cf == NULL) {
-            fprintf(stderr, "herald: could not write cap policy %s: %s\n",
-                    cp, strerror(errno));
-            close(owner_fd);
-            return -1;
-        } else {
-            fprintf(cf, "service %s\n", m.caps);
-            if (fclose(cf) != 0 || txn_owner_add(owner_fd,
-                    cp + strlen(HERALD_TXN_STAGE) + 1) != 0) {
-                close(owner_fd);
-                return -1;
-            }
-        }
-    }
-
-    /* Per-binary cap policies (guards already enforced above). */
-    {
-        int bi;
-        for (bi = 0; bi < m.nbincaps; bi++) {
-            FILE *bcf;
-            if (staged_policy_path(cp, sizeof(cp), m.bincaps[bi].binary) != 0) {
-                close(owner_fd);
-                return -1;
-            }
-            bcf = fopen(cp, "w");
-            if (bcf == NULL) {
-                fprintf(stderr, "herald: could not write cap policy "
-                                "%s: %s\n", cp, strerror(errno));
-                close(owner_fd);
-                return -1;
-            } else {
-                fprintf(bcf, "service %s\n", m.bincaps[bi].caps);
-                if (fclose(bcf) != 0 || txn_owner_add(owner_fd,
-                        cp + strlen(HERALD_TXN_STAGE) + 1) != 0) {
-                    close(owner_fd);
-                    return -1;
-                }
-            }
-        }
-    }
-
-    herald_sha256(buf, len, dg);
-    hex32(dg, hex);
-    memset(&e, 0, sizeof(e));
-    strncpy(e.id, m.id, sizeof(e.id) - 1);
-    strncpy(e.version, m.version, sizeof(e.version) - 1);
-    strncpy(e.exec, m.exec, sizeof(e.exec) - 1);
-    strncpy(e.sha256, hex, sizeof(e.sha256) - 1);
-    if (owner_finish(owner_fd, m.id) != 0 || db_put(&e) != 0) {
-        fprintf(stderr, "herald: failed to stage package database\n");
+    /* Primary and per-binary policies share the same checked write path. */
+    if (m.caps[0] && stage_policy(owner_fd, m.exec, m.caps) != 0) {
+        fprintf(stderr, "herald: failed to stage cap policy for %s\n", m.exec);
+        close(owner_fd);
         return -1;
     }
+    for (int bi = 0; bi < m.nbincaps; bi++) {
+        herald_bincap_t *bc = &m.bincaps[bi];
+        if (stage_policy(owner_fd, bc->binary, bc->caps) != 0) {
+            fprintf(stderr, "herald: failed to stage cap policy for %s\n", bc->binary);
+            close(owner_fd);
+            return -1;
+        }
+    }
 
-    printf("installed %s %s -> /apps/%s\n", m.id, m.version, m.id);
-    return 0;
+    return record_package(&m, buf, len, owner_fd);
 }
 
 /* Warn about declared dependencies that are not installed. For a LOCAL .hpkg
@@ -785,8 +745,13 @@ static int cmd_install(const char *path)
         r = -1;
     /* On success, flag any prerequisites the user still needs (only the ones
      * not already installed). Advisory — a local install can't fetch them. */
-    if (r == 0)
+    if (r == 0) {
+        if (m.is_system)
+            printf("installed system package %s %s\n", m.id, m.version);
+        else
+            printf("installed %s %s -> /apps/%s\n", m.id, m.version, m.id);
         warn_unmet_depends(&m);
+    }
     free(buf);
     return r ? 1 : 0;
 }
@@ -809,21 +774,31 @@ static int cmd_search(const char *term)
 }
 
 /* Build the install set for `name`, deps first. In upgrade mode an installed
- * package is queued only when the signed repository offers a newer version. */
-static int resolve(const char *name, herald_stanza_t *set, int *count, int max,
-                   int upgrade)
+ * package is queued only when the signed repository offers a newer version.
+ * Reuse the installed version when iterating the DB to avoid rereading it
+ * once for each installed package. Dependencies still need a lookup. */
+static int resolve(const char *name, herald_stanza_t *set, int *count,
+                   int upgrade, const char *installed_version)
 {
     herald_db_entry_t de;
     herald_stanza_t st;
-    int i, f, installed, slot;
+    int i, f, slot;
 
     if (!manifest_is_bare_name(name)) {
         fprintf(stderr, "herald: invalid package name '%s'\n", name);
         return -1;
     }
 
-    installed = (db_find(name, &de) == 1);
-    if (!upgrade && installed) {
+    if (!installed_version) {
+        int installed = db_find(name, &de);
+        if (installed < 0) {
+            fprintf(stderr, "herald: database error\n");
+            return -1;
+        }
+        if (installed)
+            installed_version = de.version;
+    }
+    if (!upgrade && installed_version) {
         return 0;   /* already installed — dependency satisfied */
     }
     for (i = 0; i < *count; i++) {
@@ -837,15 +812,15 @@ static int resolve(const char *name, herald_stanza_t *set, int *count, int max,
         return -1;
     }
     if (f == 0) {
-        if (installed)
+        if (installed_version)
             return 0;   /* locally installed package, not managed by this repo */
         fprintf(stderr, "herald: package '%s' not found in any repository\n", name);
         return -1;
     }
-    if (installed && !herald_version_gt(st.version, de.version)) {
+    if (installed_version && !herald_version_gt(st.version, installed_version)) {
         return 0;   /* current repository has no upgrade */
     }
-    if (*count >= max) {
+    if (*count >= HERALD_MAX_INSTALL) {
         fprintf(stderr, "herald: dependency set too large\n");
         return -1;
     }
@@ -858,7 +833,7 @@ static int resolve(const char *name, herald_stanza_t *set, int *count, int max,
         strncpy(deps, st.depends, sizeof(deps) - 1);
         deps[sizeof(deps) - 1] = '\0';
         for (tok = strtok_r(deps, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
-            if (resolve(tok, set, count, max, upgrade) != 0) {
+            if (resolve(tok, set, count, upgrade, NULL) != 0) {
                 return -1;
             }
         }
@@ -886,7 +861,10 @@ static int apply_set(herald_stanza_t *set, int count)
         printf("\n");
     }
 
-    mkdir_p(HERALD_CACHE_DIR);
+    if (mkdir_p(HERALD_CACHE_DIR) != 0) {
+        fprintf(stderr, "herald: cannot create %s: %s\n", HERALD_CACHE_DIR, strerror(errno));
+        return 1;
+    }
     /* Fetch and authenticate the entire transaction before changing /. A bad
      * or unavailable later package therefore cannot leave a half-applied
      * system upgrade. Cached files are read again during the apply pass. */
@@ -946,7 +924,10 @@ static int apply_set(herald_stanza_t *set, int count)
         }
         free(pb);
     }
-    return transaction_finish(1) == 0 ? 0 : 1;
+    if (transaction_finish(1) != 0) return 1;
+    for (i = 0; i < count; i++)
+        printf("installed %s %s\n", set[i].name, set[i].version);
+    return 0;
 }
 
 static int cmd_install_named(const char *name)
@@ -958,7 +939,7 @@ static int cmd_install_named(const char *name)
         fprintf(stderr, "herald: invalid package name\n");
         return 1;
     }
-    if (resolve(name, set, &count, HERALD_MAX_INSTALL, 0) != 0)
+    if (resolve(name, set, &count, 0, NULL) != 0)
         return 1;
     if (count == 0) {
         printf("%s is already installed\n", name);
@@ -967,37 +948,46 @@ static int cmd_install_named(const char *name)
     return apply_set(set, count);
 }
 
+static int plan_upgrades(const char *name, herald_stanza_t *set, int *count)
+{
+    if (name) {
+        herald_db_entry_t entry;
+        if (!manifest_is_bare_name(name)) {
+            fprintf(stderr, "herald: invalid package name\n");
+            return -1;
+        }
+        if (require_installed(name, &entry) != 0)
+            return -1;
+        return resolve(name, set, count, 1, entry.version);
+    }
+
+    herald_db_t db;
+    if (db_read(&db) < 0) {
+        fprintf(stderr, "herald: database error\n");
+        return -1;
+    }
+    int rc = 0;
+    for (size_t i = 0; i < db.count; i++) {
+        herald_db_entry_t *entry = &db.entries[i];
+        rc = resolve(entry->id, set, count, 1, entry->version);
+        if (rc != 0)
+            break;
+    }
+    free(db.entries);
+    return rc;
+}
+
 static int cmd_upgrade(const char *name)
 {
     static herald_stanza_t set[HERALD_MAX_INSTALL];
-    static herald_db_entry_t installed[256];
-    int count = 0, n, i;
-
-    if (name) {
-        if (!manifest_is_bare_name(name)) {
-            fprintf(stderr, "herald: invalid package name\n");
-            return 1;
-        }
-        if (db_find(name, &installed[0]) != 1) {
-            fprintf(stderr, "herald: %s is not installed\n", name);
-            return 1;
-        }
-        if (resolve(name, set, &count, HERALD_MAX_INSTALL, 1) != 0)
-            return 1;
-    } else {
-        n = db_read(installed, 256);
-        if (n < 0) {
-            fprintf(stderr, "herald: database error\n");
-            return 1;
-        }
-        for (i = 0; i < n; i++) {
-            if (resolve(installed[i].id, set, &count,
-                        HERALD_MAX_INSTALL, 1) != 0)
-                return 1;
-        }
-    }
+    int count = 0;
+    if (plan_upgrades(name, set, &count) != 0)
+        return 1;
     if (count == 0) {
-        printf("all packages are up to date\n");
+        if (name)
+            printf("no upgrade available for %s\n", name);
+        else
+            printf("no upgrades available\n");
         return 0;
     }
     return apply_set(set, count);
@@ -1006,22 +996,14 @@ static int cmd_upgrade(const char *name)
 static int cmd_remove(const char *id)
 {
     herald_db_entry_t e;
-    char p[256], owner[256];
-    int f;
+    int rc, legacy;
 
     if (!manifest_is_bare_name(id)) {
         fprintf(stderr, "herald: invalid package id\n");
         return 1;
     }
-    f = db_find(id, &e);
-    if (f < 0) {
-        fprintf(stderr, "herald: database error\n");
+    if (require_installed(id, &e) != 0)
         return 1;
-    }
-    if (f == 0) {
-        fprintf(stderr, "herald: %s is not installed\n", id);
-        return 1;
-    }
 
     /* Validate persisted exec names before using the legacy removal paths. */
     if (!manifest_is_bare_name(e.exec)) {
@@ -1030,30 +1012,26 @@ static int cmd_remove(const char *id)
         return 1;
     }
 
-    snprintf(owner, sizeof(owner), HERALD_DB_DIR "/owners/%s.list", id);
-    if (access(owner, F_OK) == 0) {
-        if (transaction_begin() != 0)
-            return 1;
-        if (txn_remove_owned(id) != 0 || db_remove(id) != 0 ||
-            transaction_finish(1) != 0)
-            return 1;
-        printf("removed %s\n", id);
-        return 0;
-    }
-
-    snprintf(p, sizeof(p), "/apps/%s/%s", id, e.exec);
-    unlink(p);
-    snprintf(p, sizeof(p), "/apps/%s/app.ini", id);
-    unlink(p);
-    snprintf(p, sizeof(p), "/apps/%s", id);
-    if (rmdir(p) != 0 && (errno == EPERM || errno == EACCES)) {
-        fprintf(stderr, "herald: remove denied — requires an authenticated "
-                        "admin session\n");
+    if (transaction_begin() != 0)
+        return 1;
+    rc = txn_remove_owned(id);
+    legacy = rc == 1;
+    if (legacy)
+        rc = txn_remove_legacy(&e);
+    if (rc != 0 || db_remove(id) != 0) {
+        fprintf(stderr, "herald: failed to stage removal of %s\n", id);
+        transaction_finish(0);
         return 1;
     }
-    snprintf(p, sizeof(p), "/etc/aegis/caps.d/%s", e.exec);
-    unlink(p);
-    db_remove(id);
+    if (transaction_finish(1) != 0)
+        return 1;
+    if (legacy) {
+        char dir[256];
+        snprintf(dir, sizeof(dir), "/apps/%s", id);
+        if (rmdir(dir) != 0 && errno != ENOENT)
+            fprintf(stderr, "herald: warning: could not remove %s: %s\n",
+                    dir, strerror(errno));
+    }
 
     printf("removed %s\n", id);
     return 0;
@@ -1110,10 +1088,14 @@ int main(int argc, char **argv)
             fprintf(stderr, "herald: update recovery failed\n");
             return 1;
         }
-        if (strcmp(argv[2], "rollback") == 0)
-            syscall(SYS_INSTALL_COMMIT);
+        if (strcmp(argv[2], "rollback") == 0 && syscall(SYS_INSTALL_COMMIT) != 0)
+            fprintf(stderr, "herald: warning: kernel policy reload failed after rollback\n");
         printf("system update %s\n", argv[2]);
         return 0;
+    }
+    if (recovery < 0) {
+        fprintf(stderr, "herald: update recovery failed\n");
+        return 1;
     }
     if (recovery != 0) {
         fprintf(stderr, "herald: system update is awaiting its kernel; run "

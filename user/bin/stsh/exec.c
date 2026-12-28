@@ -1,23 +1,26 @@
 #include "stsh.h"
 
-/* Internal descriptors must not alias standard descriptors, even when the
- * shell was launched with a closed stdin/stdout/stderr. */
+/* Leave any closed stdio slots untouched. Saved descriptors (including the
+ * controlling terminal) must not survive exec inside a redirected function. */
+int
+sh_save_fd(int fd)
+{
+    return fcntl(fd, F_DUPFD_CLOEXEC, 3);
+}
+
+/* Take ownership of a newly opened file or pipe end. Redirect expansion can
+ * exec a nested interpreter before the parent finishes preparing this job. */
 static int
 private_fd(int fd)
 {
-    if (fd < 0 || fd > 2) return fd;
-    int next = dup(fd);
-    int result = next < 0 ? -1 : private_fd(next);
+    if (fd < 0) return -1;
+    int result = -1;
+    if (fd <= 2) result = sh_save_fd(fd);
+    else if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) return fd;
     int error = errno;
     close(fd);
     errno = error;
     return result;
-}
-
-int
-sh_save_fd(int fd)
-{
-    return private_fd(dup(fd));
 }
 
 int
@@ -59,8 +62,8 @@ int
 redir_prepare(const cmd_t *cmd, int fds[3], int input, int output)
 {
     fds[0] = fds[1] = fds[2] = -1;
-    if (input >= 0 && (fds[0] = private_fd(dup(input))) < 0) goto fail;
-    if (output >= 0 && (fds[1] = private_fd(dup(output))) < 0) goto fail;
+    if (input >= 0 && (fds[0] = sh_save_fd(input)) < 0) goto fail;
+    if (output >= 0 && (fds[1] = sh_save_fd(output)) < 0) goto fail;
     for (int i = 0; i < cmd->nredirs; i++) {
         const redir_t *r = &cmd->redirs[i];
         char expanded[LINE_SIZE];
@@ -71,12 +74,12 @@ redir_prepare(const cmd_t *cmd, int fds[3], int input, int output)
         }
         int target = 1, fd = -1;
         switch (r->kind) {
-        case R_IN: target = 0; fd = open(text, O_RDONLY); break;
+        case R_IN: target = 0; fd = private_fd(open(text, O_RDONLY)); break;
         case R_HERE: target = 0; fd = heredoc_stdin(text); break;
         case R_OUT: case R_APPEND: case R_ERR:
             target = r->kind == R_ERR ? 2 : 1;
-            fd = open(text, O_WRONLY | O_CREAT |
-                      (r->kind == R_APPEND ? O_APPEND : O_TRUNC), 0644);
+            fd = private_fd(open(text, O_WRONLY | O_CREAT |
+                            (r->kind == R_APPEND ? O_APPEND : O_TRUNC), 0644));
             break;
         case R_ERR_OUT: case R_DUP: {
             char *end = NULL;
@@ -88,11 +91,11 @@ redir_prepare(const cmd_t *cmd, int fds[3], int input, int output)
                 errno = EBADF;
                 goto fail;
             }
-            fd = dup(fds[source] >= 0 ? fds[source] : (int)source);
+            fd = sh_save_fd(fds[source] >= 0 ? fds[source] : (int)source);
             break;
         }
         }
-        if (fd < 0 || (fd = private_fd(fd)) < 0) {
+        if (fd < 0) {
             dprintf(fds[2]>=0 ? fds[2] : STDERR_FILENO, "stsh: redirect %s: %s\n",
                     r->kind==R_HERE ? "heredoc" : text ? text : "2>&1", strerror(errno));
             goto cleanup;
@@ -155,39 +158,85 @@ sh_reap_background(void)
     }
 }
 
+static const char *
+command_path(char **envp)
+{
+    for (int i = 0; envp && envp[i]; i++)
+        if (!strncmp(envp[i], "PATH=", 5))
+            return envp[i][5] ? envp[i] + 5 : STSH_DEFAULT_PATH;
+    return STSH_DEFAULT_PATH;
+}
+
+/* Explicit paths stand alone. Otherwise skip empty PATH components (no
+ * implicit cwd), then try the app bundle once. Never truncate a candidate. */
+static const char *
+next_candidate(const char *name, const char **path, char full[STSH_COMMAND_SIZE])
+{
+    if (!*path || !*name) return NULL;
+    if (strchr(name, '/')) {
+        *path = NULL;
+        return name;
+    }
+    size_t n = strlen(name);
+    while (**path) {
+        const char *dir = *path;
+        size_t len = strcspn(dir, ":");
+        *path = dir + len;
+        if (**path) (*path)++;
+        if (!len || len + n + 2 > STSH_COMMAND_SIZE) continue;
+        memcpy(full, dir, len);
+        full[len] = '/';
+        memcpy(full + len + 1, name, n + 1);
+        return full;
+    }
+    *path = NULL;
+    static const char apps[] = STSH_APPS "/";
+    size_t prefix = sizeof(apps) - 1;
+    if (prefix + 2 * n + 2 > STSH_COMMAND_SIZE) return NULL;
+    memcpy(full, apps, prefix);
+    memcpy(full + prefix, name, n);
+    full[prefix + n] = '/';
+    memcpy(full + prefix + n + 1, name, n + 1);
+    return full;
+}
+
+const char *
+sh_find_command(const char *name, char full[STSH_COMMAND_SIZE])
+{
+    const char *path = command_path(env_as_array()), *candidate;
+    struct stat st;
+    while ((candidate = next_candidate(name, &path, full)))
+        if (access(candidate, X_OK) == 0 &&
+            stat(candidate, &st) == 0 && S_ISREG(st.st_mode))
+            return candidate;
+    return NULL;
+}
+
+/* The old fork image cannot probe files. Try execve directly, including
+ * later candidates when an earlier one exists but fails to load. */
+void
+sh_exec(char **argv, char **envp)
+{
+    char full[STSH_COMMAND_SIZE];
+    const char *path = command_path(envp), *candidate;
+    int error = ENOENT;
+    while ((candidate = next_candidate(argv[0], &path, full))) {
+        execve(candidate, argv, envp);
+        if (error == ENOENT) error = errno;
+    }
+    errno = error;
+}
+
 static void
 exec_cmd(cmd_t *cmd, char **envp)
 {
-    char full[512];
     if (cmd->bootstrap) {
         char *av[]={STSH_PATH,"--state-v1",cmd->bootstrap,NULL};
         execve(STSH_PATH,av,envp);
         _exit(127);
     }
-    const char *name = cmd->argv[0];
-    if (!name) _exit(125);
-    if (strchr(name, '/')) {
-        execve(name, cmd->argv, envp);
-    } else {
-        const char *path = NULL;
-        for (int i = 0; envp && envp[i]; i++)
-            if (!strncmp(envp[i], "PATH=", 5)) { path = envp[i] + 5; break; }
-        if (!path || !*path) path = "/bin:/usr/bin";
-        const char *p = path;
-        while (*p) {
-            const char *e = strchr(p, ':');
-            size_t len = e ? (size_t)(e - p) : strlen(p);
-            if (len && len + strlen(name) + 2 < sizeof(full)) {
-                memcpy(full, p, len); full[len] = '/';
-                strcpy(full + len + 1, name);
-                execve(full, cmd->argv, envp);
-            }
-            if (!e) break;
-            p = e + 1;
-        }
-        if (snprintf(full, sizeof(full), "/apps/%s/%s", name, name) < (int)sizeof(full))
-            execve(full, cmd->argv, envp);
-    }
+    if (!cmd->argv[0]) _exit(125);
+    sh_exec(cmd->argv, envp);
     _exit(127);
 }
 

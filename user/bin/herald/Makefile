@@ -18,7 +18,7 @@ LDFLAGS = -static -no-pie -L$(BEARSSL)/lib -L$(BEARSSL)/lib64 -lbearssl
 LIBELEVATE = ../../lib/libinstall/libelevate.a
 
 SRCS = main.c tar.c verify.c manifest.c db.c net.c repo.c transaction.c
-HDRS = tar.h verify.h manifest.h db.h net.h repo.h transaction.h
+HDRS = dirs.h tar.h verify.h manifest.h db.h net.h repo.h transaction.h ../../lib/aegis_sync.h
 
 # OUT is overridable so cross-arch builds write to a distinct path. Sharing one
 # herald.elf let the arm64 build clobber the native binary; make then saw it as
@@ -32,14 +32,14 @@ $(OUT): $(SRCS) $(HDRS) $(LIBELEVATE)
 $(LIBELEVATE): ../../lib/libinstall/install_elevate.c ../../lib/libinstall/install_elevate.h ../../lib/libinstall/admin_targets.h
 	$(MAKE) -C ../../lib/libinstall libelevate.a CC="$(CC)"
 
-# Host-side parser regression checks (no musl, no BearSSL — plain cc). The
-# trusted key is stubbed since nothing under test verifies a signature.
-selftest: selftest.c manifest.c repo.c manifest.h repo.h
+# Host-side parser and database checks (plain cc, no musl or BearSSL).
+# No test verifies a signature, so use a stub key.
+selftest: selftest.c manifest.c repo.c db.c manifest.h repo.h db.h dirs.h
 	@mkdir -p .selftest
 	@printf 'static const unsigned char herald_trusted_key[65] = {0x04};\n' \
 	    > .selftest/trusted_key.h
 	cc -O1 -g -Wall -Wextra -I.selftest -DHERALD_ARCH='"$(HERALD_ARCH)"' \
-	    -o .selftest/selftest selftest.c manifest.c repo.c
+	    -o .selftest/selftest selftest.c manifest.c repo.c db.c
 	@./.selftest/selftest
 
 clean:

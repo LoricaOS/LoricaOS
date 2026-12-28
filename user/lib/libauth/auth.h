@@ -28,13 +28,6 @@ int auth_check(const char *username, const char *password,
  * SAME process. Returns 0 on success, -1 on any failure; never exec on failure. */
 int auth_set_identity(int uid, int gid);
 
-/* Legacy stub from the pre-46c exec_caps model. The Phase 46c cap-policy
- * redesign moved capability declaration into /etc/aegis/caps.d/<binary>
- * files read by the kernel at execve time, so this function no longer
- * pre-registers anything. Kept as a no-op so callers in libcitadel /
- * libauth that still reference it don't have to be touched in lockstep. */
-void auth_grant_shell_caps(void);
-
 /* Bind the just-authenticated identity in THIS process before switching it.
  * Returns 0 on success, -1 on failure. This is NOT admin authorization.
  * Independent children lose authentication/binding; authenticate -> bind ->

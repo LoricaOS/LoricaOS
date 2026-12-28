@@ -8,7 +8,7 @@ BEARSSL    = ../../../build/bearssl-install
 
 all: $(TARGET)
 
-$(TARGET): main.c $(LIBINSTALL)
+$(TARGET): main.c ../../lib/aegis_power.h ../../lib/boot_cmdline.h $(LIBINSTALL)
 	$(CC) $(CFLAGS) -o $@ main.c -L../../lib/libinstall -linstall -L$(BEARSSL)/lib -lbearssl
 
 $(LIBINSTALL):

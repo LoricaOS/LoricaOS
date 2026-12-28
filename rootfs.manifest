@@ -14,8 +14,7 @@ build/musl-dynamic/usr/lib/libc.so  /lib/ld-musl-x86_64.so.1
 
 # Core system binaries
 user/bin/shell/shell.elf        /bin/sh
-# C++ runtime smoke test (browser-port P1 gate) — built with the Aegis C++
-# cross toolchain (GCC 15.1 musl). Proves exceptions/RTTI/STL/iostream on Aegis.
+# make migration-test checks the C++ runtime results in the live guest.
 build/cpptest                   /bin/cpptest
 user/bin/login/login.elf        /bin/login
 user/bin/vigil/vigil            /bin/vigil
@@ -29,17 +28,16 @@ user/bin/sshd/sshd.elf          /bin/sshd
 build/tinyssh/tinysshd          /bin/tinysshd
 build/tinyssh/tinysshd-makekey  /bin/tinysshd-makekey
 
-# herald — package manager (links BearSSL). Signed sample package + its
-# detached signature are staged for the demo and tests/tests/herald_test.rs.
+# Herald's demo package and detached signature are optional on keyless builds.
 user/bin/herald/herald.elf      /bin/herald
 user/bin/lorica-update/lorica-update.elf /bin/lorica-update
 build/herald-sample.hpkg        /usr/share/herald/sample.hpkg
 build/herald-sample.hpkg.sig    /usr/share/herald/sample.hpkg.sig
 
-# Signed system-update staging. lorica-update copies only a validated kernel
-# from this INSTALL-protected tree to the fixed ESP slots.
+# Signed system-update staging. lorica-update checks this kernel against
+# the installed primary before completing the package transaction.
 build/aegis-stripped.elf         /etc/aegis/update/aegis.elf
-KERNEL_VERSION                   /etc/aegis/update/kernel-version
+build/kernel-version             /etc/aegis/update/kernel-version
 build/lorica-release             /etc/lorica-release
 build/lorica-release.db          /etc/aegis/herald/db
 
@@ -79,8 +77,7 @@ vendor/coreutils/bin/ln              /bin/ln
 vendor/coreutils/bin/chmod        /bin/chmod
 vendor/coreutils/bin/chown        /bin/chown
 vendor/coreutils/bin/readlink  /bin/readlink
-# poll-test is used by tests/tests/poll_concurrent_pollers_test.rs (test ISOs
-# share this rootfs). The older /bin/polltest had no test references — dropped.
+# make migration-test exercises two simultaneous pipe readers.
 user/bin/poll-test/poll-test.elf /bin/poll-test
 
 # Coreutils added in 1.0.3
@@ -118,8 +115,8 @@ user/bin/sockreftest/sockreftest.elf /bin/sockreftest
 user/bin/fdpasstest/fdpasstest.elf /bin/fdpasstest
 user/bin/captest/captest.elf    /bin/captest
 user/bin/selftest/selftest.elf  /bin/selftest
-# FFmpeg-port smoke test (cmdline-gated vigil service; media fetched into
-# build/ by tools/ffsmoke-test.sh — both skipped from the image when absent)
+# FFmpeg smoke test. The ffsmoke boot option runs the service, and
+# tools/ffsmoke-test.sh generates a local clip when needed.
 user/bin/ffsmoke/ffsmoke.elf    /bin/ffsmoke
 build/ffsmoke-media/clip.mp4    /usr/share/ffsmoke/clip.mp4
 user/bin/cowtest/cowtest.elf    /bin/cowtest

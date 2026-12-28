@@ -1,13 +1,10 @@
-#include <sys/syscall.h>
-#include <unistd.h>
 #include <stdio.h>
+#include <unistd.h>
 
 int main(void)
 {
-    long r = syscall(169, 1L);  /* sys_reboot(1) = keyboard reset reboot */
-    if (r < 0) {
-        perror("reboot");
-        return 1;
-    }
-    return 0;
+    /* Use the same Vigil service teardown as shutdown. */
+    execl("/bin/shutdown", "shutdown", "-r", (char *)NULL);
+    perror("reboot: /bin/shutdown");
+    return 1;
 }

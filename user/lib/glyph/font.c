@@ -1,11 +1,12 @@
 /* font.c -- TTF vector font renderer using stb_truetype
  *
- * Loads TTF files from disk, bakes ASCII glyphs into bitmap atlases
+ * Loads TTF files from disk, bakes UI glyphs into bitmap atlases
  * at requested pixel sizes, and renders anti-aliased text by alpha-
  * blending glyph coverage over existing surface pixels.
  */
 #include "font.h"
 #include "glyph_theme.h"
+#include "text_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@ typedef struct {
     int line_height;  /* ascent - descent + line_gap */
     unsigned char *atlas;  /* ATLAS_W x ATLAS_H alpha bitmap */
     stbtt_bakedchar cdata[NUM_CHARS];
+    stbtt_bakedchar dash, ellipsis;
 } baked_size_t;
 
 struct font {
@@ -171,6 +173,24 @@ font_bake(font_t *f, int size_px)
          * Missing chars will render as empty space. */
     }
 
+    /* Append the two non-ASCII marks below the existing ASCII rows. Each
+     * additional bake reports its coordinates relative to its own first row. */
+    if (ret > 0) {
+        const int marks[] = { 0x2014, 0x2026 };
+        stbtt_bakedchar *glyphs[] = { &bs->dash, &bs->ellipsis };
+        int row = ret;
+        for (int i = 0; i < 2 && row < ATLAS_H; i++) {
+            stbtt_bakedchar *bc = glyphs[i];
+            int rows = stbtt_BakeFontBitmap(f->ttf_data, 0, (float)size_px,
+                                            bs->atlas + row * ATLAS_W, ATLAS_W,
+                                            ATLAS_H - row, marks[i], 1, bc);
+            if (rows <= 0) break;
+            bc->y0 += row;
+            bc->y1 += row;
+            row += rows;
+        }
+    }
+
     /* Compute scaled vertical metrics */
     int asc, desc, lgap;
     stbtt_GetFontVMetrics(&f->info, &asc, &desc, &lgap);
@@ -189,6 +209,15 @@ font_height(font_t *f, int size_px)
     return bs ? bs->line_height : 0;
 }
 
+static stbtt_bakedchar *
+lookup_char(baked_size_t *bs, int ch)
+{
+    if (ch == 0x2014) return &bs->dash;
+    if (ch == 0x2026) return &bs->ellipsis;
+    if (ch < FIRST_CHAR || ch >= FIRST_CHAR + NUM_CHARS) return NULL;
+    return &bs->cdata[ch - FIRST_CHAR];
+}
+
 int
 font_text_width(font_t *f, int size_px, const char *text)
 {
@@ -198,32 +227,19 @@ font_text_width(font_t *f, int size_px, const char *text)
 
     int width = 0;
     while (*text) {
-        int ch = (unsigned char)*text;
-        if (ch >= FIRST_CHAR && ch < FIRST_CHAR + NUM_CHARS) {
-            stbtt_bakedchar *bc = &bs->cdata[ch - FIRST_CHAR];
+        stbtt_bakedchar *bc = lookup_char(bs, next_text_char(&text));
+        if (bc)
             width += (int)(bc->xadvance + 0.5f);
-        }
-        text++;
     }
     return width;
 }
 
-int
-font_draw_char(surface_t *s, font_t *f, int size_px,
-               int x, int y, char ch, uint32_t color)
+static int
+draw_baked_char(surface_t *s, baked_size_t *bs, int x, int y, int ch, uint32_t color)
 {
-    if (!s || !f)
+    stbtt_bakedchar *bc = lookup_char(bs, ch);
+    if (!bc)
         return 0;
-
-    baked_size_t *bs = find_or_bake(f, size_px);
-    if (!bs)
-        return 0;
-
-    int ci = (unsigned char)ch;
-    if (ci < FIRST_CHAR || ci >= FIRST_CHAR + NUM_CHARS)
-        return 0;
-
-    stbtt_bakedchar *bc = &bs->cdata[ci - FIRST_CHAR];
 
     /* Glyph bounding box in atlas */
     int gw = bc->x1 - bc->x0;
@@ -273,6 +289,16 @@ font_draw_char(surface_t *s, font_t *f, int size_px,
     return (int)(bc->xadvance + 0.5f);
 }
 
+int
+font_draw_char(surface_t *s, font_t *f, int size_px,
+               int x, int y, char ch, uint32_t color)
+{
+    if (!s || !f)
+        return 0;
+    baked_size_t *bs = find_or_bake(f, size_px);
+    return bs ? draw_baked_char(s, bs, x, y, (unsigned char)ch, color) : 0;
+}
+
 void
 font_draw_text(surface_t *s, font_t *f, int size_px,
                int x, int y, const char *text, uint32_t color)
@@ -280,11 +306,11 @@ font_draw_text(surface_t *s, font_t *f, int size_px,
     if (!s || !f || !text)
         return;
 
-    while (*text) {
-        int advance = font_draw_char(s, f, size_px, x, y, *text, color);
-        x += advance;
-        text++;
-    }
+    baked_size_t *bs = find_or_bake(f, size_px);
+    if (!bs)
+        return;
+    while (*text)
+        x += draw_baked_char(s, bs, x, y, next_text_char(&text), color);
 }
 
 void
@@ -298,8 +324,8 @@ font_init(void)
     g_font_ui = NULL;
     g_font_mono = NULL;
 
-    /* Try loading UI font (Inter) */
-    g_font_ui = font_load("/usr/share/fonts/Inter-Regular.ttf");
+    /* Try loading UI font (Lorica Sans) */
+    g_font_ui = font_load("/usr/share/fonts/LoricaSans-Regular.ttf");
     if (g_font_ui) {
         font_bake(g_font_ui, 11);
         font_bake(g_font_ui, 12);
@@ -309,8 +335,8 @@ font_init(void)
         font_bake(g_font_ui, 20);
     }
 
-    /* Try loading monospace font (JetBrains Mono) */
-    g_font_mono = font_load("/usr/share/fonts/JetBrainsMono-Regular.ttf");
+    /* Try loading monospace font (Lorica Mono) */
+    g_font_mono = font_load("/usr/share/fonts/LoricaMono-Regular.ttf");
     if (g_font_mono) {
         font_bake(g_font_mono, 14);
         font_bake(g_font_mono, 16);

@@ -28,8 +28,7 @@ typedef struct {
 } glyph_app_t;
 
 /* Scan /apps; fill out[] (up to max), sorted by display name.
- * Bundles whose ELF is missing are skipped (e.g. gui-installer after
- * vigil removes it on an installed system). Returns the count. */
+ * Bundles whose ELF is missing are skipped. Returns the count. */
 int glyph_apps_scan(glyph_app_t *out, int max);
 
 /* Look up one bundle by id. Returns 1 and fills *out, or 0. */

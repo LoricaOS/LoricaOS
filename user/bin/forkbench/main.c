@@ -26,6 +26,7 @@
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
+#include "../../lib/boot_cmdline.h"
 
 #define REGION_MB 64
 #define ITERS     20
@@ -42,18 +43,6 @@ static void con_num(uint64_t n)
     con(&b[i + 1]);
 }
 
-static int forkbench_on_cmdline(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "forkbench") != 0;
-}
-
 static uint64_t now_ns(void)
 {
     struct timespec ts;
@@ -63,7 +52,7 @@ static uint64_t now_ns(void)
 
 int main(void)
 {
-    if (!forkbench_on_cmdline())
+    if (!boot_has_token("forkbench"))
         return 0;
 
     int c = open("/dev/console", O_WRONLY);

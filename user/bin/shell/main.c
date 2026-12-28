@@ -78,17 +78,23 @@ close_fds(int fds[3])
     for (int i=0;i<3;i++) if (fds[i]>=0) { close(fds[i]); fds[i]=-1; }
 }
 
+static int
+save_fd(int fd)
+{
+    return fcntl(fd,F_DUPFD_CLOEXEC,3);
+}
+
 /* All authority-gated opens and ordered snapshots happen before fork. */
 static int
 prepare(cmd_t *cmd, int fds[3], int input, int output)
 {
     fds[0]=fds[1]=fds[2]=-1;
-    if (input>=0 && (fds[0]=dup(input))<0) goto fail;
-    if (output>=0 && (fds[1]=dup(output))<0) goto fail;
+    if (input>=0 && (fds[0]=save_fd(input))<0) goto fail;
+    if (output>=0 && (fds[1]=save_fd(output))<0) goto fail;
     for (int i=0;i<cmd->nr;i++) {
         redir_t *r=&cmd->redirs[i];
         int target=r->kind==R_IN ? 0 : r->kind==R_ERR_OUT ? 2 : 1;
-        int fd=r->kind==R_ERR_OUT ? dup(fds[1]>=0 ? fds[1] : 1) :
+        int fd=r->kind==R_ERR_OUT ? save_fd(fds[1]>=0 ? fds[1] : 1) :
             open(r->path,r->kind==R_IN ? O_RDONLY : O_WRONLY|O_CREAT|
                  (r->kind==R_APPEND ? O_APPEND : O_TRUNC),0644);
         if (fd<0) {
@@ -118,6 +124,7 @@ exec_cmd(char **argv)
     if (strchr(argv[0],'/')) execve(argv[0],argv,g_envp);
     else if (snprintf(path,sizeof path,"/bin/%s",argv[0])<(int)sizeof path)
         execve(path,argv,g_envp);
+    else errno=ENAMETOOLONG;
     /* Return only on failure. Fork callers must exit without writing; an
      * in-process `exec` builtin still has authority to report its own error. */
 }
@@ -170,9 +177,8 @@ run_pipeline(cmd_t *cmds, int n)
         }
     }
     for (int j=0;j<np;j++) { close(pipes[j][0]); close(pipes[j][1]); }
-    int tty=g_jobcontrol && isatty(0);
-    pid_t oldfg=tty ? tcgetpgrp(0) : -1;
-    if (tty && tcsetpgrp(0,pids[0])<0) perror("shell: foreground");
+    pid_t oldfg=g_jobcontrol ? tcgetpgrp(0) : -1;
+    if (g_jobcontrol && tcsetpgrp(0,pids[0])<0) perror("shell: foreground");
     int rc=1;
     for (int i=0;i<n;i++) rc=wait_child(pids[i]);
     if (oldfg>=0 && tcsetpgrp(0,oldfg)<0) perror("shell: restore foreground");
@@ -186,31 +192,82 @@ fail:
 }
 
 static int
-run_line(char *line)
+run_builtin(char **av, int status)
+{
+    if (!strcmp(av[0],"exec")) {
+        if (!av[1]) { fprintf(stderr,"usage: exec command\n"); return 2; }
+        exec_cmd(av+1);
+        perror("shell: exec");
+        return 127;
+    }
+    if (av[2] || (av[1] && !strcmp(av[0],"help"))) {
+        fprintf(stderr,"%s: too many arguments\n",av[0]); return 2;
+    }
+    if (!strcmp(av[0],"exit")) {
+        if (!av[1]) exit(status);
+        char *end;
+        errno=0;
+        long code=strtol(av[1],&end,10);
+        if (errno || *end) { fprintf(stderr,"exit: numeric status required\n"); exit(2); }
+        exit((unsigned char)code);
+    }
+    if (!strcmp(av[0],"cd")) {
+        if (chdir(av[1] ? av[1] : "/")<0) { perror("cd"); return 1; }
+        return 0;
+    }
+    return dprintf(1,"Builtins: cd [path], exit [n], exec command, help\n")<0;
+}
+
+static int
+run_line(char *line, int status)
 {
     cmd_t cmds[MAX_PIPELINE];
     int n=parse_pipeline(line,cmds);
     if (n<0) { fprintf(stderr,"shell: invalid or excessive command/pipeline\n"); return 2; }
-    if (!n) return 0;
-    if (n==1 && !strcmp(cmds[0].argv[0],"exec") && cmds[0].argv[1]) {
-        int fds[3];
-        if (prepare(&cmds[0],fds,-1,-1)<0) return 1;
-        if (install(fds)<0) { perror("shell: exec descriptors"); close_fds(fds); return 1; }
-        close_fds(fds);
-        exec_cmd(&cmds[0].argv[1]);
-        perror("shell: exec");
-        return 127;
+    if (!n) return status;
+    char **av=cmds[0].argv;
+    if (n!=1 || (strcmp(av[0],"exec") && strcmp(av[0],"exit") &&
+                 strcmp(av[0],"cd") && strcmp(av[0],"help")))
+        return run_pipeline(cmds,n);
+    if (!cmds[0].nr) return run_builtin(av,status);
+
+    /* A failed exec is still the shell. Restore even partially installed
+     * redirections before reading the next command. */
+    int fds[3], saved[3]={-1,-1,-1};
+    if (prepare(&cmds[0],fds,-1,-1)<0) return 1;
+    for (int i=0;i<3;i++) if (fds[i]>=0 && (saved[i]=save_fd(i))<0) {
+        perror("shell: save descriptors");
+        close_fds(fds); close_fds(saved); return 1;
     }
-    if (n==1 && !cmds[0].nr) {
-        char **av=cmds[0].argv;
-        if (!strcmp(av[0],"exit")) exit(av[1] ? atoi(av[1]) : 0);
-        if (!strcmp(av[0],"cd")) {
-            if (chdir(av[1] ? av[1] : "/")<0) { perror("cd"); return 1; }
-            return 0;
-        }
-        if (!strcmp(av[0],"help")) { puts("Builtins: cd [path], exit [n], exec command, help"); return 0; }
+    int installed=install(fds);
+    if (installed<0) perror("shell: install descriptors");
+    close_fds(fds);
+    int rc=installed<0 ? 1 : run_builtin(av,status);
+    if (install(saved)<0) { perror("shell: restore descriptors"); exit(1); }
+    close_fds(saved);
+    return rc;
+}
+
+/* Do not read ahead into a command's stdin. Drain a malformed record through
+ * its newline so neither the prefix nor the tail can become a command. */
+static int
+read_line(char line[LINE_SIZE])
+{
+    size_t used=0;
+    int invalid=0;
+    for (;;) {
+        char c;
+        ssize_t n=read(0,&c,1);
+        if (n<0 && errno==EINTR) continue;
+        if (n<0) { perror("shell: read"); return -1; }
+        if (!n && !used && !invalid) return 0;
+        if (!n || c=='\n') break;
+        if (!c || used==LINE_SIZE-1) invalid=1;
+        else line[used++]=c;
     }
-    return run_pipeline(cmds,n);
+    if (invalid) { fprintf(stderr,"shell: invalid or excessive command\n"); return 2; }
+    line[used]='\0';
+    return 1;
 }
 
 int
@@ -226,23 +283,29 @@ main(int argc, char **argv, char **envp)
         if (fd!=i) close(fd);
     }
     char line[LINE_SIZE];
-    if (argc>=3 && !strcmp(argv[1],"-c")) {
+    if (argc>=2 && !strcmp(argv[1],"-c")) {
+        if (argc<3) { fprintf(stderr,"shell: -c requires a command\n"); return 2; }
         if (strlen(argv[2])>=sizeof line) { fprintf(stderr,"shell: command too large\n"); return 2; }
         strcpy(line,argv[2]);
-        return run_line(line);
+        return run_line(line,0);
     }
-    g_jobcontrol=isatty(0);
+    /* Aegis 1.6.0 returns a default window size even for pipes, so musl's
+     * isatty probe can succeed there. TCGETS requires an actual terminal. */
+    struct termios attrs;
+    g_jobcontrol=tcgetattr(0,&attrs)==0;
     if (g_jobcontrol) {
         struct sigaction sa;
         memset(&sa,0,sizeof sa); sa.sa_handler=SIG_IGN;
         sigaction(SIGTTOU,&sa,NULL);
+        if (dprintf(1,"[SHELL] LoricaOS shell ready\n")<0) return 1;
     }
-    puts("[SHELL] LoricaOS shell ready");
     int status=0;
     for (;;) {
-        if (write(1,"# ",2)<0) break;
-        if (!fgets(line,sizeof line,stdin)) break;
-        status=run_line(line);
+        if (g_jobcontrol && dprintf(1,"# ")<0) return 1;
+        int result=read_line(line);
+        if (result<0) return 1;
+        if (!result) break;
+        status=result==2 ? 2 : run_line(line,status);
     }
     return status;
 }

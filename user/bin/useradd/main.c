@@ -12,15 +12,17 @@
  *
  *   useradd [-m|-M] [-s <shell>] <username>
  */
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <termios.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
 #include "libinstall.h"
+#include "password_input.h"
 
 #ifndef O_APPEND
 #define O_APPEND 0x400
@@ -29,79 +31,44 @@
 #define DEFAULT_SHELL "/bin/stsh"
 #define UID_MIN       1000
 
-/* Prompt with echo off; returns length. (Same pattern as adminpw/installer.) */
-static int read_password(const char *prompt, char *buf, int bufsz)
-{
-    struct termios t;
-    int have_tty = (tcgetattr(0, &t) == 0);
-    struct termios t_raw = t;
-    if (have_tty) {
-        t_raw.c_lflag &= ~(unsigned)(ECHO | ICANON);
-        tcsetattr(0, TCSANOW, &t_raw);
-    }
-    printf("%s", prompt);
-    fflush(stdout);
-    int i = 0;
-    char c;
-    while (i < bufsz - 1 && read(0, &c, 1) == 1) {
-        if (c == '\n' || c == '\r') break;
-        if (c == '\b' || c == 127) {
-            if (i > 0) { i--; write(1, "\b \b", 3); }
-            continue;
-        }
-        buf[i++] = c;
-        write(1, "*", 1);
-    }
-    buf[i] = '\0';
-    printf("\n");
-    if (have_tty)
-        tcsetattr(0, TCSANOW, &t);
-    return i;
-}
+#define PASSWD_SIZE 256
 
-/* Scan /etc/passwd. Sets *taken=1 if `username` already has a line, and
- * *max_uid to the highest uid seen at/above UID_MIN (so the next account gets
- * a fresh id without colliding with an existing one). Returns 0, or -1 if
- * /etc/passwd can't be read. */
-static int scan_passwd(const char *username, int *taken, int *max_uid)
+/* login reads passwd into 256 bytes. Never append after a partial record
+ * or a failed scan. Check shadow and group too, since a failed provisioning
+ * run can leave entries in just one file. UID and private GID must be free. */
+static int scan_accounts(const char *path, const char *username, int *max_id)
 {
-    *taken = 0;
-    *max_uid = UID_MIN - 1;
-    FILE *f = fopen("/etc/passwd", "r");
-    if (!f)
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "useradd: cannot read %s\n", path);
         return -1;
-    char line[512];
-    size_t ulen = strlen(username);
-    while (fgets(line, sizeof(line), f)) {
-        /* name is up to the first ':'. */
+    }
+    char line[1024];
+    int line_size = !strcmp(path, "/etc/passwd") ? PASSWD_SIZE : sizeof(line);
+    int invalid = 0, taken = 0;
+    while (fgets(line, line_size, f)) {
+        if (!strchr(line, '\n')) { invalid = 1; break; }
+        if (line[0] == '#' || line[0] == '\n') continue;
         char *colon = strchr(line, ':');
-        if (!colon)
-            continue;
-        if ((size_t)(colon - line) == ulen &&
-            strncmp(line, username, ulen) == 0)
-            *taken = 1;
-        /* uid is the 3rd field: name:x:uid:... */
-        char *p = colon + 1;                 /* password field */
-        p = strchr(p, ':');
-        if (!p) continue;
-        int uid = atoi(p + 1);
-        if (uid >= UID_MIN && uid > *max_uid)
-            *max_uid = uid;
+        if (!colon) { invalid = 1; break; }
+        *colon = '\0';
+        if (!strcmp(line, username)) { taken = 1; break; }
+        if (!max_id) continue;  /* shadow has no numeric ID */
+        char *p = strchr(colon + 1, ':');
+        if (!p || p[1] < '0' || p[1] > '9') { invalid = 1; break; }
+        char *end;
+        errno = 0;
+        long id = strtol(p + 1, &end, 10);
+        if (errno || *end != ':' || id > UINT16_MAX) { invalid = 1; break; }
+        if (id > *max_id) *max_id = (int)id;
     }
-    fclose(f);
-    return 0;
-}
-
-/* Append one line to `path` (create if absent). Returns 0 / -1. */
-static int append_line(const char *path, const char *line)
-{
-    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT);
-    if (fd < 0)
-        return -1;
-    size_t n = strlen(line);
-    int rc = (write(fd, line, n) == (ssize_t)n) ? 0 : -1;
-    close(fd);
-    return rc;
+    if (ferror(f)) invalid = 1;
+    if (fclose(f) != 0) invalid = 1;
+    if (invalid)
+        fprintf(stderr, "useradd: incomplete or invalid %s\n", path);
+    else if (taken)
+        fprintf(stderr, "useradd: '%s' already exists in %s\n", username, path);
+    return invalid || taken ? -1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -110,12 +77,6 @@ int main(int argc, char **argv)
         install_admin_enter("/bin/useradd", &argc, &argv, NULL) != 0) {
         fprintf(stderr, "useradd: administrator authorization failed\n");
         return 1;
-    }
-    /* Restore cooked mode — stsh leaves the terminal raw. */
-    struct termios cooked;
-    if (tcgetattr(0, &cooked) == 0) {
-        cooked.c_lflag |= (unsigned)(ECHO | ICANON | ISIG);
-        tcsetattr(0, TCSANOW, &cooked);
     }
 
     int make_home = 1;                         /* default: always create home */
@@ -155,25 +116,37 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int taken = 0, max_uid = 0;
-    if (scan_passwd(username, &taken, &max_uid) < 0) {
-        fprintf(stderr, "useradd: cannot read /etc/passwd\n");
+    int max_id = UID_MIN - 1;
+    if (scan_accounts("/etc/passwd", username, &max_id) ||
+        scan_accounts("/etc/group", username, &max_id) ||
+        scan_accounts("/etc/shadow", username, NULL))
+        return 1;
+    /* Aegis stores ext2 owner and group IDs in 16 bits. */
+    if (max_id == UINT16_MAX) {
+        fprintf(stderr, "useradd: no higher uid/gid available\n");
         return 1;
     }
-    if (taken) {
-        fprintf(stderr, "useradd: user '%s' already exists\n", username);
+    int uid = max_id + 1;
+    char passwd[PASSWD_SIZE];
+    int n = snprintf(passwd, sizeof(passwd), "%s:x:%d:%d:%s:/home/%s:%s\n",
+                     username, uid, uid, username, username, shell);
+    if (shell[0] != '/' || strpbrk(shell, ":\r\n") ||
+        n < 0 || n >= (int)sizeof(passwd)) {
+        fprintf(stderr, "useradd: invalid shell or passwd entry too long\n");
         return 1;
     }
-    int uid = max_uid + 1;                      /* first free id >= UID_MIN */
 
     char pw[128], confirm[128];
     int rc = 1;
-    if (read_password("New password: ", pw, sizeof(pw)) <= 0) {
+    int len = install_prompt("New password: ", pw, sizeof(pw), INPUT_MASKED);
+    if (len < 0) goto out;
+    if (len == 0) {
         fprintf(stderr, "useradd: empty password\n");
         goto out;
     }
-    if (read_password("Retype password: ", confirm, sizeof(confirm)) <= 0 ||
-        strcmp(pw, confirm) != 0) {
+    if (install_prompt("Retype password: ", confirm, sizeof(confirm), INPUT_MASKED) < 0)
+        goto out;
+    if (strcmp(pw, confirm) != 0) {
         fprintf(stderr, "useradd: passwords do not match\n");
         goto out;
     }
@@ -184,26 +157,31 @@ int main(int argc, char **argv)
         goto out;
     }
 
-    /* Append the account lines. passwd/group are ordinary files; shadow is
-     * AUTH-gated by the kernel. Written before the home so a chown failure
-     * doesn't leave a half-registered account with no credentials. */
-    char line[600];
-    snprintf(line, sizeof(line), "%s:x:%d:%d:%s:/home/%s:%s\n",
-             username, uid, uid, username, username, shell);
-    if (append_line("/etc/passwd", line) < 0) {
-        fprintf(stderr, "useradd: write /etc/passwd failed\n");
+    char shadow[512], group[80];
+    n = snprintf(shadow, sizeof(shadow), "%s:%s:19814:0:99999:7:::\n", username, hash);
+    if (n < 0 || n >= (int)sizeof(shadow) || !hash[0] || strpbrk(hash, ":\r\n")) {
+        fprintf(stderr, "useradd: invalid shadow record\n");
         goto out;
     }
-    snprintf(line, sizeof(line), "%s:%s:19814:0:99999:7:::\n", username, hash);
-    if (append_line("/etc/shadow", line) < 0) {
-        fprintf(stderr, "useradd: write /etc/shadow failed "
-                        "(need an admin session?)\n");
+    n = snprintf(group, sizeof(group), "%s:x:%d:\n", username, uid);
+    if (n < 0 || n >= (int)sizeof(group)) {
+        fprintf(stderr, "useradd: invalid group record\n");
         goto out;
     }
-    snprintf(line, sizeof(line), "%s:x:%d:\n", username, uid);
-    if (append_line("/etc/group", line) < 0) {
-        fprintf(stderr, "useradd: write /etc/group failed\n");
-        goto out;
+
+    /* Append only to the existing databases. Publish the login last, after
+     * both supporting records have been flushed and closed. */
+    const struct { const char *path, *text; } records[] = {
+        { "/etc/group", group },
+        { "/etc/shadow", shadow },
+        { "/etc/passwd", passwd },
+    };
+    for (size_t i = 0; i < sizeof(records) / sizeof(records[0]); i++) {
+        if (install_write_account_file(records[i].path, records[i].text, O_APPEND, 0)) {
+            fprintf(stderr, "useradd: could not save %s, check for partial account "
+                            "records before retrying\n", records[i].path);
+            goto out;
+        }
     }
 
     if (make_home) {
@@ -220,7 +198,7 @@ int main(int argc, char **argv)
            username, uid, make_home ? " with home" : "");
     rc = 0;
 out:
-    memset(pw, 0, sizeof(pw));
-    memset(confirm, 0, sizeof(confirm));
+    wipe_secret(pw, sizeof(pw));
+    wipe_secret(confirm, sizeof(confirm));
     return rc;
 }

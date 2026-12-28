@@ -169,7 +169,7 @@ int ext2_grow(ext2_grow_io_fn io, void *ctx, uint64_t target_sectors,
     ro_compat = rd32(sb, 100);
     if (old_blocks == 0 || blocks_per_group == 0 ||
         blocks_per_group > EXT2_BLOCK_SIZE * 8u ||
-        inodes_per_group == 0 || inodes_per_group > 65535u ||
+        inodes_per_group == 0 || inodes_per_group > EXT2_BLOCK_SIZE * 8u ||
         inode_size < 128 || inode_size > EXT2_BLOCK_SIZE ||
         (inode_size & (inode_size - 1)) != 0 || reserved_gdt > 64 ||
         !(compat & EXT2_FEATURE_RESIZE_INO) ||
@@ -189,10 +189,8 @@ int ext2_grow(ext2_grow_io_fn io, void *ctx, uint64_t target_sectors,
             partition_blocks = UINT32_MAX;
         target_blocks = (uint32_t)partition_blocks;
     }
-    if (target_blocks <= old_blocks) {
-        if (grown_sectors) *grown_sectors = (uint64_t)old_blocks * SECTORS_PER_BLOCK;
-        return 0;
-    }
+    if (target_blocks < old_blocks)
+        return fail(error_out, "root partition is smaller than the live image");
 
     groups = (target_blocks + blocks_per_group - 1) / blocks_per_group;
     if (groups > EXT2_MAX_GROUPS || groups * EXT2_DESC_SIZE > EXT2_BLOCK_SIZE)
@@ -214,6 +212,43 @@ int ext2_grow(ext2_grow_io_fn io, void *ctx, uint64_t target_sectors,
 
     if (read_block(io, ctx, 1, gdt) < 0)
         return fail(error_out, "cannot read ext2 group descriptors");
+
+    /* Aegis 1.6 frees an inode with i_dtime=1. e2fsck treats that as an
+     * orphan-list link. Fix only that sentinel on already freed, empty
+     * inodes in the copied group, before publishing the enlarged image. */
+    {
+        uint32_t ib = rd32(gdt, 4), table = rd32(gdt, 8);
+        uint32_t limit = groups * inodes_per_group;
+        uint32_t deleted = rd32(sb, 48); /* s_wtime */
+        if (deleted <= limit) deleted = limit + 1;
+        if (ib < 2 || ib >= table || table >= old_blocks ||
+            inode_table_blocks > old_blocks - table ||
+            read_block(io, ctx, ib, bitmap) < 0)
+            return fail(error_out, "invalid or unreadable ext2 inode bitmap");
+        uint32_t per_block = EXT2_BLOCK_SIZE / inode_size;
+        for (uint32_t b = 0; b < inode_table_blocks; b++) {
+            if (read_block(io, ctx, table + b, block) < 0)
+                return fail(error_out, "cannot read copied inode table");
+            int changed = 0;
+            for (uint32_t j = 0; j < per_block; j++) {
+                uint32_t bit = b * per_block + j;
+                if (bit >= inodes_per_group) break;
+                if (bitmap[bit / 8] & (1u << (bit % 8))) continue;
+                unsigned char *inode = block + j * inode_size;
+                if (rd32(inode, 20) == 1 && !rd16(inode, 26) &&
+                    !rd32(inode, 4) && !rd32(inode, 28)) {
+                    wr32(inode, 20, deleted);
+                    changed = 1;
+                }
+            }
+            if (changed && write_block(io, ctx, table + b, block) < 0)
+                return fail(error_out, "cannot verify corrected deletion time");
+        }
+    }
+    if (target_blocks == old_blocks) {
+        if (grown_sectors) *grown_sectors = (uint64_t)old_blocks * SECTORS_PER_BLOCK;
+        return 0;
+    }
 
     /* Expand group 0 to its full bitmap span. Bits beyond the old filesystem
      * were allocated padding; they become ordinary free blocks. */

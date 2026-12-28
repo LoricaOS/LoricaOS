@@ -88,6 +88,29 @@ int install_hash_password(const char *password, char *out, int outsz)
     return 0;
 }
 
+/* Keep the protected inodes in place. A temporary credential file would
+ * not have the kernel's AUTH gate. Check fsync while the fd is live, since
+ * libc sync() cannot return a writeback failure. */
+int install_write_account_file(const char *path, const char *text,
+                               int flags, unsigned mode)
+{
+    int fd = open(path, O_WRONLY | flags, mode);
+    if (fd < 0) return -1;
+    /* Set the mode explicitly even on an existing file opened with O_CREAT. */
+    int failed = mode && chmod(path, mode) != 0;
+    size_t left = strlen(text);
+    while (!failed && left) {
+        ssize_t n = write(fd, text, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { failed = 1; break; }
+        text += n;
+        left -= (size_t)n;
+    }
+    if (!failed && fsync(fd) != 0) failed = 1;
+    if (close(fd) != 0) failed = 1;
+    return failed ? -1 : 0;
+}
+
 /* ── Public: install_write_credentials ──────────────────────────────── */
 
 /* Write the account files for the installed system's single primary user.
@@ -106,73 +129,34 @@ int install_write_credentials(const char *username,
                               const char *user_hash,
                               const char *admin_hash)
 {
-    if (!username || !username[0] || !user_hash || !user_hash[0])
+    if (!install_username_valid(username) || !user_hash || !user_hash[0])
         return -1;
     if (!admin_hash || !admin_hash[0])
         admin_hash = user_hash;
 
-    /* Refuse a malformed username rather than corrupt the account files. */
-    if (!install_username_valid(username))
+    /* Format and validate every record before truncating the first file.
+     * login reads at most 255 bytes and rejects a full admin buffer. */
+    if (strpbrk(user_hash, ":\r\n") || strpbrk(admin_hash, "\r\n") ||
+        strlen(user_hash) >= 256 || strlen(admin_hash) >= 254)
         return -1;
+    char passwd[256], shadow[512], group[256], admin[256];
+    int n = snprintf(passwd, sizeof(passwd), "%s:x:0:0:%s:/home/%s:/bin/stsh\n",
+                     username, username, username);
+    if (n < 0 || n >= (int)sizeof(passwd)) return -1;
+    n = snprintf(shadow, sizeof(shadow), "%s:%s:19814:0:99999:7:::\n",
+                 username, user_hash);
+    if (n < 0 || n >= (int)sizeof(shadow)) return -1;
+    n = snprintf(group, sizeof(group), "%s:x:0:%s\nwheel:x:999:%s\n",
+                 username, username, username);
+    if (n < 0 || n >= (int)sizeof(group)) return -1;
+    n = snprintf(admin, sizeof(admin), "%s\n", admin_hash);
+    if (n < 0 || n >= (int)sizeof(admin)) return -1;
 
-    /* /etc/passwd — primary user, uid 0, home /home/<user>. */
-    {
-        int fd = open("/etc/passwd", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0)
-            return -1;
-        char line[256];
-        int n = snprintf(line, sizeof(line),
-                         "%s:x:0:0:%s:/home/%s:/bin/stsh\n",
-                         username, username, username);
-        if (write(fd, line, (size_t)n) != n) { close(fd); return -1; }
-        if (close(fd) != 0) return -1;
-    }
-
-    /* /etc/shadow */
-    {
-        int fd = open("/etc/shadow", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd < 0)
-            return -1;
-        char line[512];
-        int n = snprintf(line, sizeof(line),
-                         "%s:%s:19814:0:99999:7:::\n", username, user_hash);
-        if (write(fd, line, (size_t)n) != n) { close(fd); return -1; }
-        if (close(fd) != 0) return -1;
-    }
-
-    /* /etc/group — primary group gid 0; the user is also in wheel. */
-    {
-        int fd = open("/etc/group", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0)
-            return -1;
-        char line[256];
-        int n = snprintf(line, sizeof(line),
-                         "%s:x:0:%s\nwheel:x:999:%s\n",
-                         username, username, username);
-        if (write(fd, line, (size_t)n) != n) { close(fd); return -1; }
-        if (close(fd) != 0) return -1;
-    }
-
-    /* /etc/aegis/admin — the admin-elevation credential `login -elevate`
-     * verifies (the separate admin hash if one was chosen, else the user's). */
-    {
-        int fd = open("/etc/aegis/admin", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd < 0)
-            return -1;
-        char line[256];
-        int n = snprintf(line, sizeof(line), "%s\n", admin_hash);
-        if (write(fd, line, (size_t)n) != n) { close(fd); return -1; }
-        if (close(fd) != 0) return -1;
-    }
-
-    /* Lock down /etc/shadow + the admin credential (0600); passwd/group stay
-     * world-readable. The kernel ignores open()'s mode arg (the VFS hardcodes
-     * 0644 on O_CREAT), so set the modes explicitly. Runs before the pre-copy
-     * sync() so the new inode modes reach the installed disk. */
-    if (chmod("/etc/shadow", 0600) != 0 ||
-        chmod("/etc/passwd", 0644) != 0 ||
-        chmod("/etc/group", 0644) != 0 ||
-        chmod("/etc/aegis/admin", 0600) != 0)
+    int flags = O_CREAT | O_TRUNC;
+    if (install_write_account_file("/etc/passwd", passwd, flags, 0644) ||
+        install_write_account_file("/etc/shadow", shadow, flags, 0600) ||
+        install_write_account_file("/etc/group", group, flags, 0644) ||
+        install_write_account_file("/etc/aegis/admin", admin, flags, 0600))
         return -1;
 
     /* Home directory for the primary user (owned by uid 0). The passwd line

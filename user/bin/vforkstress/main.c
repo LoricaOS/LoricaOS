@@ -30,6 +30,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include "../../lib/boot_cmdline.h"
 
 #define REPS 400
 /* Aegis currently exposes capability denial as EPERM in the musl ABI. */
@@ -39,19 +40,8 @@
 
 extern char **environ;
 
-static int vfork_stress_on_cmdline(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "vfork_stress") != 0;
-}
-
-static void con(const char *s) { write(1, s, strlen(s)); }
+/* Vigil keeps stderr on the boot console even in quiet mode. */
+static void con(const char *s) { write(STDERR_FILENO, s, strlen(s)); }
 
 static pid_t reap(pid_t pid, int *st, int flags)
 {
@@ -95,11 +85,8 @@ int main(int argc, char **argv)
     /* A real, successfully exec'd target with exit status 127. No shell or
      * pre-exec diagnostics can stand in for this distinction. */
     if (argc == 2 && strcmp(argv[1], "--spawn-exit127") == 0) return 127;
-    if (!vfork_stress_on_cmdline())
+    if (!boot_has_token("vfork_stress"))
         return 0;
-
-    int c = open("/dev/console", O_WRONLY);
-    if (c >= 0) { dup2(c, 1); if (c != 1) close(c); }
 
     con("[VFORKSTRESS] start\n");
 

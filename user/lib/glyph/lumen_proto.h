@@ -82,9 +82,13 @@ typedef struct {
 
 /* Panel: no chrome, no focus, server positions at bottom-center.
  * Reply uses lumen_window_created_t (same as CREATE_WINDOW) + memfd. */
+#define LUMEN_PANEL_BOTTOM 0u
+
 typedef struct {
     uint16_t width;
     uint16_t height;
+    uint16_t anchor;
+    uint16_t _pad;
 } lumen_create_panel_t;
 
 typedef struct {

@@ -7,7 +7,7 @@ trap 'rm -rf "$TMP"' EXIT
 trap 'echo "local-kernel: failed at line $LINENO" >&2' ERR
 unset LOCAL_KERNEL LOCAL_KERNEL_SHA256
 mkdir -p "$TMP/repo/tools" "$TMP/repo/vendor" "$TMP/bin" "$TMP/inputs"
-cp "$ROOT/tools/fetch-kernel.sh" "$TMP/repo/tools/"
+cp "$ROOT/tools/fetch-kernel.sh" "$ROOT/tools/make-update-package.sh" "$TMP/repo/tools/"
 cp "$ROOT/Makefile" "$ROOT/VERSION" "$TMP/repo/"
 printf 'test-release\n' > "$TMP/repo/KERNEL_VERSION"
 
@@ -69,10 +69,20 @@ export TEST_CURL_LOG="$TMP/curl.log" TEST_RELEASE="$TMP/release.elf"
 : > "$TEST_CURL_LOG"
 cd "$TMP/repo"
 
+# Inspect the staged system update before signing. No real keys or network.
+: > fixture.key
+cat > tools/herald-pack.sh <<'EOF'
+set -eu
+cmp build/lorica-release "$1/etc/lorica-release"
+cmp build/kernel-version "$1/etc/aegis/update/kernel-version"
+cmp build/aegis-stripped.elf "$1/etc/aegis/update/aegis.elf"
+grep -Fxq "kernel=$(cat build/kernel-version)" "$1/etc/aegis/update/pending"
+EOF
+
 # Use the actual Makefile kernel rule, plus a focused downstream consumer.
 cat >> Makefile <<'EOF'
 
-build/consumer: build/aegis-stripped.elf
+build/consumer: build/aegis-stripped.elf build/lorica-release
 	cp "$<" "$@"
 EOF
 select_local() {
@@ -80,12 +90,16 @@ select_local() {
         "LOCAL_KERNEL=$1" "LOCAL_KERNEL_SHA256=$2"
     cmp "$1" build/aegis-stripped.elf
     cmp "$1" build/consumer
+    expected="local-$(hash "$1" | cut -c1-12)"
+    grep -Fx "$expected" build/kernel-version
+    grep -Fx "KERNEL_VERSION=$expected" build/lorica-release
     grep -Fx 'kind=local-unpublished' build/.kernel-local
     grep -Fx "source=$1" build/.kernel-local
     grep -Fx "sha256=$(hash "$1")" build/.kernel-local
     [ ! -e build/.kernel-version ]
 }
 select_local "$FIRST" "$H1"
+HERALD_KEY=fixture.key bash tools/make-update-package.sh
 cp build/aegis-stripped.elf "$TMP/previous.elf"
 cp build/.kernel-local "$TMP/previous.provenance"
 
@@ -132,6 +146,9 @@ make --no-print-directory build/consumer
 cmp "$TEST_RELEASE" build/aegis-stripped.elf
 cmp "$TEST_RELEASE" build/consumer
 grep -Fx test-release build/.kernel-version
+grep -Fx test-release build/kernel-version
+HERALD_KEY=fixture.key bash tools/make-update-package.sh
+grep -Fx KERNEL_VERSION=test-release build/lorica-release
 [ ! -e build/.kernel-local ]
 [ "$(wc -l < "$TEST_CURL_LOG")" -eq 1 ]
 

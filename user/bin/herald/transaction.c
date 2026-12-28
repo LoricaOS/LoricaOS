@@ -1,9 +1,12 @@
 #include "transaction.h"
+#include "dirs.h"
+#include "../../lib/aegis_sync.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,38 +15,12 @@
 #define TXN_STATE   HERALD_TXN_DIR "/state"
 #define TXN_JOURNAL HERALD_TXN_DIR "/journal"
 #define TXN_DELETE  HERALD_TXN_DIR "/delete"
-#define TXN_PATH_MAX 768
-
-static int mkdir_p(const char *path)
-{
-    char tmp[TXN_PATH_MAX];
-    size_t i;
-    if (!path || strlen(path) >= sizeof(tmp)) return -1;
-    strcpy(tmp, path);
-    for (i = 1; tmp[i]; i++) {
-        if (tmp[i] != '/') continue;
-        tmp[i] = '\0';
-        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-        tmp[i] = '/';
-    }
-    return mkdir(tmp, 0755) == 0 || errno == EEXIST ? 0 : -1;
-}
-
-static int parent_dirs(const char *path)
-{
-    char tmp[TXN_PATH_MAX], *slash;
-    if (strlen(path) >= sizeof(tmp)) return -1;
-    strcpy(tmp, path);
-    slash = strrchr(tmp, '/');
-    if (!slash || slash == tmp) return 0;
-    *slash = '\0';
-    return mkdir_p(tmp);
-}
+#define TXN_PATH_MAX HERALD_PATH_MAX
 
 static int safe_rel(const char *path)
 {
     const char *p;
-    if (!path || !path[0] || path[0] == '/') return 0;
+    if (!path || !path[0] || path[0] == '/' || strpbrk(path, "\r\n")) return 0;
     for (p = path; *p;) {
         const char *e = strchr(p, '/');
         size_t n = e ? (size_t)(e - p) : strlen(p);
@@ -65,17 +42,23 @@ int txn_stage_path(char *out, size_t size, const char *path)
 
 static int copy_file(const char *src, const char *dst)
 {
+    /* Keep the old inode intact until the copy, mode and close all succeed.
+     * A crash leaves the scratch file inside the protected transaction. */
+    char tmp[] = HERALD_TXN_DIR "/copy.XXXXXX";
     char buf[16384];
     struct stat st;
-    int in = open(src, O_RDONLY), out = -1, rc = -1;
-    if (in < 0 || fstat(in, &st) != 0 || parent_dirs(dst) != 0) goto done;
-    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
+    int in = open(src, O_RDONLY | O_NOFOLLOW), out = -1, rc = -1;
+    if (in < 0 || fstat(in, &st) != 0 || !S_ISREG(st.st_mode) ||
+        mkdir_parents(dst) != 0) goto done;
+    out = mkstemp(tmp);
     if (out < 0) goto done;
+    off_t left = st.st_size;
     for (;;) {
         ssize_t n = read(in, buf, sizeof(buf)), off = 0;
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) goto done;
+        if (n < 0 || n > left) goto done;
         if (n == 0) break;
+        left -= n;
         while (off < n) {
             ssize_t w = write(out, buf + off, (size_t)(n - off));
             if (w < 0 && errno == EINTR) continue;
@@ -83,13 +66,14 @@ static int copy_file(const char *src, const char *dst)
             off += w;
         }
     }
-    if (fsync(out) != 0) goto done;
+    if (left || fchmod(out, st.st_mode & 0777) != 0 || fsync(out) != 0) goto done;
     rc = 0;
 done:
-    if (out >= 0 && close(out) != 0) rc = -1;
-    if (in >= 0) close(in);
-    if (rc != 0) unlink(dst);
-    return rc;
+    if (in >= 0 && close(in) != 0) rc = -1;
+    if (out < 0) return -1;
+    if (close(out) == 0 && rc == 0 && rename(tmp, dst) == 0) return 0;
+    unlink(tmp);
+    return -1;
 }
 
 static int remove_tree(const char *path)
@@ -97,9 +81,16 @@ static int remove_tree(const char *path)
     DIR *d = opendir(path);
     struct dirent *de;
     if (!d) return errno == ENOENT ? 0 : -1;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
         char child[TXN_PATH_MAX];
         struct stat st;
+        errno = 0;
+        de = readdir(d);
+        if (!de) {
+            int failed = errno != 0;
+            if (closedir(d) != 0 || failed) return -1;
+            break;
+        }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >=
             (int)sizeof(child) || lstat(child, &st) != 0) {
@@ -109,11 +100,10 @@ static int remove_tree(const char *path)
             if (remove_tree(child) != 0) { closedir(d); return -1; }
         } else if (unlink(child) != 0) { closedir(d); return -1; }
     }
-    closedir(d);
     return rmdir(path) == 0 || errno == ENOENT ? 0 : -1;
 }
 
-static int write_state(const char *state)
+static int replace_state(const char *state)
 {
     char tmp[] = TXN_STATE ".tmp";
     int fd, failed;
@@ -128,8 +118,12 @@ static int write_state(const char *state)
         return -1;
     }
     if (rename(tmp, TXN_STATE) != 0) { unlink(tmp); return -1; }
-    sync();
     return 0;
+}
+
+static int write_state(const char *state)
+{
+    return replace_state(state) == 0 && aegis_sync() == 0 ? 0 : -1;
 }
 
 static int journal(int fd, char op, const char *path)
@@ -145,7 +139,8 @@ static int prepare_target(int jfd, const char *rel)
     char dst[TXN_PATH_MAX], bak[TXN_PATH_MAX];
     struct stat st;
     if (!safe_rel(rel) || snprintf(dst, sizeof(dst), "/%s", rel) >= (int)sizeof(dst) ||
-        snprintf(bak, sizeof(bak), "%s/%s", TXN_BACKUP, rel) >= (int)sizeof(bak))
+        snprintf(bak, sizeof(bak), "%s/%s", TXN_BACKUP, rel) >= (int)sizeof(bak) ||
+        mkdir_parents(dst) != 0)
         return -1;
     if (lstat(dst, &st) == 0) {
         if (!S_ISREG(st.st_mode) || copy_file(dst, bak) != 0 || journal(jfd, 'R', rel) != 0)
@@ -153,7 +148,7 @@ static int prepare_target(int jfd, const char *rel)
     } else if (errno == ENOENT) {
         if (journal(jfd, 'N', rel) != 0) return -1;
     } else return -1;
-    return parent_dirs(dst);
+    return 0;
 }
 
 static int apply_delete(int jfd, const char *rel)
@@ -172,9 +167,15 @@ static int apply_stage_dir(int jfd, const char *dir, const char *relbase)
     DIR *d = opendir(dir);
     struct dirent *de;
     if (!d) return -1;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
         char src[TXN_PATH_MAX], rel[TXN_PATH_MAX], dst[TXN_PATH_MAX];
         struct stat st;
+        errno = 0;
+        de = readdir(d);
+        if (!de) {
+            int failed = errno != 0;
+            return closedir(d) == 0 && !failed ? 0 : -1;
+        }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (snprintf(src, sizeof(src), "%s/%s", dir, de->d_name) >= (int)sizeof(src) ||
             snprintf(rel, sizeof(rel), "%s%s%s", relbase,
@@ -188,19 +189,29 @@ static int apply_stage_dir(int jfd, const char *dir, const char *relbase)
             snprintf(dst, sizeof(dst), "/%s", rel) >= (int)sizeof(dst) ||
             rename(src, dst) != 0) { closedir(d); return -1; }
     }
-    closedir(d);
-    return 0;
+}
+
+/* Journal and ownership records are newline-terminated. A partial record
+ * must never be interpreted as a shorter path or a successful end of file. */
+static int read_record(FILE *f, char *line, size_t size)
+{
+    if (!fgets(line, size, f)) return ferror(f) ? -1 : 0;
+    char *nl = strchr(line, '\n');
+    if (!nl) return -1;
+    if (nl > line && nl[-1] == '\r') nl--;
+    *nl = '\0';
+    return 1;
 }
 
 static int rollback(void)
 {
     FILE *f = fopen(TXN_JOURNAL, "r");
     char line[TXN_PATH_MAX + 4];
-    if (!f) return errno == ENOENT ? 0 : -1;
-    while (fgets(line, sizeof(line), f)) {
-        char *rel = line + 2, *nl = strchr(rel, '\n');
+    int rc;
+    if (!f) return -1;
+    while ((rc = read_record(f, line, sizeof(line))) > 0) {
+        char *rel = line + 2;
         char dst[TXN_PATH_MAX], bak[TXN_PATH_MAX];
-        if (nl) *nl = '\0';
         if ((line[0] != 'R' && line[0] != 'N') || line[1] != '\t' || !safe_rel(rel) ||
             snprintf(dst, sizeof(dst), "/%s", rel) >= (int)sizeof(dst)) {
             fclose(f); return -1;
@@ -209,14 +220,19 @@ static int rollback(void)
             if (unlink(dst) != 0 && errno != ENOENT) { fclose(f); return -1; }
         } else {
             if (snprintf(bak, sizeof(bak), "%s/%s", TXN_BACKUP, rel) >= (int)sizeof(bak) ||
-                parent_dirs(dst) != 0 || copy_file(bak, dst) != 0) {
+                copy_file(bak, dst) != 0) {
                 fclose(f); return -1;
             }
         }
     }
-    fclose(f);
-    sync();
-    return 0;
+    if (fclose(f) != 0 || rc < 0) return -1;
+    return aegis_sync() == 0 ? 0 : -1;
+}
+
+static int clear_pending(void)
+{
+    if (unlink(HERALD_UPDATE_PENDING) != 0 && errno != ENOENT) return -1;
+    return aegis_sync() == 0 ? 0 : -1;
 }
 
 int txn_recover(void)
@@ -225,14 +241,17 @@ int txn_recover(void)
     char state[32] = "";
     int rc = 0;
     if (!f) return errno == ENOENT ? 0 : -1;
-    if (!fgets(state, sizeof(state), f)) { fclose(f); return -1; }
-    fclose(f);
-    if (strncmp(state, "pending-kernel", 14) == 0)
+    int got = read_record(f, state, sizeof(state));
+    if (fclose(f) != 0 || got != 1) return -1;
+    if (!strcmp(state, "pending-kernel"))
         return 1;
-    if (strncmp(state, "committed", 9) != 0 && rollback() != 0) rc = -1;
-    if (strncmp(state, "committed", 9) == 0 &&
-        unlink(HERALD_UPDATE_PENDING) != 0 && errno != ENOENT)
-        rc = -1;
+    if (!strcmp(state, "applying")) {
+        if (rollback() != 0) rc = -1;
+    } else if (!strcmp(state, "committed")) {
+        if (clear_pending() != 0) rc = -1;
+    } else if (strcmp(state, "prepared")) {
+        return -1;
+    }
     if (rc == 0 && remove_tree(HERALD_TXN_DIR) != 0) rc = -1;
     return rc;
 }
@@ -242,13 +261,9 @@ int txn_finalize(void)
     FILE *f = fopen(TXN_STATE, "r");
     char state[32] = "";
     if (!f) return -1;
-    if (!fgets(state, sizeof(state), f)) { fclose(f); return -1; }
-    fclose(f);
-    if (strncmp(state, "pending-kernel", 14) != 0) return -1;
-    if (write_state("committed") != 0) return -1;
-    if (unlink(HERALD_UPDATE_PENDING) != 0 && errno != ENOENT)
-        return -1;
-    sync();
+    int got = read_record(f, state, sizeof(state));
+    if (fclose(f) != 0 || got != 1 || strcmp(state, "pending-kernel")) return -1;
+    if (write_state("committed") != 0 || clear_pending() != 0) return -1;
     return remove_tree(HERALD_TXN_DIR);
 }
 
@@ -258,22 +273,26 @@ int txn_rollback(void)
     return remove_tree(HERALD_TXN_DIR);
 }
 
-int txn_begin(void)
+static int create_empty(const char *path)
 {
-    int fd;
-    if (txn_recover() != 0 || mkdir_p(HERALD_TXN_STAGE) != 0 ||
-        mkdir_p(TXN_BACKUP) != 0 || write_state("prepared") != 0)
-        return -1;
-    fd = open(TXN_JOURNAL, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0 || fsync(fd) != 0 || close(fd) != 0) return -1;
-    fd = open(TXN_DELETE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0 || fsync(fd) != 0 || close(fd) != 0) return -1;
-    return txn_stage_existing(HERALD_DB_PATH + 1);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    int failed = fsync(fd) != 0;
+    return close(fd) == 0 && !failed ? 0 : -1;
 }
 
-void txn_abort(void)
+int txn_begin(void)
 {
-    txn_recover();
+    if (txn_recover() != 0 || mkdir_p(HERALD_TXN_STAGE) != 0 ||
+        mkdir_p(TXN_BACKUP) != 0 || write_state("prepared") != 0 ||
+        create_empty(TXN_JOURNAL) != 0 || create_empty(TXN_DELETE) != 0)
+        return -1;
+    return txn_stage_existing(&HERALD_DB_PATH[1]);
+}
+
+int txn_abort(void)
+{
+    return txn_recover();
 }
 
 int txn_stage_existing(const char *path)
@@ -282,7 +301,7 @@ int txn_stage_existing(const char *path)
     struct stat st;
     if (!safe_rel(path) || snprintf(src, sizeof(src), "/%s", path) >= (int)sizeof(src) ||
         txn_stage_path(dst, sizeof(dst), path) != 0) return -1;
-    if (lstat(src, &st) != 0) return errno == ENOENT ? parent_dirs(dst) : -1;
+    if (lstat(src, &st) != 0) return errno == ENOENT ? mkdir_parents(dst) : -1;
     return S_ISREG(st.st_mode) ? copy_file(src, dst) : -1;
 }
 
@@ -291,7 +310,7 @@ int txn_owner_open(const char *id)
     char rel[160], path[TXN_PATH_MAX];
     if (!id || !id[0] || strchr(id, '/') ||
         snprintf(rel, sizeof(rel), HERALD_DB_DIR "/owners/%s.list", id) >= (int)sizeof(rel) ||
-        txn_stage_path(path, sizeof(path), rel + 1) != 0 || parent_dirs(path) != 0)
+        txn_stage_path(path, sizeof(path), rel + 1) != 0 || mkdir_parents(path) != 0)
         return -1;
     return open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 }
@@ -305,13 +324,13 @@ int txn_owner_add(int fd, const char *path)
 
 static int listed(FILE *f, const char *path)
 {
-    char line[TXN_PATH_MAX];
-    rewind(f);
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = '\0';
+    char line[TXN_PATH_MAX + 1];
+    int rc;
+    if (fseek(f, 0, SEEK_SET) != 0) return -1;
+    while ((rc = read_record(f, line, sizeof(line))) > 0) {
         if (!strcmp(line, path)) return 1;
     }
-    return 0;
+    return rc;
 }
 
 static int queue_delete(const char *path)
@@ -330,70 +349,100 @@ static int queue_delete(const char *path)
 
 int txn_remove_stale(const char *id, const char *new_owner_path)
 {
-    char old[TXN_PATH_MAX], line[TXN_PATH_MAX];
+    char old[TXN_PATH_MAX], line[TXN_PATH_MAX + 1];
     FILE *of, *nf;
+    int rc;
     if (!id || strchr(id, '/') || snprintf(old, sizeof(old),
         HERALD_DB_DIR "/owners/%s.list", id) >= (int)sizeof(old)) return -1;
     of = fopen(old, "r");
     if (!of) return errno == ENOENT ? 0 : -1;
     nf = fopen(new_owner_path, "r");
     if (!nf) { fclose(of); return -1; }
-    while (fgets(line, sizeof(line), of)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        if (line[0] && !listed(nf, line) && queue_delete(line) != 0) {
-            fclose(nf); fclose(of); return -1;
+    while ((rc = read_record(of, line, sizeof(line))) > 0) {
+        if (!line[0]) continue;
+        int keep = listed(nf, line);
+        if (keep < 0 || (!keep && queue_delete(line) != 0)) {
+            rc = -1;
+            break;
         }
     }
-    fclose(nf); fclose(of);
-    return 0;
+    if (fclose(nf) != 0) rc = -1;
+    if (fclose(of) != 0) rc = -1;
+    return rc;
 }
 
 int txn_remove_owned(const char *id)
 {
-    char old[TXN_PATH_MAX], line[TXN_PATH_MAX];
+    char old[TXN_PATH_MAX], line[TXN_PATH_MAX + 1];
     FILE *f;
+    struct stat st;
+    int rc;
     if (!id || strchr(id, '/') || snprintf(old, sizeof(old),
         HERALD_DB_DIR "/owners/%s.list", id) >= (int)sizeof(old)) return -1;
     /* ponytail: packages own files, not directories; empty directories may
      * remain after removal. Track directory ownership only if that matters. */
+    if (lstat(old, &st) != 0) return errno == ENOENT ? 1 : -1;
+    if (!S_ISREG(st.st_mode)) return -1;
     f = fopen(old, "r");
-    if (!f) return errno == ENOENT ? 0 : -1;
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = '\0';
+    if (!f) return -1;
+    while ((rc = read_record(f, line, sizeof(line))) > 0) {
         if (line[0] && queue_delete(line) != 0) { fclose(f); return -1; }
     }
-    fclose(f);
+    if (fclose(f) != 0 || rc < 0) return -1;
     if (old[0] == '/') return queue_delete(old + 1);
     return -1;
+}
+
+/* Pre-ownership bundles have three known files. Journal them alongside
+ * the database so that even a late policy or DB error restores the app. */
+int txn_remove_legacy(const herald_db_entry_t *entry)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "apps/%s/%s", entry->id, entry->exec);
+    if (queue_delete(path) != 0) return -1;
+    snprintf(path, sizeof(path), "apps/%s/app.ini", entry->id);
+    if (queue_delete(path) != 0) return -1;
+    snprintf(path, sizeof(path), "etc/aegis/caps.d/%s", entry->exec);
+    return queue_delete(path);
 }
 
 int txn_commit(void)
 {
     FILE *df;
-    char line[TXN_PATH_MAX];
-    int jfd, rc = -1;
-    int pending = access(HERALD_TXN_STAGE HERALD_UPDATE_PENDING, F_OK) == 0;
+    char line[TXN_PATH_MAX + 1];
+    int jfd, got, rc = -1;
+    struct stat st;
+    int pending = lstat(HERALD_TXN_STAGE HERALD_UPDATE_PENDING, &st) == 0;
+    if (!pending && errno != ENOENT) return -1;
     if (write_state("applying") != 0) return -1;
     jfd = open(TXN_JOURNAL, O_WRONLY | O_APPEND);
     if (jfd < 0) return -1;
     df = fopen(TXN_DELETE, "r");
     if (!df) goto done;
-    while (fgets(line, sizeof(line), df)) {
-        line[strcspn(line, "\r\n")] = '\0';
+    while ((got = read_record(df, line, sizeof(line))) > 0) {
         if (line[0] && apply_delete(jfd, line) != 0) { fclose(df); goto done; }
     }
-    fclose(df);
+    if (fclose(df) != 0 || got < 0) goto done;
     if (apply_stage_dir(jfd, HERALD_TXN_STAGE, "") != 0) goto done;
-    sync();
-    if (write_state(pending ? "pending-kernel" : "committed") != 0) goto done;
+    if (close(jfd) != 0) { jfd = -1; goto done; }
+    jfd = -1;
+    if (aegis_sync() != 0 ||
+        replace_state(pending ? "pending-kernel" : "committed") != 0) goto done;
+    if (aegis_sync() != 0) {
+        /* The rename is visible. Never start restoring files while recovery
+         * could still interpret the transaction as a completed update. */
+        if (write_state("applying") != 0) return -1;
+        goto done;
+    }
     rc = 0;
 done:
-    close(jfd);
+    if (jfd >= 0) close(jfd);
     if (rc != 0) {
         rollback();
         return -1;
     }
     /* Kernel updates retain rollback data until lorica-update verifies the ESP. */
-    if (!pending) remove_tree(HERALD_TXN_DIR);
+    if (!pending && remove_tree(HERALD_TXN_DIR) != 0)
+        fprintf(stderr, "herald: warning: committed update but failed to clean transaction files\n");
     return 0;
 }

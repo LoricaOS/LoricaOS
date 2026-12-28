@@ -16,15 +16,28 @@ OBJS = $(SRCS:.c=.o)
 all: libglyph.a
 
 HOST_CC ?= cc
-.PHONY: test
+TEST_CFLAGS = -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer
+.PHONY: all test clean
 test:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT HUP INT TERM; \
-	$(HOST_CC) -O1 -g -Wall -Wextra -fsanitize=address,undefined \
-	    -fno-omit-frame-pointer text_elide_test.c draw.c font.c theme.c \
-	    -lm -o "$$tmp/test"; \
-	ASAN_OPTIONS=detect_leaks=0 "$$tmp/test" "$(TEST_FONT)"
+	$(HOST_CC) $(TEST_CFLAGS) -UNDEBUG -pthread lumen_client_test.c lumen_client.c -o "$$tmp/lumen"; \
+	"$$tmp/lumen"; \
+	$(HOST_CC) $(TEST_CFLAGS) -UNDEBUG window_test.c window.c draw.c font.c theme.c -lm -o "$$tmp/window"; \
+	"$$tmp/window"; \
+	$(HOST_CC) $(TEST_CFLAGS) -UNDEBUG -Wno-deprecated-declarations \
+	    glyph_term_test.c glyph_term.c draw.c font.c theme.c -lm -o "$$tmp/term"; \
+	"$$tmp/term"; \
+	$(HOST_CC) $(TEST_CFLAGS) -UNDEBUG text_elide_test.c draw.c font.c theme.c -lm -o "$$tmp/test"; \
+	bash ../../../tools/stage-desktop-fonts.sh "$$tmp/fonts"; \
+	$(HOST_CC) $(TEST_CFLAGS) -UNDEBUG visual_test.c icons.c glyph_cursor.c draw.c font.c theme.c -lm -o "$$tmp/visual"; \
+	"$$tmp/visual" "$$tmp/fonts/LoricaSans-Regular.ttf"; \
+	cmp "$$tmp/fonts/LoricaSans-Regular.ttf" "$$tmp/fonts/Inter-Regular.ttf"; \
+	cmp "$$tmp/fonts/LoricaMono-Regular.ttf" "$$tmp/fonts/JetBrainsMono-Regular.ttf"; \
+	for font in "$$tmp/fonts/LoricaSans-Regular.ttf" "$$tmp/fonts/LoricaMono-Regular.ttf" "$(TEST_FONT)"; do \
+	    if [ -n "$$font" ]; then ASAN_OPTIONS=detect_leaks=0 "$$tmp/test" "$$font"; fi; \
+	done
 
-%.o: %.c
+%.o: %.c $(wildcard *.h) Makefile
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 libglyph.a: $(OBJS)

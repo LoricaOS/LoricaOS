@@ -20,7 +20,8 @@
  * dock renderers). */
 #define ICON_FOLDER_BODY 0x00CC9944
 #define ICON_FOLDER_DARK 0x00BB8833
-#define ICON_DARK_TINT   0x001A1A2E   /* == C_BAR; gear hub + term bg */
+#define ICON_DARK_TINT   0x001A1A2E   /* gear hub + term bg */
+#define ICON_PROMPT      0x00ECEDF4   /* terminal screen stays dark in both themes */
 #define ICON_GREEN_LT    0x0050FA7B
 #define ICON_ORANGE      0x00FF7744
 #define ICON_PURPLE      0x00CC66FF
@@ -168,11 +169,11 @@ icon_terminal(surface_t *s, int x, int y, int size)
         int textw = font_text_width(g_font_ui, fs, ">_");
         font_draw_text(s, g_font_ui, fs, tx + (tw - textw) / 2,
                        ty + (th - font_height(g_font_ui, fs)) / 2,
-                       ">_", C_TERM_FG);
+                       ">_", ICON_PROMPT);
     } else {
         /* Bitmap fallback is fixed 10x20; just center it. */
         draw_text(s, tx + (tw - 2 * FONT_W) / 2, ty + (th - FONT_H) / 2,
-                  ">_", C_TERM_FG, ICON_DARK_TINT);
+                  ">_", ICON_PROMPT, ICON_DARK_TINT);
     }
 }
 

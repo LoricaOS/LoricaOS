@@ -26,7 +26,12 @@ cd "$BUILD_DIR"
 # decode paths a video player needs. Codecs: h264/hevc/vp9/mpeg4/mpeg2 video;
 # aac/mp3/ac3/opus/vorbis/flac/pcm audio (opus+vorbis so webm/mkv audio works).
 # Demuxers: mov(=mp4/m4a)/matroska(=mkv+webm)/avi/mpegts. file protocol only.
+set --
+if [[ -n ${CROSS_PREFIX:-} ]]; then
+  set -- --enable-cross-compile "--cross-prefix=$CROSS_PREFIX"
+fi
 "$FFMPEG_SRC/configure" \
+  "$@" \
   --cc="$CC" \
   --arch="$ARCH" \
   --target-os=linux \

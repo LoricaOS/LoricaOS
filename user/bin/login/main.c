@@ -18,6 +18,7 @@
 
 #include "auth.h"
 #include "../../lib/libinstall/admin_targets.h"
+#include "../../lib/libinstall/password_input.h"
 
 extern char **environ;
 
@@ -26,12 +27,6 @@ extern char **environ;
 
 #define SYS_ADMIN_SESSION 517
 #define ADMIN_CRED_FILE   "/etc/aegis/admin"
-
-static void wipe_secret(char *buf, size_t len)
-{
-    volatile char *p = buf;
-    while (len--) *p++ = 0;
-}
 
 /* Read a line from fd, stripping trailing newline. */
 static int
@@ -99,26 +94,18 @@ verify_admin(int password_fd)
         struct termios t = {0};
         int have_tty = password_fd == 0 && (tcgetattr(0, &t) == 0);
         struct termios t_raw = t;
-        int pi = 0, terminated = 0;
-        char c;
 
         if (have_tty) {
             t_raw.c_lflag &= ~(unsigned)(ECHO | ICANON);
             tcsetattr(0, TCSANOW, &t_raw);
         }
         write(1, "admin password: ", 16);
-        while (pi < (int)sizeof(password) - 1) {
-            int r = (int)read(password_fd, &c, 1);
-            if (r <= 0) break;
-            if (c == '\n' || c == '\r') { terminated = 1; break; }
-            password[pi++] = c;
-        }
-        password[pi] = '\0';
+        int len = read_input_line(password_fd, password, sizeof(password), INPUT_LITERAL);
         write(1, "\n", 1);
         if (have_tty)
             tcsetattr(0, TCSANOW, &t);
         /* Refuse a truncated candidate instead of authenticating its prefix. */
-        if (!terminated) {
+        if (len < 0) {
             wipe_secret(password, sizeof(password));
             wipe_secret(stored, sizeof(stored));
             return 1;
@@ -240,28 +227,12 @@ main(int argc, char **argv)
         tcsetattr(0, TCSANOW, &t_raw);
 
         write(1, "password: ", 10);
-        int password_complete = 0;
-        {
-            int pi = 0;
-            char c;
-            while (pi < (int)sizeof(password) - 1) {
-                int n = (int)read(0, &c, 1);
-                if (n <= 0) break;
-                if (c == '\n' || c == '\r') { password_complete = 1; break; }
-                if (c == '\x7f' || c == '\b') {
-                    if (pi > 0) { pi--; write(1, "\b \b", 3); }
-                    continue;
-                }
-                password[pi++] = c;
-                write(1, "*", 1);
-            }
-            password[pi] = '\0';
-        }
+        int len = read_input_line(0, password, sizeof(password), INPUT_MASKED);
         write(1, "\n", 1);
         tcsetattr(0, TCSANOW, &t);
 
         /* Authenticate */
-        if (!password_complete || auth_check(username, password, &uid, &gid,
+        if (len < 0 || auth_check(username, password, &uid, &gid,
                        home, (int)sizeof(home), shell, (int)sizeof(shell)) != 0) {
             wipe_secret(password, sizeof(password));
             sleep(FAIL_DELAY);
@@ -301,8 +272,6 @@ main(int argc, char **argv)
         if (nlen > 62) nlen = 62;
         memcpy(login_shell + 1, name, (size_t)nlen);
         login_shell[1 + nlen] = '\0';
-
-        auth_grant_shell_caps();
 
         char *argv[] = { login_shell, NULL };
         execve(shell, argv, environ);

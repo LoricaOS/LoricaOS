@@ -6,6 +6,9 @@ import re
 import subprocess
 import tempfile
 
+if not __debug__:
+    raise SystemExit("Tests require assertions. Remove -O and PYTHONOPTIMIZE.")
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CC = os.environ.get("CC", "cc")

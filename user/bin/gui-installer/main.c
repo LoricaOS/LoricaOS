@@ -1,7 +1,6 @@
 /* user/bin/gui-installer/main.c — Glyph-based LoricaOS installer wizard
  *
- * A graphical front-end for libinstall.a.  Maps the framebuffer
- * directly (same pattern as Bastion) and drives a five-screen
+ * A graphical front-end for libinstall.a. Uses a Lumen window for a five-screen
  * keyboard-navigable wizard: Welcome → Disk → User → Confirm →
  * Progress.
  *
@@ -16,7 +15,6 @@
 #include <signal.h>
 #include <time.h>
 #include <stdint.h>
-#include <sys/syscall.h>
 
 #include <glyph.h>
 #include <lumen_client.h>
@@ -24,8 +22,6 @@
 
 #include "libinstall.h"
 #include "admin_targets.h"
-
-#define SYS_REBOOT  169
 
 /* ── Screen enumeration ─────────────────────────────────────────────── */
 
@@ -38,8 +34,6 @@ typedef enum {
 } screen_id_t;
 
 /* ── Wizard state ───────────────────────────────────────────────────── */
-
-#define MAX_DISKS 8
 
 typedef struct {
     /* Lumen window */
@@ -54,7 +48,7 @@ typedef struct {
     int         dirty;
 
     /* Disk selection */
-    install_blkdev_t disks[MAX_DISKS];
+    install_target_t targets[INSTALL_MAX_BLKDEVS];
     int              ndisks;
     int              selected_disk;
 
@@ -174,7 +168,7 @@ static void draw_chrome(const char *title)
     draw_fill_rect(&g_st.surf, 0, g_st.fb_h - 41,
                    g_st.fb_w, 1, 0x00404060);
     char step[32];
-    snprintf(step, sizeof(step), "Step %d of 5", (int)g_st.screen);
+    snprintf(step, sizeof(step), "Step %d of %d", (int)g_st.screen, SCREEN_PROGRESS);
     draw_text14(20, g_st.fb_h - 26, step, 0x00A0A0B0);
 }
 
@@ -240,65 +234,52 @@ static void draw_screen_welcome(void)
 
 /* ── Screen 2: Disk selection ───────────────────────────────────────── */
 
-static void screen_disk_populate(void)
+/* Paint and hit-test the same rows. Shorten them for a full registry so
+ * the final disk stays above the navigation buttons. */
+static glyph_rect_t disk_row(int index)
 {
-    /* Populate disk list from libinstall, skipping ramdisks and
-     * partitions (anything containing 'p' after the base name). */
-    install_blkdev_t raw[MAX_DISKS];
-    int n = install_list_blkdevs(raw, MAX_DISKS);
-    g_st.ndisks = 0;
-    for (int i = 0; i < n && g_st.ndisks < MAX_DISKS; i++) {
-        if (strncmp(raw[i].name, "ramdisk", 7) == 0) continue;
-        if (strchr(raw[i].name, 'p') != NULL) continue;
-        g_st.disks[g_st.ndisks++] = raw[i];
-    }
-    if (g_st.selected_disk < 0 && g_st.ndisks > 0)
-        g_st.selected_disk = 0;
+    int h = g_st.ndisks > 9 ? 300 / g_st.ndisks : 32;
+    return (glyph_rect_t){g_st.fb_w / 2 - 216, 172 + index * h, 432, h};
 }
 
 static void draw_screen_disk(void)
 {
-    /* Refresh the disk list each time the screen is entered —
-     * cheap enough and handles live-inserted USB etc. */
-    if (g_st.ndisks == 0)
-        screen_disk_populate();
+    const char *reason = NULL;
+    if (g_st.ndisks <= 0) {
+        g_st.ndisks = install_list_targets(g_st.targets, &reason);
+        g_st.selected_disk = g_st.ndisks > 0 ? 0 : -1;
+    }
 
     draw_chrome("Select target disk");
 
     int cx = g_st.fb_w / 2;
     draw_text18(cx - 200, 96, "Select target disk", 0x00FFFFFF);
     draw_text14(cx - 280, 130,
-                "Use Up/Down to change selection, Enter to confirm.",
+                "Click a disk or use Up/Down, then press Enter or click Next.",
                 0x00A0A0B0);
 
     /* List of disks */
-    int lx = cx - 220;
-    int ly = 170;
-    int lw = 440;
-    int row_h = 32;
-
-    draw_fill_rect(&g_st.surf, lx, ly, lw,
-                   row_h * (g_st.ndisks > 0 ? g_st.ndisks : 1) + 8,
+    glyph_rect_t first = disk_row(0);
+    draw_fill_rect(&g_st.surf, first.x - 4, first.y - 4, first.w + 8,
+                   first.h * (g_st.ndisks > 0 ? g_st.ndisks : 1) + 8,
                    0x00181828);
 
-    if (g_st.ndisks == 0) {
-        draw_text14(lx + 12, ly + 10,
-                    "No suitable disk found.", 0x00FF4444);
+    if (g_st.ndisks <= 0) {
+        draw_text14(first.x + 8, first.y + 8, reason, 0x00FF4444);
     } else {
         for (int i = 0; i < g_st.ndisks; i++) {
-            int ry = ly + 4 + i * row_h;
+            glyph_rect_t row = disk_row(i);
             if (i == g_st.selected_disk)
-                draw_fill_rect(&g_st.surf, lx + 4, ry - 2,
-                               lw - 8, row_h, 0x004488CC);
+                draw_fill_rect(&g_st.surf, row.x, row.y, row.w, row.h, 0x004488CC);
             char line[80];
-            int has_install = install_disk_has_aegis(g_st.disks[i].name);
-            snprintf(line, sizeof(line), "%s  —  %llu MB%s",
-                     g_st.disks[i].name,
-                     (unsigned long long)g_st.disks[i].block_count *
-                         g_st.disks[i].block_size / (1024 * 1024),
-                     has_install ? "  [existing LoricaOS install]" : "");
+            const install_blkdev_t *disk = &g_st.targets[i].disk;
+            int has_install = install_disk_has_aegis(disk->name);
+            snprintf(line, sizeof(line), "%s  —  %llu MiB%s%s", disk->name,
+                     (unsigned long long)install_disk_mib(disk),
+                     has_install ? "  [LoricaOS]" : "",
+                     g_st.targets[i].fits_encrypted ? "" : "  [unencrypted only]");
             uint32_t color = has_install ? 0x00FFAA40 : 0x00FFFFFF;
-            draw_text14(lx + 12, ry + 8, line, color);
+            draw_text14(row.x + 8, row.y + (row.h - 14) / 2, line, color);
         }
     }
 
@@ -336,6 +317,11 @@ static void screen_user_init_fields(void)
 static int screen_user_validate(void)
 {
     g_st.validation_error[0] = '\0';
+    if (g_st.encrypt_root && !g_st.targets[g_st.selected_disk].fits_encrypted) {
+        snprintf(g_st.validation_error, sizeof(g_st.validation_error),
+                 "Not enough space for an encrypted root filesystem.");
+        return -1;
+    }
     if (g_st.username[0] == '\0') {
         snprintf(g_st.validation_error, sizeof(g_st.validation_error),
                  "Username cannot be empty.");
@@ -366,6 +352,18 @@ static int screen_user_validate(void)
     return 0;
 }
 
+/* The labels sit 18 px above the edit boxes. Only the boxes take focus. */
+static glyph_rect_t user_field_rect(int index)
+{
+    return (glyph_rect_t){g_st.fb_w / 2 - 220, 122 + index * 60, 440, 32};
+}
+
+static glyph_rect_t user_toggle_rect(void)
+{
+    glyph_rect_t last = user_field_rect(USER_NFIELDS - 1);
+    return (glyph_rect_t){last.x, last.y + last.h + 10, last.w, 18};
+}
+
 static void draw_screen_user(void)
 {
     screen_user_init_fields();
@@ -374,18 +372,12 @@ static void draw_screen_user(void)
     int cx = g_st.fb_w / 2;
     draw_text18(cx - 100, 72, "User account", 0x00FFFFFF);
 
-    int fx = cx - 220;
-    int fy = 104;
-    int field_w = 440;
-    int field_h = 32;
-    int gap     = 10;
-
     for (int i = 0; i < USER_NFIELDS; i++) {
-        int y = fy + i * (field_h + gap + 18);
-        draw_text14(fx, y, user_fields[i].label, 0x00A0A0B0);
-        draw_fill_rect(&g_st.surf, fx, y + 18, field_w, field_h, 0x002A2A3E);
+        glyph_rect_t r = user_field_rect(i);
+        draw_text14(r.x, r.y - 18, user_fields[i].label, 0x00A0A0B0);
+        draw_fill_rect(&g_st.surf, r.x, r.y, r.w, r.h, 0x002A2A3E);
         if (s_user_focus == i)
-            draw_rect(&g_st.surf, fx, y + 18, field_w, field_h, 0x004488CC);
+            draw_rect(&g_st.surf, r.x, r.y, r.w, r.h, 0x004488CC);
 
         const char *val = user_fields[i].buf;
         int vlen = (int)strlen(val);
@@ -394,16 +386,19 @@ static void draw_screen_user(void)
             int si;
             for (si = 0; si < vlen && si < 63; si++) stars[si] = '*';
             stars[si] = '\0';
-            draw_text14(fx + 8, y + 26, stars, 0x00FFFFFF);
+            draw_text14(r.x + 8, r.y + 8, stars, 0x00FFFFFF);
         } else if (vlen > 0) {
-            draw_text14(fx + 8, y + 26, val, 0x00FFFFFF);
+            draw_text14(r.x + 8, r.y + 8, val, 0x00FFFFFF);
         }
     }
 
-    int ey=fy+USER_NFIELDS*(field_h+gap+18);
-    draw_rect(&g_st.surf,fx,ey,18,18,s_user_focus==USER_ENCRYPT_FOCUS?0x004488CC:0x00808090);
-    if(g_st.encrypt_root)draw_text14(fx+3,ey-1,"x",0x00FFFFFF);
-    draw_text14(fx+28,ey,"Encrypt root filesystem (account password at boot)",0x00FFFFFF);
+    glyph_rect_t toggle = user_toggle_rect();
+    draw_rect(&g_st.surf, toggle.x, toggle.y, toggle.h, toggle.h,
+              s_user_focus == USER_ENCRYPT_FOCUS ? 0x004488CC : 0x00808090);
+    if (g_st.encrypt_root)
+        draw_text14(toggle.x + 3, toggle.y - 1, "x", 0x00FFFFFF);
+    draw_text14(toggle.x + 28, toggle.y,
+                "Encrypt root filesystem (account password at boot)", 0x00FFFFFF);
 
     /* Back + Next buttons */
     draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Back", 0);
@@ -434,12 +429,10 @@ static void draw_screen_confirm(void)
     {
         char line[64];
         if (g_st.selected_disk >= 0 && g_st.selected_disk < g_st.ndisks) {
-            snprintf(line, sizeof(line), "%s  (%llu MB)",
-                     g_st.disks[g_st.selected_disk].name,
-                     (unsigned long long)g_st.disks[g_st.selected_disk]
-                         .block_count *
-                         g_st.disks[g_st.selected_disk].block_size /
-                         (1024 * 1024));
+            const install_blkdev_t *disk = &g_st.targets[g_st.selected_disk].disk;
+            snprintf(line, sizeof(line), "%s  (%llu MiB, %u B/block)",
+                     disk->name, (unsigned long long)install_disk_mib(disk),
+                     disk->block_size);
         } else {
             snprintf(line, sizeof(line), "(none)");
         }
@@ -462,19 +455,17 @@ static void draw_screen_confirm(void)
     draw_text14(lx+180,y,g_st.encrypt_root?"AES-256-XTS encrypted":"not encrypted",0x00FFFFFF);
     y += 60;
 
-    /* If the selected disk already has an LoricaOS install, make the
-     * destruction explicit. The user has reported losing systems by
-     * accidentally re-installing without noticing. */
+    /* Call out an existing installation before erasing the whole disk. */
     int sel = g_st.selected_disk;
     int existing = (sel >= 0 && sel < g_st.ndisks) &&
-                   install_disk_has_aegis(g_st.disks[sel].name);
+                   install_disk_has_aegis(g_st.targets[sel].disk.name);
     if (existing) {
         draw_text14(lx, y,
-                    "WARNING: this disk already contains an LoricaOS install.",
+                    "WARNING: this disk already contains a LoricaOS installation.",
                     0x00FF6060);
         y += 22;
         draw_text14(lx, y,
-                    "Pressing Install will ERASE that system permanently.",
+                    "Install will erase that system and all other data on this disk.",
                     0x00FF6060);
     } else {
         draw_text14(lx, y,
@@ -575,10 +566,9 @@ static void run_install(void)
         .ctx         = NULL,
     };
 
+    const install_blkdev_t *disk = &g_st.targets[g_st.selected_disk].disk;
     int rc = install_run_all(
-        g_st.disks[g_st.selected_disk].name,
-        g_st.disks[g_st.selected_disk].block_count,
-        g_st.disks[g_st.selected_disk].block_size,
+        disk->name, disk->block_count, disk->block_size,
         g_st.username,
         g_st.user_hash,
         g_st.admin_hash,
@@ -641,8 +631,8 @@ static void draw_screen_progress(void)
     if (g_st.install_done) {
         draw_button(cx - 50, g_st.fb_h - 120, 100, 40, "Reboot", 1);
     } else if (g_st.install_failed) {
-        draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Retry", 0);
-        draw_button(cx + 60,  g_st.fb_h - 120, 100, 40, "Abort", 1);
+        draw_button(cx - 160, g_st.fb_h - 120, 100, 40, "Retry", 1);
+        draw_button(cx + 60,  g_st.fb_h - 120, 100, 40, "Abort", 0);
     }
 }
 
@@ -694,39 +684,25 @@ static void handle_key_welcome(char c)
     }
 }
 
+/* Lumen delivers one translated byte per arrow key. */
+#define KEY_ARROW_UP    ((char)0xF1)
+#define KEY_ARROW_DOWN  ((char)0xF2)
+#define KEY_ARROW_RIGHT ((char)0xF3)
+#define KEY_ARROW_LEFT  ((char)0xF4)
+
 static void handle_key_disk(char c)
 {
-    /* Arrow keys arrive as 3-byte ANSI escape sequences from stsh's
-     * cooked mode passthrough (ESC [ A/B). Our TTY is in raw mode so
-     * we'll see all three bytes. Parse a simple state machine. */
-    static int arrow_state = 0;
-    if (arrow_state == 1) {
-        arrow_state = (c == '[') ? 2 : 0;
-        return;
-    }
-    if (arrow_state == 2) {
-        if (c == 'A' && g_st.selected_disk > 0) {
-            g_st.selected_disk--;
-            g_st.dirty = 1;
-        } else if (c == 'B' && g_st.selected_disk < g_st.ndisks - 1) {
-            g_st.selected_disk++;
-            g_st.dirty = 1;
-        }
-        arrow_state = 0;
-        return;
-    }
-    if (c == 27) {
-        /* Might be start of arrow or standalone Escape.
-         * Defer the decision one byte. */
-        arrow_state = 1;
-        return;
-    }
-    if (c == '\n' || c == '\r') {
-        if (g_st.ndisks > 0 && g_st.selected_disk >= 0) {
-            g_st.screen = SCREEN_USER;
-            dprintf(2, "[INSTALLER] screen=3\n");
-            g_st.dirty = 1;
-        }
+    if (g_st.selected_disk < 0 || g_st.selected_disk >= g_st.ndisks) return;
+    if (c == KEY_ARROW_UP && g_st.selected_disk > 0) {
+        g_st.selected_disk--;
+        g_st.dirty = 1;
+    } else if (c == KEY_ARROW_DOWN && g_st.selected_disk + 1 < g_st.ndisks) {
+        g_st.selected_disk++;
+        g_st.dirty = 1;
+    } else if (c == '\n' || c == '\r') {
+        g_st.screen = SCREEN_USER;
+        dprintf(2, "[INSTALLER] screen=3\n");
+        g_st.dirty = 1;
     }
 }
 
@@ -791,41 +767,43 @@ static void handle_key_progress(char c)
 
     if (c == '\n' || c == '\r') {
         if (g_st.install_done) {
-            /* Reboot — sys_reboot(1) matches Lumen's menu behavior. */
-            syscall(SYS_REBOOT, 1L);
-            /* If reboot fails, fall through. */
-            _exit(0);
+            /* Only the installed reboot helper needs the POWER grant. */
+            execl("/bin/reboot", "reboot", (char *)NULL);
+            perror("gui-installer: reboot");
+            snprintf(g_st.progress_label, sizeof(g_st.progress_label),
+                     "Could not start /bin/reboot. Press Enter to retry.");
+            g_st.dirty = 1;
         } else if (g_st.install_failed) {
-            /* Retry: reset state and go back to the confirm screen. */
+            /* Every attempt wipes the passwords. Require fresh input and
+             * validation before another confirmation, including when the
+             * previous attempt failed while hashing. */
             s_install_started = 0;
             g_st.install_failed = 0;
             g_st.progress_value = 0;
             g_st.progress_label[0] = '\0';
             g_st.progress_error[0] = '\0';
-            g_st.screen = SCREEN_CONFIRM;
-            dprintf(2, "[INSTALLER] screen=4\n");
+            memset(g_st.user_hash, 0, sizeof(g_st.user_hash));
+            memset(g_st.admin_hash, 0, sizeof(g_st.admin_hash));
+            snprintf(g_st.validation_error, sizeof(g_st.validation_error),
+                     "Re-enter your passwords to retry.");
+            s_user_focus = 1;
+            g_st.screen = SCREEN_USER;
+            dprintf(2, "[INSTALLER] screen=3\n");
             g_st.dirty = 1;
         }
-    } else if (c == 27) {
-        /* Escape on failure = Abort */
-        if (g_st.install_failed)
-            _exit(1);
-    }
+    } else if (c == 27 && g_st.install_failed)
+        s_term_requested = 1;
 }
 
 static void handle_back(void);
 
-/* Synthetic arrow-key codes from Lumen's CSI translator (lumen/main.c).
- * The proxy on_key callback delivers one byte per key event, so multi-
- * byte CSI sequences (ESC [ A/B/C/D) get folded into these high-range
- * codes that don't collide with ASCII / UTF-8. */
-#define KEY_ARROW_UP    ((char)0xF1)
-#define KEY_ARROW_DOWN  ((char)0xF2)
-#define KEY_ARROW_RIGHT ((char)0xF3)
-#define KEY_ARROW_LEFT  ((char)0xF4)
-
 static void handle_key(char c)
 {
+    if (g_st.screen == SCREEN_PROGRESS && g_st.install_failed &&
+        (c == '\x1b' || c == KEY_ARROW_RIGHT)) {
+        handle_key_progress(27);
+        return;
+    }
     if (c == '\x1b' || c == KEY_ARROW_LEFT) { handle_back(); return; }
     if (c == KEY_ARROW_RIGHT) { handle_key('\r'); return; }
     switch (g_st.screen) {
@@ -880,9 +858,31 @@ static void handle_back(void)
 static void handle_mouse_click(int x, int y)
 {
     int cx     = g_st.fb_w / 2;
-    if(g_st.screen==SCREEN_USER){
-        int ey=104+USER_NFIELDS*(32+10+18),fx=cx-220;
-        if(x>=fx&&x<fx+440&&y>=ey-4&&y<ey+24){g_st.encrypt_root=!g_st.encrypt_root;g_st.dirty=1;return;}
+    if (g_st.screen == SCREEN_DISK) {
+        for (int i = 0; i < g_st.ndisks; i++) {
+            glyph_rect_t row = disk_row(i);
+            if (x >= row.x && x < row.x + row.w && y >= row.y && y < row.y + row.h) {
+                g_st.selected_disk = i;
+                g_st.dirty = 1;
+                return;
+            }
+        }
+    }
+    if (g_st.screen == SCREEN_USER) {
+        for (int i = 0; i < USER_NFIELDS; i++) {
+            glyph_rect_t r = user_field_rect(i);
+            if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                s_user_focus = i;
+                g_st.dirty = 1;
+                return;
+            }
+        }
+        glyph_rect_t r = user_toggle_rect();
+        if (x >= r.x && x < r.x + r.w && y >= r.y - 4 && y < r.y + r.h + 6) {
+            g_st.encrypt_root = !g_st.encrypt_root;
+            g_st.dirty = 1;
+            return;
+        }
     }
     int btn_y  = g_st.fb_h - 120;
     int btn_h  = 40;
@@ -891,10 +891,21 @@ static void handle_mouse_click(int x, int y)
     int left_x0   = cx - 160;
     int center_x0 = cx - 50;
     int right_x0  = cx + 60;
-    if ((x >= center_x0 && x < center_x0 + btn_w) ||
-        (x >= right_x0  && x < right_x0  + btn_w))
+    if (g_st.screen == SCREEN_WELCOME ||
+        (g_st.screen == SCREEN_PROGRESS && g_st.install_done)) {
+        if (x >= center_x0 && x < center_x0 + btn_w)
+            handle_key('\r');
+        return;
+    }
+    if (x >= right_x0 && x < right_x0 + btn_w) {
+        if (g_st.screen == SCREEN_PROGRESS) {
+            handle_key_progress(27);
+            return;
+        }
+        if (g_st.screen == SCREEN_USER)
+            s_user_focus = USER_NEXT_FOCUS;
         handle_key('\r');
-    else if (x >= left_x0 && x < left_x0 + btn_w)
+    } else if (x >= left_x0 && x < left_x0 + btn_w)
         handle_back();
 }
 
@@ -958,10 +969,15 @@ main(int argc, char **argv)
     dprintf(2, "[INSTALLER] screen=%d\n", ready ? 2 : 1);
 
     /* Event loop */
+    int event_failed = 0;
     while (!s_term_requested) {
         lumen_event_t ev;
         int r = lumen_wait_event(g_st.lfd, &ev, 16);
-        if (r < 0) break;
+        if (r < 0) {
+            dprintf(2, "gui-installer: lumen_wait_event failed (%d)\n", r);
+            event_failed = 1;
+            break;
+        }
 
         if (r == 1) {
             if (ev.type == LUMEN_EV_CLOSE_REQUEST)
@@ -977,7 +993,8 @@ main(int argc, char **argv)
         render_current_screen();
     }
 
+    wipe_secrets();
     lumen_window_destroy(g_st.lwin);
     close(g_st.lfd);
-    return 0;
+    return g_st.install_done && !event_failed ? 0 : 1;
 }

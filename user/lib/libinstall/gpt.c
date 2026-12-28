@@ -77,11 +77,17 @@ static int write_block(const char *devname, unsigned long long lba,
                        const unsigned char *data, unsigned int data_len,
                        unsigned int block_size)
 {
-    static unsigned char s_blkbuf[4096];
+    static unsigned char s_blkbuf[4096], check[4096];
     memset(s_blkbuf, 0, block_size);
     if (data_len > block_size) data_len = block_size;
     memcpy(s_blkbuf, data, data_len);
-    return (int)li_blkdev_io(devname, lba, 1, s_blkbuf, 1);
+    /* A rescan can succeed using only one GPT copy. Verify each block,
+     * including the backup table and protective MBR, before reporting done. */
+    if (li_blkdev_io(devname, lba, 1, s_blkbuf, 1) < 0 ||
+        li_blkdev_io(devname, lba, 1, check, 0) < 0 ||
+        memcmp(s_blkbuf, check, block_size))
+        return -1;
+    return 0;
 }
 
 /* ── Public: install_write_gpt ──────────────────────────────────────── */
@@ -90,14 +96,19 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
                       uint32_t block_size, install_progress_t *p)
 {
     static unsigned char sector[512];
-    static unsigned char entries[128 * 128];
+    static unsigned char entries[GPT_ENTRY_BYTES];
+
+    if (!install_root_sectors(disk_blocks, block_size)) {
+        report_err(p, "invalid disk size for partition table");
+        return -1;
+    }
 
     /* All LBA values in native block_size units */
     unsigned long long esp_start    = ESP_ALIGN_BYTES / block_size;
     unsigned long long esp_lbas     = ESP_SIZE_BYTES  / block_size;
     unsigned long long esp_end      = esp_start + esp_lbas - 1ULL;
     unsigned long long root_start   = esp_end + 1ULL;
-    unsigned long long entry_bytes  = 128ULL * 128;
+    unsigned long long entry_bytes  = sizeof(entries);
     unsigned long long entry_lbas   = (entry_bytes + block_size - 1) / block_size;
     unsigned long long last_lba     = disk_blocks - 1;
     unsigned long long first_usable = 2ULL + entry_lbas;
@@ -106,11 +117,6 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
 
     if (p && p->on_step)
         p->on_step("Writing partition table", p->ctx);
-
-    if (root_end <= root_start) {
-        report_err(p, "disk too small");
-        return -1;
-    }
 
     /* ── Protective MBR (LBA 0) ──────────────────────────────────────── */
     write_protective_mbr(sector, disk_blocks);
@@ -142,7 +148,7 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
         memcpy(&entries[128+40], &e, 8);
     }
 
-    unsigned int entry_crc = crc32_calc(entries, 128 * 128);
+    unsigned int entry_crc = crc32_calc(entries, sizeof(entries));
 
     /* ── Primary GPT header (LBA 1) ─────────────────────────────────── */
     memset(sector, 0, 512);

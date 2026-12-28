@@ -25,10 +25,45 @@ jobs:
       - uses: actions/checkout@v4
       - name: arm64 desktop == x86 components.list
         run: bash tools/check-desktop-parity.sh
-      - name: Glyph text bounds regression
+      - name: Glyph rendering and text regressions
         run: make -C user/lib/glyph test
+      - name: Boot options and ISO verdicts
+        run: |
+          sh tools/test-boot-cmdline.sh
+          sh tools/test-vigil-launch.sh
+          sh tools/test-configure.sh
+          sh tools/test-vigictl.sh
+          sh tools/test-netcfg.sh
+          sh tools/test-socket-services.sh
+          sh tools/test-chronos.sh
+          bash tools/test-userland-rebuild.sh
+          bash tools/test-arm64-commands.sh
+          bash tools/test-boot-integrity.sh
+          bash tools/test-fetch-kernel.sh
+          bash tools/test-local-kernel.sh
+          bash tools/test-arm64-release.sh
+          bash tools/test-recovery-rootfs.sh
+          sh tools/test-vigil-diagnostics.sh
+          python3 tools/test-boot-harness.py
+          python3 tools/test-compiler-harness.py
+      - name: Shell and console input
+        run: |
+          make -C user/bin/stsh host-test
+          python3 tools/test-password-input.py
+          python3 tools/test-account-writes.py
+          python3 user/tests/auth-migration/run.py
+      - name: Installer and desktop image checks
+        run: |
+          sh tools/test-install-disks.sh
+          sh tools/test-ext2-grow.sh
+          sh tools/test-ext2-repair.sh
+          bash tools/test-desktop-meta.sh
+          bash tools/test-hpkgs.sh
+          python3 user/tests/factory-anchors/run.py --real
       - name: Herald protected-state regression
-        run: sudo bash tools/test-herald-state.sh
+        run: |
+          make -C user/bin/herald selftest
+          sudo bash tools/test-herald-state.sh
 
   # ── x86-64: desktop + server ISOs ──────────────────────────────────────
   x86:
@@ -36,32 +71,18 @@ jobs:
     needs: parity
     steps:
       - uses: actions/checkout@v4
-      - name: Ephemeral herald signing key (no production key in CI)
-        # The desktop meta-package is signed with tools/herald-keys/herald.key
-        # (the PRODUCTION private key, gitignored) — unavailable in CI. Mint a
-        # throwaway P-256 keypair and overwrite the committed public-only anchor
-        # with its match, so herald and the meta share a trust anchor. These are
-        # build-validation ISOs, not production releases (they can only install
-        # dev-key-signed packages).
-        run: |
-          mkdir -p tools/herald-keys
-          openssl ecparam -name prime256v1 -genkey -noout -out tools/herald-keys/herald.key
-          POINT=$(openssl ec -in tools/herald-keys/herald.key -pubout -outform DER 2>/dev/null \
-                  | tail -c 65 | od -An -v -tx1 | tr -d ' \n')
-          {
-            echo "/* CI ephemeral dev signing key — not for release. */"
-            echo "#ifndef HERALD_TRUSTED_KEY_H"
-            echo "#define HERALD_TRUSTED_KEY_H"
-            echo "static const unsigned char herald_trusted_key[65] = {"
-            echo "$POINT" | sed 's/\(..\)/0x\1,/g' | fold -w 60 | sed 's/^/    /'
-            echo "};"
-            echo "#endif"
-          } > tools/herald-keys/trusted_key.h
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential musl musl-tools nasm \
-            xorriso e2fsprogs mtools git curl wget pkg-config qemu-system-x86
+            xorriso e2fsprogs mtools git curl wget pkg-config qemu-system-x86 \
+            ffmpeg libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev
+      - name: Check Pi 5 and microVM images
+        run: |
+          bash tools/test-pi5-image.sh
+          bash tools/test-microvm-image.sh
+      - name: Check frame conversion and audio playback
+        run: sh tools/test-ffsmoke.sh
       - name: Build musl + FFmpeg static libs
         # A base user binary (ffsmoke) and lumen-video link the trimmed FFmpeg
         # decode libs, built with the in-tree musl-gcc. Do it before the ISO
@@ -69,11 +90,18 @@ jobs:
         # dev box these are cached; a fresh CI runner must build them.)
         run: |
           bash tools/build-musl.sh
+          python3 -B tools/test-musl-aegis.py references/musl-1.2.5.tar.gz
           CC="$PWD/build/musl-dynamic/usr/bin/musl-gcc" bash tools/build-ffmpeg.sh
       - name: Build + boot-test desktop, server, and capability ISOs
         # `make` fetches the kernel (tools/fetch-kernel.sh), components
         # (tools/fetch-components.sh) and Limine (tools/fetch-limine.sh).
         run: make test
+      - name: Compare two independent ISO assemblies
+        run: bash tools/test-reproducible-iso.sh
+      - name: Check interactive login, command permissions and shell behavior
+        run: make migration-test
+      - name: Decode a local test clip on Aegis
+        run: make ffsmoke-test
       - uses: actions/upload-artifact@v4
         with:
           name: loricaos-x86
@@ -94,21 +122,6 @@ jobs:
       # it there fails the whole workflow at parse time (0s, no logs).
       - name: Set source dir
         run: echo "SRC=${{ runner.temp }}/src" >> "$GITHUB_ENV"
-      - name: Ephemeral herald signing key (no production key in CI)
-        run: |
-          mkdir -p tools/herald-keys
-          openssl ecparam -name prime256v1 -genkey -noout -out tools/herald-keys/herald.key
-          POINT=$(openssl ec -in tools/herald-keys/herald.key -pubout -outform DER 2>/dev/null \
-                  | tail -c 65 | od -An -v -tx1 | tr -d ' \n')
-          {
-            echo "/* CI ephemeral dev signing key — not for release. */"
-            echo "#ifndef HERALD_TRUSTED_KEY_H"
-            echo "#define HERALD_TRUSTED_KEY_H"
-            echo "static const unsigned char herald_trusted_key[65] = {"
-            echo "$POINT" | sed 's/\(..\)/0x\1,/g' | fold -w 60 | sed 's/^/    /'
-            echo "};"
-            echo "#endif"
-          } > tools/herald-keys/trusted_key.h
       - name: Install aarch64 cross toolchain + image tools
         run: |
           sudo apt-get update
@@ -130,6 +143,8 @@ jobs:
             sudo ln -sfn "$SRC/$r" "/root/$r"
           done
           sudo ln -sfn "$GITHUB_WORKSPACE" /root/loricaos
+      - name: Verify ARM64 image packaging
+        run: bash tools/test-arm64-image.sh
       - name: Build aegis arm64 kernel
         # build-arm64-server.sh cp's $AEGIS/build/arm64/isodir/boot/aegis.elf,
         # produced by `make -f Makefile.arm64 iso` — nothing built it, so the
@@ -152,11 +167,8 @@ jobs:
           touch .config build/auto.conf build/generated/autoconf.h
           make -f Makefile.arm64 iso -j"$(nproc)"
       - name: Build arm64 server + desktop rootfs
-        # build-arm64-server.sh builds the musl sysroot + base userland;
-        # build-arm64-desktop.sh overlays the (source-compiled) GUI stack.
-        run: |
-          sudo -E bash tools/build-arm64-server.sh
-          sudo -E bash tools/build-arm64-desktop.sh
+        # Packs the server rootfs first, then overlays the graphical stack.
+        run: sudo -E bash tools/build-arm64-desktop.sh
       - name: Build RPi5 native kernel image
         # The bootable RPi5 image is the aegis pi5-native kernel + the desktop
         # rootfs.ext2 (loaded as the initramfs by the Pi firmware). The aegis

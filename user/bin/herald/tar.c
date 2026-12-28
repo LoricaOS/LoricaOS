@@ -21,6 +21,7 @@
  */
 
 #include "tar.h"
+#include "dirs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,42 +173,6 @@ static void strip_trailing_slash(char *p)
     if (n > 0 && p[n - 1] == '/') {
         p[n - 1] = '\0';
     }
-}
-
-/* mkdir each prefix of `path` up to but NOT including the final component.
- * EEXIST is ignored. Returns 0 on success, -1 on a real mkdir failure.
- * `path` is modified transiently (slashes are temporarily NUL'd) and
- * restored before return. */
-static int mkdir_parents(char *path)
-{
-    size_t i;
-
-    for (i = 1; path[i] != '\0'; i++) {
-        if (path[i] != '/') {
-            continue;
-        }
-        path[i] = '\0';
-        if (path[0] != '\0') {
-            if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-                path[i] = '/';
-                return -1;
-            }
-        }
-        path[i] = '/';
-    }
-    return 0;
-}
-
-/* mkdir the path itself plus all parents (used for directory entries). */
-static int mkdir_p(char *path)
-{
-    if (mkdir_parents(path) != 0) {
-        return -1;
-    }
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    return 0;
 }
 
 /* Validate a ustar magic field ("ustar\0" or "ustar "). We accept any field

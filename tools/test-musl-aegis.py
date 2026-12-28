@@ -16,71 +16,140 @@ import sys
 import tarfile
 import tempfile
 
+if not __debug__:
+    raise SystemExit("Tests require assertions. Remove -O and PYTHONOPTIMIZE.")
+
 TOOLS = Path(__file__).resolve().parent
 PATCH = runpy.run_path(str(TOOLS / "patch-musl-aegis.py"))
 
 
-def check_builder(root, archive):
-    """Run the actual shell recipe, mocking only Linux configure/make/file."""
-    workspace = root / "builder"
-    for name in ("tools", "references", "mockbin", "build/musl-dynamic/usr/lib"):
-        (workspace / name).mkdir(parents=True, exist_ok=True)
-    for name in ("build-musl.sh", "patch-musl-aegis.py"):
+def check_builder(root, archive, arm):
+    """Exercise both shell recipes with the host toolchains stubbed out."""
+    builder = "build-arm64-userland.sh" if arm else "build-musl.sh"
+    workspace = root / builder
+    install = workspace / "build" / ("musl-arm64" if arm else "musl-dynamic")
+    sources = workspace / "build" / ("musl-arm64-obj" if arm else "musl-aegis-source")
+    for directory in ("tools", "references/musl-1.2.5", "mockbin"):
+        (workspace / directory).mkdir(parents=True)
+    for name in (builder, "patch-musl-aegis.py"):
         shutil.copyfile(TOOLS / name, workspace / "tools" / name)
     tarball = workspace / "references/musl-1.2.5.tar.gz"
     shutil.copyfile(archive, tarball)
-    # A legacy cached libc without the recipe stamp must NOT be accepted.
-    libc = workspace / "build/musl-dynamic/usr/lib/libc.so"
+    stale = workspace / "references/musl-1.2.5/configure"
+    stale.write_text("untrusted extracted tree\n")
+    # Even a complete legacy installation must be rebuilt without a stamp.
+    libc = install / "usr/lib" / ("libc.a" if arm else "libc.so")
+    libc.parent.mkdir(parents=True)
     libc.write_text("legacy libc\n")
+    if arm:
+        for name in ("usr/include/stdio.h", "usr/lib/crt1.o", "usr/lib/crti.o",
+                     "usr/lib/crtn.o", "bin/aarch64-musl-gcc"):
+            path = install / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(mode=0o755)
     scripts = {
-        "file": '#!/bin/sh\necho "$1: ELF x86-64"\n',
+        "file": '#!/bin/sh\necho "$1: ELF $ARCH"\n',
         "nproc": '#!/bin/sh\necho 2\n',
+        "curl": '#!/bin/sh\necho "bad download"\n',
         "tar": f"""#!/bin/sh
+set -e
 {shlex.quote(shutil.which("tar"))} "$@"
-cat > build/musl-aegis-source/musl-1.2.5/configure <<'SH'
-#!/bin/sh
-echo 'ARCH = x86_64' > config.mak
-SH
+echo '#!/bin/sh' > "$4/musl-1.2.5/configure"
 """,
         "make": """#!/bin/sh
 set -eu
 if [ "$1" = install ]; then
     dest="${2#DESTDIR=}"
-    mkdir -p "$dest/usr/lib" "$dest/usr/bin"
-    echo rebuilt > "$dest/usr/lib/libc.so"
-    # Pre-fixed specs avoid GNU sed requirements in this Darwin host test.
-    echo "$dest/usr/lib $dest/usr/include" > "$dest/usr/lib/musl-gcc.specs"
+    mkdir -p "$dest/usr/lib" "$dest/usr/bin" "$dest/usr/include"
+    if [ "$ARCH" = aarch64 ]; then
+        echo rebuilt > "$dest/usr/lib/libc.a"
+        touch "$dest/usr/include/stdio.h"
+        for obj in crt1 crti crtn; do touch "$dest/usr/lib/$obj.o"; done
+    else
+        echo rebuilt > "$dest/usr/lib/libc.so"
+        # Pre-fixed specs avoid GNU sed requirements in this Darwin host test.
+        echo "$dest/usr/lib $dest/usr/include" > "$dest/usr/lib/musl-gcc.specs"
+    fi
 fi
 """,
     }
+    for tool in ("gcc", "ar", "ranlib", "strip"):
+        scripts["test-" + tool] = "#!/bin/sh\nexit 0\n"
+    if arm:
+        headers = workspace / "compiler headers"
+        headers.mkdir()
+        (headers / "stdatomic.h").write_text("#define COMPILER_ATOMICS 1\n")
+        scripts["test-gcc"] = f"""#!/bin/sh
+case "$1" in
+    -print-file-name=include) echo {shlex.quote(str(headers))} ;;
+    -nostdinc) case " $* " in *" -E "*) exec cc "$@" ;; esac ;;
+esac
+"""
     for name, contents in scripts.items():
         path = workspace / "mockbin" / name
         path.write_text(contents)
         path.chmod(0o755)
-    env = dict(os.environ, PATH=str(workspace / "mockbin") + ":" + os.environ["PATH"])
+    env = dict(os.environ, PATH=str(workspace / "mockbin") + ":" + os.environ["PATH"],
+               ARCH="aarch64" if arm else "x86-64", ARM64_CROSS="test-")
 
     def build(success=True):
-        result = subprocess.run(["bash", "tools/build-musl.sh"], cwd=workspace,
+        result = subprocess.run(["bash", "tools/" + builder], cwd=workspace,
                                 env=env, text=True, capture_output=True, timeout=30)
         if (result.returncode == 0) != success:
             raise AssertionError(result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    assert "Building..." in build()
-    assert "skipping." in build()
-    source = workspace / "build/musl-aegis-source/musl-1.2.5/src/process/posix_spawn.c"
-    source.write_text("stale source which must not survive a recipe change\n")
+    if arm:
+        subprocess.run(["bash", "tools/" + builder, "--sysroot-only"], cwd=workspace,
+                       env=env, check=True, capture_output=True, timeout=30)
+        assert not (workspace / "build/blobs-arm64").exists()
+        subprocess.run([install / "bin/aarch64-musl-gcc", "-E", "-x", "c", "-"],
+                       input="#include <stdatomic.h>\n#ifndef COMPILER_ATOMICS\n#error missing compiler headers\n#endif\n",
+                       cwd=workspace, env=env, text=True, check=True, stdout=subprocess.DEVNULL)
+    else:
+        assert "skipping" not in build()
+    assert libc.read_text() == "rebuilt\n"
+    assert "skipping" in build()
+    if not arm:
+        runtime = workspace / "libssp-compiler.a"
+        runtime.write_bytes(b"compiler runtime")
+        compiler = workspace / "mockbin/with-ssp"
+        compiler.write_text('#!/bin/sh\nset -eu\ntest "$1" = -print-file-name=libssp_nonshared.a\n'
+                            f'echo {shlex.quote(str(runtime))}\n')
+        compiler.chmod(0o755)
+        env["REALGCC"] = str(compiler)
+        assert "skipping" not in build()
+        assert (install / "usr/lib/libssp_nonshared.a").read_bytes() == runtime.read_bytes()
+        for name in ("usr/bin/musl-gcc", "usr/lib/musl-gcc.specs"):
+            missing = install / name
+            missing.unlink()
+            assert "skipping" not in build()
+            assert missing.stat().st_size > 0
+            assert "skipping" in build()
+    if arm:
+        env["ARM64_CROSS"] = str(workspace / "mockbin/test-")
+        assert "skipping" not in build()
+        assert "skipping" in build()
+    source = sources / "musl-1.2.5"
+    (source / "src/process/posix_spawn.c").write_text("stale source\n")
     helper = workspace / "tools/patch-musl-aegis.py"
     helper.write_text(helper.read_text() + "\n# simulated patch revision\n")
-    assert "Building..." in build()
-    assert source.read_bytes() == (root / "src/process/posix_spawn.c").read_bytes()
-    assert "skipping." in build()
-    # A failed archive check must not replace the last valid installation.
+    assert "skipping" not in build()
+    for name, *_ in PATCH["FILES"]:
+        assert (source / name).read_bytes() == (root / name).read_bytes()
+    assert stale.read_text() == "untrusted extracted tree\n"
+    assert "skipping" in build()
+    # Failed verification must preserve the last good installation and stamp.
+    stamp = install / ".aegis-recipe"
+    previous = stamp.read_bytes()
     helper.write_text(helper.read_text() + "\n# another revision\n")
     tarball.write_bytes(b"not a musl release")
     assert "SHA256 mismatch" in build(success=False)
-    assert libc.read_text() == "rebuilt\n"
-    print("musl builder: legacy cache/patch invalidation/fresh source/checksum PASS")
+    tarball.unlink()
+    assert "SHA256 mismatch" in build(success=False)
+    assert not tarball.exists()
+    assert libc.read_text() == "rebuilt\n" and stamp.read_bytes() == previous
+    print(f"{builder}: legacy cache/patch invalidation/fresh source/checksum PASS")
 
 
 def main(archive):
@@ -170,7 +239,8 @@ static sigset_t test_all_signals;
                 str(TOOLS / "musl-spawn-test.c"), "-o", str(executable)]
         subprocess.run(cmd, check=True)
         subprocess.run([str(executable)], check=True, timeout=10)
-        check_builder(root, archive)
+        check_builder(root, archive, arm=False)
+        check_builder(root, archive, arm=True)
         print(f"{PATCH['VERSION']}: exact-source/idempotence/rejection PASS")
 
 

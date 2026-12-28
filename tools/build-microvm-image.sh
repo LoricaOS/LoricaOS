@@ -5,9 +5,8 @@
 # The pieces already exist; this just pairs them and packages a runnable bundle:
 #   - the Aegis "microvm" kernel (PVH direct boot, no ACPI/PCI, virtio-mmio) —
 #     fetched from the Aegis release, same mechanism as the ISO kernel.
-#   - the server root filesystem — build/rootfs-server.img is ALREADY a raw ext2
-#     (tools/build-rootfs.sh mke2fs's it; the ISO just wraps it in Limine). The
-#     microVM boots it straight off a virtio-blk disk, no bootloader.
+#   - a writable virtio-blk disk prepared from the server ISO's trimmed ext2
+#     ramdisk. The microVM boots it directly without a bootloader.
 #
 # Output: build/loricaos-microvm-<VERSION>.tar.gz containing
 #   aegis-microvm.elf  rootfs.ext2  vm.json  README.md
@@ -20,31 +19,52 @@ cd "$REPO"
 
 VERSION="$(cat VERSION)"
 MVK_VERSION="$(cat MICROVM_KERNEL_VERSION)"
-OUT="build/microvm"
+DIR="build/microvm"
 BUNDLE="build/loricaos-microvm-${VERSION}.tar.gz"
 
 echo "[microvm] LoricaOS $VERSION on Aegis microvm kernel v$MVK_VERSION"
-rm -rf "$OUT"; mkdir -p "$OUT"
+rm -rf "$DIR"; mkdir -p "$DIR"
 
 # 1. microVM kernel (PVH, no ACPI/PCI, virtio-mmio) — from the Aegis release.
-bash tools/fetch-kernel.sh "$MVK_VERSION" "$OUT/aegis-microvm.elf" microvm
+bash tools/fetch-kernel.sh "$MVK_VERSION" "$DIR/aegis-microvm.elf" microvm
 
-# 2. server rootfs — reuse the raw ext2 the ISO build already produces.
+# 2. Only the ramdisk loader restores the zero tail omitted by finish_image.
+# A virtio disk must expose every block in the superblock before first boot.
 echo "[microvm] building server rootfs (raw ext2)"
 make build/rootfs-server.img >/dev/null
-cp build/rootfs-server.img "$OUT/rootfs.ext2"
-ROOTMB=$(( ( $(stat -c%s "$OUT/rootfs.ext2") + 1048575 ) / 1048576 ))
-echo "[microvm] rootfs.ext2: ${ROOTMB} MiB"
+source tools/rootfs-common.sh
+PROFILE=microvm
+OUT="$DIR/rootfs.ext2"
+begin_image
+cp build/rootfs-server.img "$ROOTFS_IMG"
+chmod u+w "$ROOTFS_IMG"
+bytes="$(LC_ALL=C "$DEBUGFS" -R stats "$ROOTFS_IMG" | awk '
+    /^Block count:/ { blocks = $3 }
+    /^Block size:/  { size = $3 }
+    END { if (blocks > 0 && size == 4096) printf "%.0f", blocks * size }
+')"
+if [[ -z "$bytes" ]] || (( bytes < $(wc -c < "$ROOTFS_IMG") )); then
+    echo '[microvm] invalid server ext2 geometry' >&2
+    exit 1
+fi
+truncate -s "$bytes" "$ROOTFS_IMG"
 
-# 3. Firecracker config. Paths are relative — run firecracker from the extracted
-#    dir. Block + serial only; networking is opt-in (see README) so the bundle
-#    boots with zero host setup (LoricaOS's dhcp just exits when there's no NIC).
-cat > "$OUT/vm.json" <<JSON
+# This is an installed server disk. As in libinstall, remove the live installer
+# and its policy before Vigil checks the image. Leave the shared ISO base intact.
+printf 'rm /bin/installer\nrm /etc/aegis/caps.d/installer\n' > "$COMMANDS"
+finish_image full
+e2fsck -fn "$OUT" >/dev/null
+echo "[microvm] rootfs.ext2: $(( (bytes + 1048575) / 1048576 )) MiB"
+
+# 3. Firecracker uses relative paths from the extracted directory. Provide
+# virtio-rng for init even on a CPU without a hardware random source.
+cat > "$DIR/vm.json" <<JSON
 {
   "boot-source": {
     "kernel_image_path": "aegis-microvm.elf",
     "boot_args": "boot=text console=ttyS0"
   },
+  "entropy": {},
   "drives": [
     {
       "drive_id": "root",
@@ -58,13 +78,14 @@ cat > "$OUT/vm.json" <<JSON
 JSON
 
 # 4. README with the run recipes.
-cat > "$OUT/README.md" <<'MD'
+cat > "$DIR/README.md" <<'MD'
 # LoricaOS microVM image
 
 A LoricaOS **server** image that boots straight into a microVM — no bootloader,
 no BIOS/UEFI, no PCI. The Aegis "microvm" kernel does PVH direct boot, discovers
 its disk + NIC over **virtio-mmio**, and mounts the ext2 rootfs off a virtio-blk
-device. Boots to a console `login:` in well under a second.
+device. The console `login:` prompt appears on the serial port. Run the
+commands below from the extracted directory.
 
 ## Contents
 
@@ -72,19 +93,18 @@ device. Boots to a console `login:` in well under a second.
 |--------------------|---------------------------------------------------------|
 | `aegis-microvm.elf`| Aegis microvm kernel (PVH, no ACPI/PCI, virtio-mmio)    |
 | `rootfs.ext2`      | LoricaOS server root filesystem (writable ext2)         |
-| `vm.json`          | Firecracker config (block + serial; run from this dir)  |
+| `vm.json`          | Firecracker config for disk, serial and virtio-rng     |
 
 ## Firecracker
 
-Needs `/dev/kvm`. From the extracted directory:
+Firecracker requires `/dev/kvm` and support for the `entropy` device.
 
 ```
 firecracker --no-api --config-file vm.json
 ```
 
-The guest serial is on the firecracker process stdio. `poweroff` inside the
-guest cleanly stops the microVM (the no-ACPI kernel triggers a triple fault the
-VMM honors); the orchestrator can also stop it via the Firecracker API.
+The guest uses Firecracker’s standard input and output for the serial console.
+Run `poweroff` in the guest to stop the microVM.
 
 ### Networking (optional)
 
@@ -115,10 +135,14 @@ qemu-system-x86_64 -machine microvm -global virtio-mmio.force-legacy=false \
   -kernel aegis-microvm.elf -append "boot=text console=ttyS0" \
   -drive id=root,file=rootfs.ext2,format=raw,if=none \
   -device virtio-blk-device,drive=root \
-  -nodefaults -serial stdio -no-reboot -m 512M
+  -object rng-random,id=rng0,filename=/dev/urandom \
+  -device virtio-rng-device,rng=rng0 \
+  -display none -nodefaults -serial stdio -no-reboot -m 512M
 ```
 MD
 
-# 5. Package.
-tar -C "$OUT" -czf "$BUNDLE" aegis-microvm.elf rootfs.ext2 vm.json README.md
-echo "[microvm] -> $BUNDLE ($(( $(stat -c%s "$BUNDLE") / 1048576 )) MiB)"
+# 5. Replace the previous release only after tar and gzip finish.
+COPYFILE_DISABLE=1 tar -czf "$STAGE_DIR/bundle.tar.gz" -C "$DIR" \
+    aegis-microvm.elf rootfs.ext2 vm.json README.md
+mv "$STAGE_DIR/bundle.tar.gz" "$BUNDLE"
+echo "[microvm] -> $BUNDLE ($(( $(wc -c < "$BUNDLE") / 1048576 )) MiB)"

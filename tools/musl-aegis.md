@@ -2,7 +2,8 @@
 
 Patch/helper version: `musl-1.2.5-aegis-spawn-1`.
 
-`build-musl.sh` verifies the musl **1.2.5** release tarball against SHA256
+`build-musl.sh` (x86-64) and `build-arm64-userland.sh` (ARM64) use the same
+helper to verify the musl **1.2.5** release tarball against SHA256
 `a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4`.
 `patch-musl-aegis.py` accepts only exact upstream file hashes or its own exact
 patched output. Unexpected source fails; it does not fall back to a fuzzy
@@ -38,17 +39,17 @@ return, is a **child outcome**, not a spawn error. Neither is inferred from
 
 ## Rebuild scope
 
-The build stamp hashes the builder and complete patch helper. Legacy cached
-libc installations with no stamp, and installations from any changed recipe,
-are rebuilt from a freshly extracted verified archive. Stale source and objects
-are not reused. The stamp is written only after installation and wrapper fixups.
+Each build stamp covers its builder, the shared patch helper and the absolute
+installation path. The ARM64 stamp also includes the cross compiler and its
+`libgcc` path. A missing or stale stamp triggers a fresh extraction into a
+separate build directory for each architecture. Both builders ignore extracted
+trees in `references/` and write their stamps only after installation and
+wrapper generation succeed.
 
-**Replacing `libc.so` does not fix statically linked programs.** Static libc
-users, prebuilt component artifacts, and independently built toolchains must be
-rebuilt/relinked with this fix separately. This patch does not silently migrate
-other builders (including `build-arm64-userland.sh`). Dynamic executables must
-actually load the rebuilt guest libc; merely recompiling a test against an
-unrelated host libc does not test it.
+**Replacing `libc.so` does not fix statically linked programs.** The ARM64
+builder relinks the requested programs against the patched static libc. Rebuild
+any other static binaries, prebuilt components and independent toolchains
+separately. Dynamic executables must load the rebuilt guest libc.
 
 ## Focused validation
 
@@ -60,20 +61,20 @@ sh tools/test-vigil-diagnostics.sh
 python3 -B tools/test-musl-aegis.py references/musl-1.2.5.tar.gz
 cc -fsyntax-only -Wall -Wextra -Werror user/bin/vforkstress/main.c
 bash -n tools/build-musl.sh
+bash -n tools/build-arm64-userland.sh
 ```
 
 The musl host model compiles the actual patched source with mock clone/exec and
 strict child syscalls. It covers exact source/idempotence/rejection, clone
 failure, `EBADF`, `ENOENT`, `ENOCAP`, ordered actions on caller-owned descriptors,
 target exit 127, post-PONR death, error-child reaping with `EINTR`, restored
-cancellation/signal masks and abort-lock release. It also executes the real
-builder with configure/make/file mocked to test cache invalidation and checksum
-failure without needing a Linux toolchain. These are deterministic **host
-models**, not proof of the kernel's VM/scheduling behavior.
+cancellation/signal masks and abort-lock release. It also runs both builders
+with stubbed toolchains and downloads to check cache invalidation, patch
+outputs and checksum rejection. The host checks cannot verify the kernel's
+VM or scheduling behavior.
 
-For actual integration, build on Linux with `bash tools/build-musl.sh`, rebuild
-Vigil and `vforkstress`, assemble the normal image with the rebuilt libc, and
-boot Aegis with `vfork_stress`. The executable performs 400 successful spawns
+Run `make migration-test` to boot the server with `vfork_stress` enabled.
+The executable performs 400 successful spawns
 and 400 exact `EBADF` failures, plus missing-executable, unprivileged addopen and
 self-exec exit-127 checks. Every case checks for no remaining children. Only
 the verified full run emits `[VFORKSTRESS] OK 400/400`; a hang must be caught by

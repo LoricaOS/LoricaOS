@@ -1,91 +1,39 @@
 #!/usr/bin/env bash
-# build-pi5-sdimg.sh — assemble a single flashable Raspberry Pi 5 SD-card image.
-#
-# Produces one .img with an MBR partition table and a single FAT32 boot
-# partition holding everything the Pi 5 needs:
-#   bcm2712-rpi-5-b.dtb        Pi 5 device tree (firmware auto-selects it)
-#   overlays/bcm2712d0.dtbo    optional D0-stepping overlay (rev 1.1 boards)
-#   config.txt                 kernel + `initramfs rootfs.ext2`
-#   kernel_2712.img            the native pi5-kernel.img (non-Limine boot stub)
-#   rootfs.ext2                loaded as the firmware initramfs; Aegis reads
-#                              /chosen linux,initrd-* (fdt_initrd) → ramdisk0 →
-#                              ext2-mounted as root.
-#
-# Pi 5's second-stage bootloader lives in the on-board SPI EEPROM, so the card
-# only carries DTB + kernel + initramfs + config. No loop devices / root needed
-# (mkfs.vfat a file, mcopy into it, dd it into a partitioned disk image).
-#
-# Usage: build-pi5-sdimg.sh <pi5-kernel.img> <rootfs.ext2> <out.img>
-#
-# STATUS: Pi 5 hardware boot is UNVERIFIED — build + flash + boot on a real
-# board before relying on this.
+# Pack the same boot files as build-pi5-image.sh into a single MBR/FAT32
+# Raspberry Pi 5 image. Requires mtools and truncate. No mounts or root.
+# Usage: bash tools/build-pi5-sdimg.sh <pi5-kernel.img> <rootfs.ext2> <out.img>
+# Hardware boot remains unverified.
 set -euo pipefail
+if [[ $# != 3 ]]; then
+    echo "usage: $0 <pi5-kernel.img> <rootfs.ext2> <out.img>" >&2
+    exit 2
+fi
+OUT="$3"
+if [[ -d "$OUT" || "$OUT" -ef "$1" || "$OUT" -ef "$2" ]]; then
+    echo "build-pi5-sdimg: expected a separate output image" >&2
+    exit 1
+fi
 
-KERNEL="${1:?usage: build-pi5-sdimg.sh <pi5-kernel.img> <rootfs.ext2> <out.img>}"
-ROOTFS="${2:?usage: build-pi5-sdimg.sh <pi5-kernel.img> <rootfs.ext2> <out.img>}"
-OUT="${3:?usage: build-pi5-sdimg.sh <pi5-kernel.img> <rootfs.ext2> <out.img>}"
+# Build beside the destination so a failed copy cannot truncate a good image.
+WORK="$(mktemp -d "$(dirname "$OUT")/.pi5-sdimg.XXXXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+bash "$(dirname "$0")/build-pi5-image.sh" "$1" "$2" "$WORK/stage"
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
-FW_CACHE="$REPO/references/pi-firmware"
-FW_BASE="https://github.com/raspberrypi/firmware/raw/master/boot"
+# FAT stores the entire sparse ext2 file. Count logical bytes, round up to
+# MiB and add 32 MiB of slack, with a 64 MiB minimum for FAT32.
+bytes=$(find "$WORK/stage" -type f -exec wc -c {} \; | awk '{s += $1} END {printf "%.0f", s}')
+FAT_MB=$(( (bytes + 1048575) / 1048576 + 32 ))
+if (( FAT_MB < 64 )); then FAT_MB=64; fi
 
-for f in "$KERNEL" "$ROOTFS"; do
-    [ -f "$f" ] || { echo "build-pi5-sdimg: missing input $f" >&2; exit 1; }
-done
-
-# ── firmware (DTB + optional overlay), cached ────────────────────────────────
-mkdir -p "$FW_CACHE/overlays"
-fetch() { # <rel-path>
-    local rel="$1" dest="$FW_CACHE/$1"
-    [ -s "$dest" ] && return 0
-    echo "[pi5-sdimg] fetching $rel"
-    curl -fsSL -o "$dest.tmp" "$FW_BASE/$rel" && mv "$dest.tmp" "$dest"
-}
-fetch bcm2712-rpi-5-b.dtb
-fetch overlays/bcm2712d0.dtbo || echo "[pi5-sdimg] note: optional overlay skipped"
-
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-STAGE="$WORK/stage"; mkdir -p "$STAGE/overlays"
-
-cp "$FW_CACHE/bcm2712-rpi-5-b.dtb" "$STAGE/"
-[ -s "$FW_CACHE/overlays/bcm2712d0.dtbo" ] && cp "$FW_CACHE/overlays/bcm2712d0.dtbo" "$STAGE/overlays/"
-cp "$KERNEL" "$STAGE/kernel_2712.img"
-cp "$ROOTFS" "$STAGE/rootfs.ext2"
-
-# config.txt: native kernel at 0x80000 + the rootfs.ext2 as the firmware
-# initramfs. Matches Makefile.pi5native's staged config, plus the initramfs line.
-cat > "$STAGE/config.txt" <<'CFG'
-kernel=kernel_2712.img
-kernel_address=0x80000
-initramfs rootfs.ext2 followkernel
-enable_uart=1
-os_check=0
-pciex4_reset=0
-usb_max_current_enable=1
-dtparam=pciex1
-CFG
-
-# ── size the FAT32 boot partition: content + 32 MiB slack, ≥ 64 MiB ──────────
-# --apparent-size: rootfs.ext2 is a sparse mke2fs image; mtools writes the FULL
-# byte size into the FAT, so size against apparent bytes, not allocated blocks.
-CONTENT_KB=$(du -sk --apparent-size "$STAGE" | awk '{print $1}')
-FAT_MB=$(( (CONTENT_KB / 1024) + 32 ))
-[ "$FAT_MB" -lt 64 ] && FAT_MB=64
-
-# ── FAT32 filesystem image (no root) ─────────────────────────────────────────
-FAT="$WORK/boot.fat"
-dd if=/dev/zero of="$FAT" bs=1M count="$FAT_MB" status=none
-mkfs.vfat -F 32 -n LORICA "$FAT" >/dev/null
-mmd   -i "$FAT" ::/overlays 2>/dev/null || true
-for f in "$STAGE"/*; do
-    [ -d "$f" ] && continue
-    mcopy -i "$FAT" "$f" "::/$(basename "$f")"
-done
-[ -s "$STAGE/overlays/bcm2712d0.dtbo" ] && mcopy -i "$FAT" "$STAGE/overlays/bcm2712d0.dtbo" ::/overlays/
-
-# ── partitioned disk image: 1 MiB gap + the FAT32 partition (type 0x0c) ──────
-dd if=/dev/zero of="$OUT" bs=1M count=$(( FAT_MB + 1 )) status=none
-echo "2048,,c" | sfdisk "$OUT" >/dev/null      # start LBA 2048 (1 MiB), type W95 FAT32 (LBA)
-dd if="$FAT" of="$OUT" bs=1M seek=1 conv=notrunc status=none
-
-echo "[pi5-sdimg] -> $OUT ($(( $(stat -c%s "$OUT") / 1048576 )) MiB, FAT32 ${FAT_MB} MiB)"
+# One cylinder (64 heads x 32 sectors) is 1 MiB. Leave the first one
+# for the MBR and record the same start LBA in the FAT boot sector.
+(
+    cd "$WORK"
+    truncate -s "$((FAT_MB + 1))M" disk.img
+    part='disk.img|partition=1'
+    mpartition -i "$part" -I -c -h 64 -s 32 -b 2048 -l "$((FAT_MB * 2048))" -T 12 ::
+    mformat -i "$part" -F -h 64 -n 32 -H 2048 -v LORICA ::
+    mcopy -i "$part" -s stage/* ::/
+)
+mv -f "$WORK/disk.img" "$OUT"
+echo "[pi5-sdimg] -> $OUT ($(( FAT_MB + 1 )) MiB, FAT32 $FAT_MB MiB)"

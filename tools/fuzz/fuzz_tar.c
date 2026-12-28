@@ -1,14 +1,13 @@
 /* Fuzz herald's ustar extractor.
  *
- * tar.c is compiled with -Dopen=fz_open -Dmkdir=fz_mkdir -Dwrite=fz_write
- * -Dclose=fz_close, so extraction performs NO real filesystem I/O. That makes
- * every iteration pure and fast, and — more importantly — it lets the harness
- * ASSERT THE CONTAINMENT PROPERTY directly: every path tar.c would create must
- * live under dest_root and must not contain a traversal component. A finding
- * here is a directory-escape, not just a memory error.
+ * The Makefile redirects open, mkdir, lstat, write and close to the fakes
+ * below. Extraction performs no filesystem I/O. Check every target path
+ * stays under dest_root and contains no traversal component.
  *
  * Both entry points are exercised: tar_find_mem (pure) and tar_extract_mem,
  * with and without an allowed_prefixes allow-list. */
+#include <errno.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -54,10 +53,21 @@ int fz_open(const char *path, int flags, ...)
     return 4242;                 /* a fake fd; never touched by libc */
 }
 
-int fz_mkdir(const char *path, unsigned int mode)
+int fz_mkdir(const char *path, mode_t mode)
 {
     (void)mode;
     check_contained(path);
+    if (!strcmp(path, DEST)) {
+        errno = EEXIST;
+        return -1;
+    }
+    return 0;
+}
+
+int fz_lstat(const char *path, struct stat *st)
+{
+    check_contained(path);
+    st->st_mode = S_IFDIR | 0755;
     return 0;
 }
 

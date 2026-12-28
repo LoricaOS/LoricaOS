@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include "../../lib/boot_cmdline.h"
 
 /* NTHREADS == the VM's CPU count (-smp 4): a hard-spin barrier with MORE threads
  * than CPUs over-subscribes — on-CPU threads burn their quantum spinning for
@@ -48,18 +49,6 @@ static void con_num(int n)
     if (n == 0) { con("0"); return; }
     while (n > 0 && i >= 0) { b[i--] = (char)('0' + n % 10); n /= 10; }
     con(&b[i + 1]);
-}
-
-static int mm_fault_stress_on_cmdline(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "mm_fault_stress") != 0;
 }
 
 /* Shared state for one round. */
@@ -121,7 +110,7 @@ worker(void *arg)
 int
 main(void)
 {
-    if (!mm_fault_stress_on_cmdline())
+    if (!boot_has_token("mm_fault_stress"))
         return 0;
 
     int c = open("/dev/console", O_WRONLY);

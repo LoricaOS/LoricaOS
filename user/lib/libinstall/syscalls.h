@@ -4,6 +4,7 @@
 #define LIBINSTALL_SYSCALLS_H
 
 #include "libinstall.h"
+#include "../aegis_sync.h"
 #include <sys/syscall.h>
 #include <unistd.h>
 

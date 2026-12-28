@@ -1,18 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+cd "$(dirname "$0")/.."
+source tools/rootfs-common.sh
+ext2_build_options recovery
 OUT="${1:?usage: build-recovery-rootfs.sh <image>}"
 BIN=user/bin/lorica-recover/lorica-recover.elf
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-printf 'firstboot DISK_ADMIN\nservice POWER\n' > "$tmp/policy"
-truncate -s 1M "$OUT"
-mke2fs -q -t ext2 -F -b 1024 -N 64 -L lorica-recovery "$OUT"
-debugfs -w -R 'mkdir /bin' "$OUT" >/dev/null 2>&1
-debugfs -w -R 'mkdir /etc' "$OUT" >/dev/null 2>&1
-debugfs -w -R 'mkdir /etc/aegis' "$OUT" >/dev/null 2>&1
-debugfs -w -R 'mkdir /etc/aegis/caps.d' "$OUT" >/dev/null 2>&1
-debugfs -w -R "write $BIN /bin/vigil" "$OUT" >/dev/null 2>&1
-debugfs -w -R 'set_inode_field /bin/vigil mode 0100755' "$OUT" >/dev/null 2>&1
-debugfs -w -R "write $tmp/policy /etc/aegis/caps.d/vigil" "$OUT" >/dev/null 2>&1
-e2fsck -fy "$OUT" >/dev/null 2>&1
+[[ -f "$BIN" && -s "$BIN" ]] || { echo "[recovery] missing or empty $BIN" >&2; exit 1; }
+[[ ! -d "$OUT" ]] || { echo "[recovery] expected a file: $OUT" >&2; exit 1; }
+
+tmp=$(mktemp -d "${OUT}.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+root="$tmp/root"
+image="$tmp/recovery.ext2"
+umask 022
+mkdir -p "$root/bin" "$root/etc/aegis/caps.d"
+install -m 0755 "$BIN" "$root/bin/vigil"
+printf 'firstboot DISK_ADMIN\nservice POWER\n' > "$root/etc/aegis/caps.d/vigil"
+"${MKE2FS:-mke2fs}" -q -t ext2 -F -b 1024 -N 64 -L lorica-recovery "${EXT2_OPTIONS[@]}" -d "$root" "$image" 1M
+
+# mke2fs -d copies host IDs, even when the image root belongs to 0:0.
+# debugfs can report a failed command on stderr and still exit successfully.
+for path in /bin /bin/vigil /etc /etc/aegis /etc/aegis/caps.d /etc/aegis/caps.d/vigil; do
+    printf 'set_inode_field %s uid 0\nset_inode_field %s gid 0\n' "$path" "$path"
+    # With only E2FSPROGS_FAKE_TIME support, -d still copies host timestamps.
+    if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+        for field in atime mtime ctime; do
+            printf 'set_inode_field %s %s @%s\n' "$path" "$field" "$SOURCE_DATE_EPOCH"
+        done
+    fi
+done > "$tmp/owners"
+if ! LC_ALL=C "${DEBUGFS:-debugfs}" -w -f "$tmp/owners" "$image" >/dev/null 2>"$tmp/errors" ||
+   grep -qv '^debugfs [0-9]' "$tmp/errors"; then
+    cat "$tmp/errors" >&2
+    exit 1
+fi
+e2fsck -fn "$image" >/dev/null
+mv "$image" "$OUT"
 echo "[recovery] $OUT ($(du -h "$OUT" | awk '{print $1}'))"

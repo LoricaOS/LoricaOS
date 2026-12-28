@@ -1,1 +1,1 @@
-service POWER INSTALL PROC_READ
+service POWER PROC_READ

@@ -1,12 +1,16 @@
 # Desktop component packages LoricaOS fetches to assemble the desktop image.
-# One line: <herald-id> <version>. Each is downloaded from
+# Each row lists the Herald ID, release version and payload fingerprint.
+# A fourth field pins an optional local build in vendor/components/<id>-<version>.local.hpkg.
+# Release packages are downloaded from
 #   https://github.com/LoricaOS/<id>/releases/download/v<version>/<id>.hpkg
 # and unpacked into the desktop rootfs. The `desktop` meta-package (depends on
 # all of these) is generated from this list by tools/make-desktop-meta.sh.
 #
 # gui-installer is NOT here — it is the live-ISO installer, built in-tree and
 # auto-removed on installed systems.
-lumen 1.3.1 366506cce91711c895067e24361dc3a0c508f92db213d0bbb6efd2bc75589349
+# The local Lumen build updates the About credit and restores window focus.
+# The local Files build refreshes the directory on focus.
+lumen 1.3.1 366506cce91711c895067e24361dc3a0c508f92db213d0bbb6efd2bc75589349 dfa0dcf8ae19b5c8950053fa5d2611ca35c1b0a7847b1f619f9ef1c5a2ad51e9
 bastion 1.2.0 13289907f64f82e87694dee3d6305ea7411d9da91078ffcc07ea756e55bd3ce1
 citadel-dock 1.2.2 413b1fcdefacea7cfb62085b6715120f7eb0eef771ce7275f9dc7c7302c17744
 lumen-shell 1.0.1 915deb91c5c1c4a1176387249fc09775a55fdb75a395258871855f61d2a7523e
@@ -16,7 +20,7 @@ lumen-settings 1.2.0 67069d0ca4c8f86eba553bfb8e039bf6fb47d5b32929e647a82d7bd8394
 lumen-terminal 1.2.0 2803a1d71b23999ae788d04dc19431dcaa054b9a24b689941af3f7b43238af1e
 lumen-calculator 1.2.0 744e6c45ea373249485b5fbd0d4a91eb75b423b7205c32671f902d9d1b086e6f
 lumen-editor 1.2.0 ca49a3c718d1a7383005b24a50edb01b078bc1bcdf5de83b553db9c2954c24e8
-lumen-filemanager 1.2.0 cee4c366bdbfc79f9ee9f444438e5428420f0fb3e5df22118104ac7aba5487f9
+lumen-filemanager 1.2.0 cee4c366bdbfc79f9ee9f444438e5428420f0fb3e5df22118104ac7aba5487f9 d18b896ae285bf9d93b4a6951cd8cfb44d419142d1515491930e02b9eccb17b8
 lumen-run 1.2.0 b62e3e80256571e144229b129bee3ddc7414dabf274632250a225df8d394504a
 lumen-tunes 1.2.0 39ff47ca6be8292d8ad85bfda34e9112bbe143f49a86a346e8f480555d3f4dfb
 lumen-calendar 1.2.0 37263545e23767497bd7e0aa13527f22c07f7eab51dce3dbeb2cf3154798d0d3

@@ -133,8 +133,8 @@ grid_cell(glyph_term_t *tp, int vis_row, int col)
     return &tp->grid[ring_row * tp->cols + col];
 }
 
-/* Access a cell at the cursor's absolute position (ignoring scroll_offset).
- * Used by the output path which always writes at the bottom. */
+/* Relative to the live screen, ignoring scroll_offset. Negative rows
+ * access history when copying the ring on resize. */
 static inline glyph_term_cell_t *
 grid_cell_abs(glyph_term_t *tp, int vis_row, int col)
 {
@@ -147,6 +147,8 @@ grid_cell_abs(glyph_term_t *tp, int vis_row, int col)
 static void term_scroll(glyph_term_t *tp)
 {
     tp->scroll_top = (tp->scroll_top + 1) % tp->total_rows;
+    if (tp->history_rows < tp->total_rows - tp->rows)
+        tp->history_rows++;
     int new_bottom = (tp->scroll_top + tp->rows - 1) % tp->total_rows;
     glyph_term_cell_t *row = &tp->grid[new_bottom * tp->cols];
     for (int i = 0; i < tp->cols; i++)
@@ -183,6 +185,13 @@ cell_in_sel(int r, int c, int sr, int sc, int er, int ec)
     if (r == er)
         return c <= ec;
     return 1; /* middle row, fully selected */
+}
+
+static int sb_thumb_height(const glyph_term_t *tp, int track_h)
+{
+    int h = (int)((int64_t)tp->rows * track_h / (tp->rows + tp->history_rows));
+    if (h < 16) h = 16;
+    return h < track_h ? h : track_h;
 }
 
 void
@@ -278,7 +287,7 @@ glyph_term_render(glyph_term_t *tp, surface_t *s,
     }
 
     /* Scrollbar — only visible when scrolled back or dragging */
-    if (tp->scroll_offset > 0 || tp->sb_dragging) {
+    if (tp->history_rows && (tp->scroll_offset > 0 || tp->sb_dragging)) {
         int track_h = tp->rows * ch;
         int track_x = ox + tp->cols * cw;  /* right edge of text area */
         int track_y = oy;
@@ -287,13 +296,11 @@ glyph_term_render(glyph_term_t *tp, surface_t *s,
         draw_blend_rect(s, track_x, track_y, SB_WIDTH, track_h, 0x00000000, 30);
 
         /* Thumb: size proportional to visible/total, position from offset */
-        int total = tp->scrollback + tp->rows;
-        int thumb_h = tp->rows * track_h / total;
-        if (thumb_h < 16) thumb_h = 16;
+        int thumb_h = sb_thumb_height(tp, track_h);
         /* scroll_offset=0 → thumb at bottom; scroll_offset=max → top */
         int usable = track_h - thumb_h;
-        int thumb_y = track_y + usable - (usable * tp->scroll_offset /
-                                          (tp->scrollback ? tp->scrollback : 1));
+        int thumb_y = track_y + usable -
+                      (int)((int64_t)usable * tp->scroll_offset / tp->history_rows);
 
         uint32_t tc = tp->sb_dragging ? SB_THUMB_HI : SB_THUMB_COLOR;
         draw_fill_rect(s, track_x + 1, thumb_y, SB_WIDTH - 2, thumb_h, tc);
@@ -646,21 +653,15 @@ static void
 sb_set_from_y(glyph_term_t *tp, int y)
 {
     int track_h = tp->rows * tp->cell_h;
-    int total = SCROLLBACK_LINES + tp->rows;
-    int thumb_h = tp->rows * track_h / total;
-    if (thumb_h < 16) thumb_h = 16;
-    int usable = track_h - thumb_h;
+    int usable = track_h - sb_thumb_height(tp, track_h);
     if (usable <= 0) return;
 
     int rel_y = y - tp->pad_y;
     if (rel_y < 0) rel_y = 0;
-    if (rel_y > track_h) rel_y = track_h;
+    if (rel_y > usable) rel_y = usable;
 
     /* Invert: top of track = max scroll, bottom = 0 */
-    int offset = SCROLLBACK_LINES * (usable - rel_y) / usable;
-    if (offset < 0) offset = 0;
-    if (offset > SCROLLBACK_LINES) offset = SCROLLBACK_LINES;
-    tp->scroll_offset = offset;
+    tp->scroll_offset = (int)((int64_t)tp->history_rows * (usable - rel_y) / usable);
 }
 
 static int
@@ -677,6 +678,7 @@ glyph_term_mouse_down(glyph_term_t *tp, int x, int y)
 {
     /* Scrollbar click */
     if (sb_hit(tp, x)) {
+        if (!tp->history_rows) return 0;
         tp->sb_dragging = 1;
         sb_set_from_y(tp, y);
         return 1;
@@ -766,21 +768,9 @@ glyph_term_mouse_up(glyph_term_t *tp, int x, int y)
 int
 glyph_term_scroll(glyph_term_t *tp, int direction)
 {
-    int max_offset = SCROLLBACK_LINES;
-
-    if (direction > 0) {
-        /* Scroll up into history */
-        tp->scroll_offset += 3; /* 3 lines per scroll step */
-        if (tp->scroll_offset > max_offset)
-            tp->scroll_offset = max_offset;
-    } else {
-        /* Scroll down toward present */
-        tp->scroll_offset -= 3;
-        if (tp->scroll_offset < 0)
-            tp->scroll_offset = 0;
-    }
-
-    return 1;
+    int old = tp->scroll_offset;
+    glyph_term_scroll_back(tp, direction > 0 ? 3 : -3);
+    return old != tp->scroll_offset;
 }
 
 /* ---- Selection / scrollback API ---- */
@@ -845,11 +835,10 @@ glyph_term_scroll_back(glyph_term_t *tp, int lines)
 {
     if (!tp)
         return;
-    tp->scroll_offset += lines;
-    if (tp->scroll_offset > SCROLLBACK_LINES)
-        tp->scroll_offset = SCROLLBACK_LINES;
-    if (tp->scroll_offset < 0)
-        tp->scroll_offset = 0;
+    int64_t offset = (int64_t)tp->scroll_offset + lines;
+    if (offset > tp->history_rows) offset = tp->history_rows;
+    if (offset < 0) offset = 0;
+    tp->scroll_offset = (int)offset;
 }
 
 /* ---- Key translation ---- */
@@ -946,7 +935,7 @@ int
 glyph_term_resize(glyph_term_t *tp, int cols, int rows,
                   int cell_w, int cell_h, int font_px)
 {
-    if (!tp || cols < 1 || rows < 1)
+    if (!tp || cols < 1 || rows < 1 || tp->scrollback < 0)
         return -1;
     if (font_px < 1) font_px = tp->font_px;
 
@@ -957,17 +946,13 @@ glyph_term_resize(glyph_term_t *tp, int cols, int rows,
     for (int i = 0; i < new_total * cols; i++)
         ng[i] = (glyph_term_cell_t){' ', TERM_DEFAULT_COLOR, TERM_DEFAULT_COLOR, 0};
 
-    /* Preserve the visible screen (top-left overlap). Scrollback is reset —
-     * ponytail: no reflow/rewrap; keeping the visible grid is the 90% that
-     * matters, and re-wrapping a ring buffer across a column change is a lot of
-     * code for a rare action. */
+    /* Lay out retained history followed by the live screen. Copying from the
+     * scrolled view here would replace the prompt with old output. */
+    int history = tp->history_rows < tp->scrollback ? tp->history_rows : tp->scrollback;
     int cr = rows < tp->rows ? rows : tp->rows;
     int cc = cols < tp->cols ? cols : tp->cols;
-    for (int r = 0; r < cr; r++) {
-        glyph_term_cell_t *src = grid_cell(tp, r, 0);
-        for (int c = 0; c < cc; c++)
-            ng[r * cols + c] = src[c];
-    }
+    for (int r = -history; r < cr; r++)
+        memcpy(&ng[(history + r) * cols], grid_cell_abs(tp, r, 0), cc * sizeof(*ng));
 
     free(tp->grid);
     tp->grid = ng;
@@ -977,8 +962,9 @@ glyph_term_resize(glyph_term_t *tp, int cols, int rows,
     tp->cell_h = cell_h;
     tp->font_px = font_px;
     tp->total_rows = new_total;
-    tp->scroll_top = 0;
-    tp->scroll_offset = 0;
+    tp->scroll_top = history;
+    tp->history_rows = history;
+    if (tp->scroll_offset > history) tp->scroll_offset = history;
     if (tp->cx >= cols) tp->cx = cols - 1;
     if (tp->cy >= rows) tp->cy = rows - 1;
     tp->sel_active = 0;

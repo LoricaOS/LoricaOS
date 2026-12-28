@@ -43,7 +43,8 @@ static _Noreturn void mock_exit(int);
 static jmp_buf done;
 static int in_child, open_fd, fork_result, dup_error, close_error;
 static int opens, forks, dups, closes, execs, exit_status;
-static char events[32], exec_path[256];
+static char events[32];
+static const char *expected_cmd;
 static char error_line[256];
 static service_t svc;
 
@@ -97,9 +98,14 @@ static int mock_execv(const char *path, char *const argv[])
     assert(in_child);
     assert(dups == (open_fd >= 0 && opens != 0));
     assert(argv[0] && strcmp(argv[0], path) == 0);
+    if (expected_cmd[0] == '/') {
+        assert(!strcmp(path, expected_cmd) && !argv[1]);
+    } else {
+        assert(!strcmp(path, "/bin/sh") && argv[1] && !strcmp(argv[1], "-c"));
+        assert(argv[2] && !strcmp(argv[2], expected_cmd) && !argv[3]);
+    }
     event('e');
     execs++;
-    strcpy(exec_path, path);
     /* Return failure: the child must _exit without write/open/stdio repair. */
     errno = ENOENT;
     return -1;
@@ -131,7 +137,8 @@ static void reset(const char *cmd, int quiet, int fd, int pid)
     s_quiet = quiet;
     in_child = dup_error = close_error = 0;
     opens = forks = dups = closes = execs = exit_status = 0;
-    events[0] = exec_path[0] = 0;
+    expected_cmd = cmd;
+    events[0] = 0;
     error_line[0] = 0;
     open_fd = fd;
     fork_result = pid;
@@ -168,7 +175,6 @@ int main(void)
         launch();
         assert(!strcmp(events, fd == 1 ? "ofde" : "ofdce"));
         assert(execs == 1 && exit_status == 127);
-        assert(!strcmp(exec_path, "/bin/service"));
     }
 
     reset("/bin/service", 1, 7, 0);
@@ -193,7 +199,7 @@ int main(void)
 
     reset("echo service", 1, 7, 0);
     launch();
-    assert(!strcmp(events, "ofdce") && !strcmp(exec_path, "/bin/sh"));
+    assert(!strcmp(events, "ofdce") && exit_status == 127);
     puts("vigil launch: PASS (strict child, fd 0/1/2, cleanup, failures)");
     return 0;
 }

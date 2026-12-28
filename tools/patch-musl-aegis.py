@@ -7,9 +7,13 @@ statically must be rebuilt/relinked separately; replacing libc.so cannot fix the
 """
 import hashlib
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 
-VERSION = "musl-1.2.5-aegis-spawn-1"
+RELEASE = "musl-1.2.5"
+VERSION = RELEASE + "-aegis-spawn-1"
 TARBALL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
 
 
@@ -105,10 +109,58 @@ def patch_tree(root):
         path.write_bytes(output)
 
 
+def prepare_source(arch):
+    repo = Path(__file__).resolve().parents[1]
+    archive = repo / "references" / (RELEASE + ".tar.gz")
+    download = not archive.exists()
+    if download:
+        print(f"Downloading {RELEASE}...", file=sys.stderr)
+        url = "https://musl.libc.org/releases/" + archive.name
+        data = subprocess.check_output(["curl", "-fL", url])
+    else:
+        data = archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() != TARBALL_SHA256:
+        raise ValueError(f"{RELEASE} tarball SHA256 mismatch")
+    if download:
+        archive.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=archive.parent) as directory:
+            tmp = Path(directory) / archive.name
+            tmp.write_bytes(data)
+            tmp.replace(archive)
+
+    # Each architecture gets fresh sources and objects. Feed tar the verified
+    # bytes directly, never a pre-existing tree under references/.
+    build = repo / "build" / ("musl-arm64-obj" if arch == "aarch64" else "musl-aegis-source")
+    if build.exists():
+        shutil.rmtree(build)
+    build.mkdir(parents=True)
+    subprocess.run(["tar", "-xzf", "-", "-C", build], input=data, check=True)
+    source = build / RELEASE
+    patch_tree(source)
+    return source
+
+
+def recipe_id(builder, *settings):
+    # Include the wrapper's absolute paths and selected toolchain.
+    digest = hashlib.sha256()
+    for path in (Path(builder), Path(__file__)):
+        digest.update(path.read_bytes() + b"\0")
+    for value in settings:
+        digest.update(value.encode() + b"\0")
+    return digest.hexdigest()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} MUSL_SOURCE_DIRECTORY")
+    args = sys.argv[1:]
     try:
-        patch_tree(Path(sys.argv[1]))
-    except (OSError, ValueError) as error:
+        if len(args) == 1:
+            patch_tree(Path(args[0]))
+        elif len(args) >= 2 and args[0] == "--recipe":
+            print(recipe_id(*args[1:]))
+        elif len(args) == 2 and args[0] == "--prepare" and args[1] in ("x86_64", "aarch64"):
+            print(prepare_source(args[1]))
+        else:
+            sys.exit(f"usage: {sys.argv[0]} SOURCE_DIR | --prepare x86_64|aarch64 "
+                     "| --recipe BUILDER [SETTING ...]")
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"{VERSION}: {error}")

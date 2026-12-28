@@ -74,7 +74,6 @@ int auth_elevate_session(int uid, int gid)
 { assert(uid == gid); ++bound; return bind_fail ? -1 : 0; }
 int auth_set_identity(int uid, int gid)
 { assert(uid == gid && bound); ++switched; return identity_fail ? -1 : 0; }
-void auth_grant_shell_caps(void) {}
 #define open test_open
 #define read test_read
 #define write test_write

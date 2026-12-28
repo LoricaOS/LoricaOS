@@ -1,22 +1,27 @@
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
+#include "../../lib/aegis_power.h"
 #include <signal.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <time.h>
 #include <stdio.h>
+#include "../../lib/boot_cmdline.h"
+#include "../../lib/first_boot.h"
+#include "../../lib/vigil_control.h"
 
 /* Base skeleton + desktop overlay already total ~18 service dirs; 16 silently
  * dropped the overflow (readdir-last services never started). */
 #define VIGIL_MAX_SERVICES  32
-#define VIGIL_CMD_PATH      "/run/vigil.cmd"
+#ifndef VIGIL_SERVICES_DIR
 #define VIGIL_SERVICES_DIR  "/etc/vigil/services"
-#define VIGIL_PID_PATH      "/run/vigil.pid"
+#endif
 #ifndef VIGIL_ERROR_LOG
 #define VIGIL_ERROR_LOG     "/run/vigil-errors.log"
 #endif
@@ -27,11 +32,13 @@
 #define VIGIL_PREVIOUS_LOG  VIGIL_LOG_DIR "/vigil.previous.log"
 #define VIGIL_LOG_MAX       (64 * 1024)
 #define VIGIL_ERROR_MAX     128
+#define VIGIL_STABLE_MS     60000UL
+#define VIGIL_SHUTDOWN_MS   5000UL
 
 typedef enum { POLICY_RESPAWN, POLICY_ONESHOT } policy_t;
 
 typedef struct {
-    char     name[64];
+    char     name[VIGIL_SERVICE_NAME_SIZE];
     char     run_cmd[256];
     char     mode[16];         /* "graphical", "text", or "" (always) */
     char     cmdline_tok[48];  /* optional: start only if this token is on the
@@ -39,6 +46,7 @@ typedef struct {
     policy_t policy;
     int      max_restarts;
     pid_t    pid;
+    unsigned long stable_at_ms; /* zero when no runtime was measured */
     int      restarts;
     int      active;
     int      expected_stop;
@@ -46,42 +54,53 @@ typedef struct {
 
 static service_t s_svcs[VIGIL_MAX_SERVICES];
 static int       s_nsvc = 0;
-static volatile int s_got_usr1  = 0;
-static volatile int s_got_term  = 0;
-static char s_boot_mode[16] = "text"; /* default to text if no cmdline */
-static char s_cmdline[256]  = "";     /* kernel cmdline (for service gating) */
+static volatile sig_atomic_t s_got_usr1;
+static volatile sig_atomic_t s_got_term;
+static const char *s_boot_mode = "text";
+static char s_cmdline[BOOT_CMDLINE_SIZE];
 static int  s_quiet = 0;             /* 1 = suppress startup messages */
 static char s_boot_id[33];
 static int  s_error_count = 0;
 
-struct linux_dirent64 {
-    unsigned long long d_ino;
-    long long          d_off;
-    unsigned short     d_reclen;
-    unsigned char      d_type;
-    char               d_name[256];
-};
-
-/* Milliseconds since the monotonic clock started (~kernel boot), so vigil's
- * timeline chains directly onto the kernel's [BOOT] number. */
+/* Zero is a valid boot timestamp. Keep clock failures distinct for timers. */
 static unsigned long
-prof_ms(void)
+monotonic_ms(void)
 {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
+        return ULONG_MAX;
     return (unsigned long)ts.tv_sec * 1000UL + (unsigned long)(ts.tv_nsec / 1000000L);
+}
+
+/* Keep Vigil's timeline on the kernel's [BOOT] clock. */
+static unsigned long
+prof_ms(void)
+{
+    unsigned long ms = monotonic_ms();
+    return ms == ULONG_MAX ? 0 : ms;
+}
+
+static void
+write_all(int fd, const char *buf, size_t len)
+{
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return;
+        buf += n;
+        len -= (size_t)n;
+    }
 }
 
 static void
 vigil_log(const char *msg)
 {
     if (s_quiet) return;
-    char ts[24];
-    int n = snprintf(ts, sizeof(ts), "[%lu ms] vigil: ", prof_ms());
-    write(1, ts, (size_t)n);
-    write(1, msg, strlen(msg));
-    write(1, "\n", 1);
+    char ts[40];
+    snprintf(ts, sizeof(ts), "[%lu ms] vigil: ", prof_ms());
+    write_all(1, ts, strlen(ts));
+    write_all(1, msg, strlen(msg));
+    write_all(1, "\n", 1);
 }
 
 /* prof_mark — a boot-profiling milestone that prints even under `quiet`, so a
@@ -90,44 +109,42 @@ static void
 prof_mark(const char *phase)
 {
     char b[96];
-    int n = snprintf(b, sizeof(b), "[PROF] %lu ms %s\n", prof_ms(), phase);
-    write(1, b, (size_t)n);
+    snprintf(b, sizeof(b), "[PROF] %lu ms %s\n", prof_ms(), phase);
+    write_all(1, b, strlen(b));
 }
 
 static void handle_usr1(int sig) { (void)sig; s_got_usr1 = 1; }
 static void handle_term(int sig) { (void)sig; s_got_term = 1; }
 /* SIGINT = clean REBOOT (ctrl-alt-del convention): same service teardown
  * and sync as poweroff, then sys_reboot(1) instead of S5. */
-static volatile int s_got_reboot = 0;
+static volatile sig_atomic_t s_got_reboot;
 static void handle_int(int sig)  { (void)sig; s_got_term = 1; s_got_reboot = 1; }
 /* No-op SIGCHLD handler: its only job is to interrupt the supervisor's 1 s
  * nanosleep (EINTR) so a crashed service is reaped + respawned immediately
  * instead of up to a second late (SIG_DFL never interrupts the sleep). */
 static void handle_chld(int sig) { (void)sig; }
 
+/* Commands and service settings must fit in full. A prefix could be a
+ * different executable, service name or boot token. Only ENOENT is optional. */
 static int
-read_file(const char *path, char *buf, int bufsz)
+read_setting(const char *path, char *buf, size_t size)
 {
+    buf[0] = '\0';
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    int n = (int)read(fd, buf, (size_t)(bufsz - 1));
-    close(fd);
-    if (n < 0) return -1;
-    buf[n] = '\0';
-    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' '))
-        buf[--n] = '\0';
-    return n;
-}
-
-static void
-write_all(int fd, const char *buf, size_t len)
-{
-    while (len > 0) {
-        ssize_t n = write(fd, buf, len);
-        if (n <= 0) return;
-        buf += n;
-        len -= (size_t)n;
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    size_t n = 0;
+    while (n < size) {
+        ssize_t got = read(fd, buf + n, size - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { close(fd); return -1; }
+        if (!got) break;
+        n += (size_t)got;
     }
+    close(fd);
+    if (n == size || memchr(buf, '\0', n)) return -1;
+    while (n && strchr(" \t\r\n", buf[n-1])) n--;
+    buf[n] = '\0';
+    return (int)n;
 }
 
 static void
@@ -143,8 +160,13 @@ persistent_log(const char *level, const char *subject, const char *detail)
     int fd = open(VIGIL_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) == 0 && st.st_size + n <= VIGIL_LOG_MAX)
+    if (fstat(fd, &st) == 0 && st.st_size + n <= VIGIL_LOG_MAX) {
         write_all(fd, line, (size_t)n);
+        /* Commit the new boot's identity before services start. Otherwise
+         * an early power loss can leave the old, clean log in its place. */
+        if (st.st_size == 0 && fsync(fd) != 0)
+            perror("vigil: sync boot log");
+    }
     close(fd);
 }
 
@@ -171,8 +193,16 @@ read_previous_boot(void)
             memcpy(p.boot_id, line + 5, n);
             p.boot_id[n] = '\0';
         }
-        if (strstr(line, "end=clean")) p.clean = 1;
-        if (strstr(line, "level=error") || strstr(line, "level=panic"))
+        /* The installer copies the running live root, including its open
+         * session. It is not a previous boot of the installed system. */
+        const char *record = strstr(line, " level=");
+        if (!record) continue;
+        if (!strncmp(record, " level=info vigil: start live ", 30)) {
+            p.exists = 0;
+            break;
+        }
+        p.clean = !strcmp(record, " level=info vigil: end=clean\n");
+        if (!strncmp(record, " level=error ", 13) || !strncmp(record, " level=panic ", 13))
             p.errors++;
     }
     fclose(f);
@@ -208,8 +238,12 @@ static void
 log_kernel_summary(void)
 {
     char buf[4096];
-    int n = read_file("/proc/dmesg", buf, sizeof(buf));
+    int kfd = open("/proc/dmesg", O_RDONLY);
+    if (kfd < 0) return;
+    ssize_t n = read(kfd, buf, sizeof(buf) - 1);
+    close(kfd);
     if (n <= 0) return;
+    buf[n] = '\0';
 
     const char *kind = NULL;
     const char *hit = strstr(buf, "[PANIC]");
@@ -243,7 +277,7 @@ log_kernel_summary(void)
 }
 
 static void
-diagnostics_init(void)
+diagnostics_init(int is_live)
 {
     mkdir("/var", 0755);
     mkdir(VIGIL_LOG_DIR, 0755);
@@ -253,7 +287,7 @@ diagnostics_init(void)
     if (stat(VIGIL_LOG, &st) == 0 &&
         rename(VIGIL_LOG, VIGIL_PREVIOUS_LOG) != 0) {
         static const char msg[] = "[VIGIL-ERROR] cannot rotate persistent log\n";
-        write(2, msg, sizeof(msg) - 1);
+        write_all(2, msg, sizeof(msg) - 1);
         fresh_log = 0;  /* preserve the old log instead of truncating it */
     }
 
@@ -263,7 +297,7 @@ diagnostics_init(void)
     if (fd >= 0) close(fd);
     unlink(VIGIL_ERROR_LOG);
     char start[48];
-    snprintf(start, sizeof(start), "start mode=%s", s_boot_mode);
+    snprintf(start, sizeof(start), "start %smode=%s", is_live ? "live " : "", s_boot_mode);
     persistent_log("info", "vigil", start);
     log_kernel_summary();
 
@@ -300,8 +334,7 @@ service_error(const service_t *s, const char *detail)
                      detail ? detail : "failed");
     if (n <= 0) return;
     if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
-    /* ponytail: bound a pathological fork/respawn failure storm; add a real
-     * log queue only if dropping beyond 128 errors per boot becomes useful. */
+    /* Bound log growth during repeated fork or respawn failures. */
     if (s_error_count < VIGIL_ERROR_MAX) {
         int fd = open(VIGIL_ERROR_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (fd >= 0) {
@@ -314,54 +347,87 @@ service_error(const service_t *s, const char *detail)
         persistent_log("error", "vigil", "error limit reached; later errors are console-only");
         s_error_count++;
     }
-    write(2, "[VIGIL-ERROR] ", 14);
-    write(2, line, (size_t)n);
+    write_all(2, "[VIGIL-ERROR] ", 14);
+    write_all(2, line, (size_t)n);
+}
+
+static int
+parse_policy(service_t *s, const char *policy)
+{
+    s->max_restarts = 5;
+    s->policy = POLICY_RESPAWN;
+    if (!*policy) return 0;
+    if (!strcmp(policy, "oneshot")) {
+        s->policy = POLICY_ONESHOT;
+        return 0;
+    }
+    static const char respawn[] = "respawn";
+    static const char key[] = "max_restarts=";
+    if (strncmp(policy, respawn, sizeof(respawn) - 1)) return -1;
+    const char *p = policy + sizeof(respawn) - 1;
+    if (!*p) return 0;
+    size_t space = strspn(p, " \t\r\n");
+    if (!space) return -1;
+    p += space;
+    if (strncmp(p, key, sizeof(key) - 1)) return -1;
+    p += sizeof(key) - 1;
+    if (*p < '0' || *p > '9') return -1;
+    char *end;
+    errno = 0;
+    long limit = strtol(p, &end, 10);
+    if (errno || *end || limit > INT_MAX) return -1;
+    s->max_restarts = (int)limit;
+    return 0;
 }
 
 static void
-load_service(const char *name)
+load_service(const struct dirent *de)
 {
+    const char *name = de->d_name;
+    if (name[0] == '.' || (de->d_type != DT_DIR && de->d_type != DT_UNKNOWN)) return;
+    if (!vigil_service_name_valid(name)) {
+        service_error(NULL, "invalid service name");
+        return;
+    }
+    char path[sizeof(VIGIL_SERVICES_DIR) + VIGIL_SERVICE_NAME_SIZE + sizeof("//cmdline")];
+    if (de->d_type == DT_UNKNOWN) {
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%.*s", VIGIL_SERVICES_DIR, VIGIL_SERVICE_NAME_SIZE, name);
+        if (lstat(path, &st) || !S_ISDIR(st.st_mode)) return;
+    }
     if (s_nsvc >= VIGIL_MAX_SERVICES) {
-        vigil_log(name);   /* don't drop a service silently */
+        service_error(NULL, "too many services");
         return;
     }
     service_t *s = &s_svcs[s_nsvc];
     memset(s, 0, sizeof(*s));
-    /* Use memcpy after bounding to avoid -Wstringop-truncation on strncpy */
-    size_t nlen = strlen(name);
-    if (nlen >= sizeof(s->name)) nlen = sizeof(s->name) - 1;
-    memcpy(s->name, name, nlen);
-    s->name[nlen] = '\0';
+    strcpy(s->name, name);
 
-    char path[320];
+    snprintf(path, sizeof(path), "%s/%s/run", VIGIL_SERVICES_DIR, s->name);
+    if (read_setting(path, s->run_cmd, sizeof(s->run_cmd)) <= 0) {
+        service_error(s, "missing or invalid run command");
+        return;
+    }
 
-    snprintf(path, sizeof(path), "%s/%s/run", VIGIL_SERVICES_DIR, name);
-    if (read_file(path, s->run_cmd, sizeof(s->run_cmd)) <= 0) return;
+    char pol[128];
+    snprintf(path, sizeof(path), "%s/%s/policy", VIGIL_SERVICES_DIR, s->name);
+    if (read_setting(path, pol, sizeof(pol)) < 0 || parse_policy(s, pol) < 0) {
+        service_error(s, "invalid policy");
+        return;
+    }
 
-    char pol[128] = "respawn";
-    snprintf(path, sizeof(path), "%s/%s/policy", VIGIL_SERVICES_DIR, name);
-    read_file(path, pol, sizeof(pol));
-    s->policy = (strncmp(pol, "oneshot", 7) == 0) ? POLICY_ONESHOT : POLICY_RESPAWN;
-    s->max_restarts = 5;
-    char *p = strstr(pol, "max_restarts=");
-    if (p) s->max_restarts = atoi(p + 13);
-
-    /* Read optional boot mode filter */
-    s->mode[0] = '\0';
-    snprintf(path, sizeof(path), "%s/%s/mode", VIGIL_SERVICES_DIR, name);
-    read_file(path, s->mode, sizeof(s->mode));
-
-    /* Read optional cmdline-token gate.  The stress/diagnostic services used
-     * to gate themselves (fork+exec+ELF-load, read /proc/cmdline, exit 0) —
-     * eight wasted spawn cycles on every production boot.  With the token in
-     * the service dir, vigil skips the spawn entirely unless the token is on
-     * the kernel cmdline. */
-    s->cmdline_tok[0] = '\0';
-    snprintf(path, sizeof(path), "%s/%s/cmdline", VIGIL_SERVICES_DIR, name);
-    read_file(path, s->cmdline_tok, sizeof(s->cmdline_tok));
+    snprintf(path, sizeof(path), "%s/%s/mode", VIGIL_SERVICES_DIR, s->name);
+    if (read_setting(path, s->mode, sizeof(s->mode)) < 0) {
+        service_error(s, "invalid boot mode");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/%s/cmdline", VIGIL_SERVICES_DIR, s->name);
+    if (read_setting(path, s->cmdline_tok, sizeof(s->cmdline_tok)) < 0) {
+        service_error(s, "invalid cmdline token");
+        return;
+    }
 
     s->pid      = -1;
-    s->restarts = 0;
     s->active   = 1;
     s_nsvc++;
     vigil_log(name);
@@ -413,6 +479,8 @@ start_service(service_t *s)
     if (nullfd >= 0) close(nullfd);
     if (pid > 0) {
         s->pid = pid;
+        unsigned long now = monotonic_ms();
+        s->stable_at_ms = now <= ULONG_MAX - VIGIL_STABLE_MS ? now + VIGIL_STABLE_MS : 0;
     } else if (pid < 0) {
         char detail[64];
         snprintf(detail, sizeof(detail), "fork failed (errno=%d)", fork_errno);
@@ -428,20 +496,28 @@ shutdown_all(void)
     for (i = 0; i < s_nsvc; i++)
         if (s_svcs[i].pid > 0) kill(s_svcs[i].pid, SIGTERM);
 
-    struct timespec ts = { 1, 0 };
-    int waited = 0;
-    while (waited < 5) {
+    unsigned long start = monotonic_ms();
+    unsigned long waited = 0;
+    while (waited < VIGIL_SHUTDOWN_MS) {
         int any = 0;
         for (i = 0; i < s_nsvc; i++)
             if (s_svcs[i].pid > 0) { any = 1; break; }
         if (!any) break;
-        nanosleep(&ts, NULL);
+        /* SIGCHLD can interrupt every sleep. Count elapsed time and cap the
+         * last sleep at the deadline. Keep a bounded fallback without a clock. */
+        unsigned long now = monotonic_ms();
+        int timed = now != ULONG_MAX && now >= start;
+        if (timed && now - start > waited) waited = now - start;
+        if (waited >= VIGIL_SHUTDOWN_MS) break;
+        unsigned long ms = VIGIL_SHUTDOWN_MS - waited;
+        if (ms > 1000) ms = 1000;
+        struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+        if (!nanosleep(&ts, NULL) || errno != EINTR || !timed) waited += ms;
         int status;
         pid_t p;
         while ((p = waitpid(-1, &status, WNOHANG)) > 0)
             for (i = 0; i < s_nsvc; i++)
                 if (s_svcs[i].pid == p) s_svcs[i].pid = -1;
-        waited++;
     }
     for (i = 0; i < s_nsvc; i++)
         if (s_svcs[i].pid > 0) kill(s_svcs[i].pid, SIGKILL);
@@ -450,102 +526,148 @@ shutdown_all(void)
 static void
 scan_services(void)
 {
-    int fd = open(VIGIL_SERVICES_DIR, O_RDONLY);
-    if (fd < 0) { vigil_log("cannot open " VIGIL_SERVICES_DIR); return; }
-
-    char buf[4096];
-    long n;
-    while ((n = syscall(217, fd, buf, sizeof(buf))) > 0) {
-        long pos = 0;
-        while (pos < n) {
-            struct linux_dirent64 *de = (struct linux_dirent64 *)(buf + pos);
-            if (de->d_name[0] != '.' && de->d_type == 4)
-                load_service(de->d_name);
-            pos += de->d_reclen;
+    DIR *dir = opendir(VIGIL_SERVICES_DIR);
+    if (!dir) { service_error(NULL, "cannot open " VIGIL_SERVICES_DIR); return; }
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (!de) {
+            if (errno == EINTR) continue;
+            if (errno) service_error(NULL, "cannot read " VIGIL_SERVICES_DIR);
+            break;
         }
+        load_service(de);
     }
-    close(fd);
+    closedir(dir);
+}
+
+static void
+service_exited(service_t *s, int status)
+{
+    unsigned long stable_at = s->stable_at_ms;
+    s->stable_at_ms = 0;
+    s->pid = -1;
+    if (s->expected_stop) {
+        /* A requested restart leaves active set, even for a oneshot. It
+         * doesn't consume an automatic restart or report SIGTERM as a crash. */
+        s->expected_stop = 0;
+        return;
+    }
+    /* Limit consecutive rapid respawns. A minute of stable runtime restores
+     * the budget so ordinary logouts don't eventually disable the console. */
+    if (s->policy == POLICY_RESPAWN && s->restarts && stable_at) {
+        unsigned long now = monotonic_ms();
+        if (now != ULONG_MAX && now >= stable_at) s->restarts = 0;
+    }
+    char detail[80];
+    if (WIFSIGNALED(status)) {
+        snprintf(detail, sizeof(detail), "terminated by signal %d", WTERMSIG(status));
+        service_error(s, detail);
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        snprintf(detail, sizeof(detail), "exited with status %d", WEXITSTATUS(status));
+        service_error(s, detail);
+    }
+    if (!s->active) return;
+    if (s->policy == POLICY_ONESHOT || s->restarts >= s->max_restarts)
+        s->active = 0;
+    else
+        s->restarts++;
+}
+
+static void
+publish_vigil_pid(void)
+{
+    /* Only advertise control once PID 1 can handle its signals. A failed
+     * write or close must not leave a valid-looking partial marker. */
+    const char tmp[] = VIGIL_PID_PATH ".tmp";
+    if (getpid() != 1) {
+        service_error(NULL, "cannot advertise Vigil outside PID 1");
+        return;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+        ssize_t n;
+        do n = write(fd, "1\n", 2); while (n < 0 && errno == EINTR);
+        if (!close(fd) && n == 2 && !rename(tmp, VIGIL_PID_PATH)) return;
+        unlink(tmp);
+    }
+    service_error(NULL, "cannot publish " VIGIL_PID_PATH);
 }
 
 static void
 process_cmd(void)
 {
     char cmd[192];
-    if (read_file(VIGIL_CMD_PATH, cmd, sizeof(cmd)) <= 0) return;
-    unlink(VIGIL_CMD_PATH);
+    int n = read_setting(VIGIL_CMD_PATH, cmd, sizeof(cmd));
+    /* Consume even malformed requests to release the single command slot.
+     * If removal fails, don't execute a request that could be replayed. */
+    if (unlink(VIGIL_CMD_PATH) != 0) {
+        service_error(NULL, "cannot consume " VIGIL_CMD_PATH);
+        return;
+    }
+    if (n <= 0) {
+        service_error(NULL, "empty or unreadable control command");
+        return;
+    }
 
     int i;
-    if (strncmp(cmd, "status", 6) == 0) {
+    if (strcmp(cmd, "status") == 0) {
         char msg[160];
         for (i = 0; i < s_nsvc; i++) {
-            /* name is at most 63 chars; format the fixed parts separately */
-            write(1, "vigil: service ", 15);
-            write(1, s_svcs[i].name, strlen(s_svcs[i].name));
-            snprintf(msg, sizeof(msg), " pid=%d restarts=%d",
+            snprintf(msg, sizeof(msg), "vigil: service %.*s pid=%d restarts=%d\n",
+                     (int)sizeof(s_svcs[i].name), s_svcs[i].name,
                      (int)s_svcs[i].pid, s_svcs[i].restarts);
-            write(1, msg, strlen(msg));
-            write(1, "\n", 1);
+            write_all(1, msg, strlen(msg));
         }
         return;
     }
     char *sp = strchr(cmd, ' ');
-    if (!sp) return;
-    *sp = '\0';
-    const char *svc_name = sp + 1;
-    for (i = 0; i < s_nsvc; i++) {
-        if (strcmp(s_svcs[i].name, svc_name) != 0) continue;
-        if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "restart") == 0) {
-            if (s_svcs[i].pid > 0) {
-                s_svcs[i].expected_stop = 1;
-                kill(s_svcs[i].pid, SIGTERM);
-            }
-            s_svcs[i].active = (strcmp(cmd, "restart") == 0) ? 1 : 0;
-            if (s_svcs[i].active) {
-                s_svcs[i].restarts = 0;
-                if (s_svcs[i].pid <= 0) start_service(&s_svcs[i]);
-            }
-        } else if (strcmp(cmd, "start") == 0) {
-            s_svcs[i].active = 1;
-            s_svcs[i].restarts = 0;
-            start_service(&s_svcs[i]);
-        }
+    if (!sp || !vigil_service_name_valid(sp + 1)) {
+        service_error(NULL, "invalid control command");
+        return;
     }
+    *sp = '\0';
+    int stop = !strcmp(cmd, "stop");
+    int restart = !strcmp(cmd, "restart");
+    if (!stop && !restart && strcmp(cmd, "start")) {
+        service_error(NULL, "unknown control command");
+        return;
+    }
+    for (i = 0; i < s_nsvc; i++) {
+        service_t *s = &s_svcs[i];
+        if (strcmp(s->name, sp + 1)) continue;
+        /* Starting an already active service leaves its restart count intact. */
+        if (!stop && !restart && s->active) return;
+        if ((stop || restart) && s->pid > 0 && !s->expected_stop) {
+            if (kill(s->pid, SIGTERM) != 0) {
+                service_error(s, "failed to signal service");
+                return;
+            }
+            s->expected_stop = 1;
+        }
+        s->active = !stop;
+        if (s->active) s->restarts = 0;
+        return;
+    }
+    char detail[96];
+    snprintf(detail, sizeof(detail), "unknown service: %.*s", VIGIL_SERVICE_NAME_SIZE, sp + 1);
+    service_error(NULL, detail);
 }
 
-/* Installed systems carry the live ISO's installer binaries because the
- * install is a raw block copy of the live rootfs. Live boots are marked
- * with aegis_live=1 on the kernel cmdline (gen-limine-conf.sh); when the
- * marker is absent we are on an installed disk, so drop the live-only state
- * on first boot. Subsequent boots find nothing to remove and skip.
- *
- * "Live-only state" is (1) the installer binaries and (2) any /etc/aegis/autologin
- * the live media shipped — an installed system MUST present the greeter, not
- * inherit the live ISO's passwordless auto-login. This runs only on the first
- * installed boot (gated by the installers-present check), so a user who later
- * opts into autologin via Settings → Users keeps it: we drop only what the live
- * media carried in, never a choice made on the running installed system. */
-static void
-remove_installers_if_installed(int is_live)
+/* Only the installer has authority to remove live files. Refuse to start
+ * services on a partial copy. Later autologin choices on a clean installation
+ * are independent of this check. */
+static const char *
+check_installed_image(int is_live)
 {
-    static const char *paths[] = {
-        "/apps/gui-installer/gui-installer",
-        "/apps/gui-installer/app.ini",
-        "/bin/installer",
-        "/etc/aegis/caps.d/gui-installer",
-        "/etc/aegis/caps.d/installer",
-    };
-    if (is_live) return;
-    struct stat st;
-    if (stat(paths[0], &st) != 0 && stat(paths[2], &st) != 0)
-        return; /* already cleaned on an earlier boot */
-    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
-        unlink(paths[i]);
-    rmdir("/apps/gui-installer");  /* empty bundle dir → invisible to scans */
-    /* Force the greeter on installed systems: strip any autologin the live
-     * media carried. Re-enabled per-user via Settings → Users. */
-    unlink("/etc/aegis/autologin");
-    sync();
-    vigil_log("installed system: installers + live autologin removed");
+    if (is_live) return NULL;
+    const char *paths[] = { "/bin/installer", "/apps/gui-installer/gui-installer" };
+    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (access(paths[i], F_OK) == 0)
+            return "incomplete installation: live installer still present";
+        if (errno != ENOENT) return "cannot check installed image";
+    }
+    return NULL;
 }
 
 /* First-boot account setup (Raspberry Pi). The Pi image is flashed to disk with
@@ -557,29 +679,16 @@ remove_installers_if_installed(int is_live)
  * account + the /etc/aegis tree; it forces the greeter and marks the system
  * configured itself. Called BEFORE the SIGCHLD reaper is installed so the
  * blocking wait here is unambiguous. */
-static void
+static const char *
 run_first_boot_setup(void)
 {
-    if (access("/etc/aegis/configured", F_OK) == 0) return;   /* already configured */
+    if (access(CONFIGURED_MARK, F_OK) == 0) return NULL;
+    if (errno != ENOENT) return "cannot check " CONFIGURED_MARK;
 
-    if (access("/bin/configure", X_OK) != 0) {
-        /* Not shipped on this image (x86 ships no /bin/configure; only the Pi
-         * image does). Close the first-boot window anyway.
-         *
-         * The kernel's first-boot exception is armed by the ABSENCE of
-         * /etc/aegis/configured (cap_policy_is_firstboot re-checks it on every
-         * call). caps.d/configure ships on every image and grants
-         * `firstboot AUTH INSTALL` — so returning here without writing the
-         * marker left that grant permanently armed for the life of the system,
-         * attached to a path nothing occupies. Anything that later came to
-         * occupy /bin/configure would inherit AUTH + INSTALL + admin_session
-         * with no credential. Writing the marker when there is nothing to
-         * configure closes the window at the first boot, as intended.
-         * (audit 2026-08-01, A9-H2.) */
-        int fd = open("/etc/aegis/configured", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { write(fd, "1\n", 2); close(fd); sync(); }
-        return;
-    }
+    /* x86 images are marked at assembly time. A missing marker requires
+     * real setup. PID 1 cannot create files under /etc/aegis. */
+    if (access("/bin/configure", X_OK) != 0)
+        return "setup required but /bin/configure is unavailable";
     vigil_log("first boot: Configure LoricaOS");
     pid_t pid = fork();
     if (pid == 0) {
@@ -587,17 +696,39 @@ run_first_boot_setup(void)
         execv(argv[0], argv);
         _exit(127);
     }
-    if (pid > 0) { int st; waitpid(pid, &st, 0); }
+    if (pid < 0) return "cannot start /bin/configure";
+    int st;
+    pid_t waited;
+    do { waited = waitpid(pid, &st, 0); } while (waited < 0 && errno == EINTR);
+    if (waited != pid) return "cannot wait for /bin/configure";
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return "/bin/configure failed";
+    if (access(CONFIGURED_MARK, F_OK) != 0) return "setup exited without " CONFIGURED_MARK;
 
-    /* Remove the setup binary now that configure has exited (it must NOT delete
-     * its own running executable — that deadlocks process teardown). Gate on the
-     * configured marker so a failed/aborted run leaves configure in place to
-     * retry. caps.d/configure is already gone (configure removed it), so even if
-     * the binary lingered it would carry no first-boot authority. */
-    if (access("/etc/aegis/configured", F_OK) == 0) {
-        unlink("/bin/configure");
-        sync();
-    }
+    return NULL;
+}
+
+static void
+read_boot_options(int *is_live)
+{
+    read_boot_cmdline(s_cmdline);
+    /* Explicit modes win, graphical first if both are present. Without a
+     * mode, a server upgraded to a desktop boots the newly installed greeter. */
+    if (cmdline_has_token(s_cmdline, "boot=graphical"))
+        s_boot_mode = "graphical";
+    else if (cmdline_has_token(s_cmdline, "boot=text"))
+        s_boot_mode = "text";
+    else
+        s_boot_mode = access("/bin/bastion", X_OK) == 0 ? "graphical" : "text";
+
+    s_quiet = cmdline_has_token(s_cmdline, "quiet");
+    *is_live = cmdline_has_token(s_cmdline, "aegis_live=1");
+}
+
+static int
+service_matches_boot(const service_t *s)
+{
+    return (!s->mode[0] || !strcmp(s->mode, s_boot_mode)) &&
+           (!s->cmdline_tok[0] || cmdline_has_token(s_cmdline, s->cmdline_tok));
 }
 
 int
@@ -613,43 +744,22 @@ main(void)
      * to pass 7 for "loricaos" and every prompt read "loricao". */
     {
         static const char host[] = "lorica";
-        sethostname(host, strlen(host));
+        if (sethostname(host, strlen(host)) != 0)
+            vigil_log("failed to set hostname");
     }
 
-    /* Detect boot mode + quiet flag from kernel command line BEFORE any output */
-    {
-        char *cmdline = s_cmdline;
-        read_file("/proc/cmdline", s_cmdline, sizeof(s_cmdline));
-        if (strstr(cmdline, "boot=graphical"))
-            memcpy(s_boot_mode, "graphical", 10);
-        else if (strstr(cmdline, "boot=text"))
-            memcpy(s_boot_mode, "text", 5);
-        else if (access("/bin/bastion", X_OK) == 0)
-            /* No explicit boot= on the cmdline: infer the mode from whether the
-             * graphical stack is installed. The presence of the compositor's
-             * display manager means "this is a desktop" — so a server that runs
-             * `herald install desktop` (which lands /bin/bastion) comes up to the
-             * greeter on its next boot with no bootloader edit, while a bare
-             * server (no bastion) stays text. An explicit boot= above always
-             * wins, so `boot=text` debug entries still force a text console. */
-            memcpy(s_boot_mode, "graphical", 10);
-        /* else keep default "text" */
-        if (strstr(cmdline, "quiet"))
-            s_quiet = 1;
-        if (strstr(cmdline, "aegis_live"))
-            is_live = 1;
+    read_boot_options(&is_live);
+    vigil_log("starting");
+    char msg[80];
+    snprintf(msg, sizeof(msg), "boot mode: %s", s_boot_mode);
+    vigil_log(msg);
 
-        vigil_log("starting");
+    diagnostics_init(is_live);
 
-        char msg[80] = "boot mode: ";
-        size_t ml = strlen(msg);
-        size_t bl = strlen(s_boot_mode);
-        memcpy(msg + ml, s_boot_mode, bl);
-        msg[ml + bl] = '\0';
-        vigil_log(msg);
-    }
-
-    diagnostics_init();
+    if (remove_boot_file(VIGIL_PID_PATH) != 0)
+        service_error(NULL, "cannot clear " VIGIL_PID_PATH);
+    if (remove_boot_file(VIGIL_CMD_PATH) != 0)
+        service_error(NULL, "cannot clear " VIGIL_CMD_PATH);
 
     if (access("/etc/aegis/update/pending", F_OK) == 0 ||
         access("/etc/aegis/herald/transaction/state", F_OK) == 0) {
@@ -665,24 +775,23 @@ main(void)
         persistent_log("error", "lorica-update", detail);
     }
 
-    /* write PID file */
-    {
-        char pidbuf[32];
-        int n = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
-        int fd = open(VIGIL_PID_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { write(fd, pidbuf, (size_t)n); close(fd); }
-    }
-
     /* First boot on the Pi: set up the account before login (and before the
      * SIGCHLD reaper, so the blocking wait inside is clean). */
-    run_first_boot_setup();
+    const char *error = check_installed_image(is_live);
+    if (!error) error = run_first_boot_setup();
+    if (error) {
+        service_error(NULL, error);
+        return 1;  /* Never start login with incomplete setup or live autologin. */
+    }
 
-    signal(SIGUSR1, handle_usr1);
-    signal(SIGTERM, handle_term);
-    signal(SIGINT,  handle_int);
+    int notify_ready = signal(SIGUSR1, handle_usr1) != SIG_ERR;
+    int shutdown_ready = signal(SIGTERM, handle_term) != SIG_ERR;
+    int reboot_ready = signal(SIGINT, handle_int) != SIG_ERR;
     signal(SIGCHLD, handle_chld);
-
-    remove_installers_if_installed(is_live);
+    if (notify_ready && shutdown_ready && reboot_ready)
+        publish_vigil_pid();
+    else
+        service_error(NULL, "cannot install Vigil control signal handlers");
 
     scan_services();
 
@@ -702,15 +811,7 @@ main(void)
 
     int i;
     for (i = 0; i < s_nsvc; i++) {
-        /* Skip services whose mode doesn't match boot mode */
-        if (s_svcs[i].mode[0] != '\0' &&
-            strcmp(s_svcs[i].mode, s_boot_mode) != 0) {
-            s_svcs[i].active = 0;
-            continue;
-        }
-        /* Skip cmdline-gated services whose token is absent */
-        if (s_svcs[i].cmdline_tok[0] != '\0' &&
-            strstr(s_cmdline, s_svcs[i].cmdline_tok) == NULL) {
+        if (!service_matches_boot(&s_svcs[i])) {
             s_svcs[i].active = 0;
             continue;
         }
@@ -730,58 +831,29 @@ main(void)
         while ((dead = waitpid(-1, &status, WNOHANG)) > 0) {
             for (i = 0; i < s_nsvc; i++) {
                 if (s_svcs[i].pid != dead) continue;
-                s_svcs[i].pid = -1;
-                int expected_stop = s_svcs[i].expected_stop;
-                s_svcs[i].expected_stop = 0;
-                if (!expected_stop && ((WIFEXITED(status) && WEXITSTATUS(status) != 0) ||
-                    WIFSIGNALED(status))) {
-                    char detail[80];
-                    if (WIFSIGNALED(status))
-                        snprintf(detail, sizeof(detail), "terminated by signal %d",
-                                 WTERMSIG(status));
-                    else
-                        snprintf(detail, sizeof(detail), "exited with status %d",
-                                 WEXITSTATUS(status));
-                    service_error(&s_svcs[i], detail);
-                }
-                if (!s_svcs[i].active)
-                    break;
-                if (s_svcs[i].policy == POLICY_ONESHOT) {
-                    s_svcs[i].active = 0;
-                    break;
-                }
-                if (s_svcs[i].restarts >= s_svcs[i].max_restarts) {
-                    vigil_log(s_svcs[i].name);
-                    s_svcs[i].active = 0;
-                    break;
-                }
-                s_svcs[i].restarts++;
-                start_service(&s_svcs[i]);
+                service_exited(&s_svcs[i], status);
                 break;
             }
         }
 
-        /* A transient fork failure leaves pid=-1. Retry active services once
-         * per supervisor pass; completed oneshots and exhausted services are
-         * marked inactive above and stay stopped. */
-        for (i = 0; i < s_nsvc; i++)
+        /* Start each requested, respawning or previously failed service once
+         * per pass, after reaping the previous instance. */
+        for (i = 0; i < s_nsvc && !s_got_term; i++)
             if (s_svcs[i].active && s_svcs[i].pid <= 0)
                 start_service(&s_svcs[i]);
 
+        if (s_got_term || s_got_usr1) continue;
         struct timespec ts = { 1, 0 };
         nanosleep(&ts, NULL);
     }
 
+    if (remove_boot_file(VIGIL_PID_PATH) != 0)
+        service_error(NULL, "cannot remove " VIGIL_PID_PATH);
     shutdown_all();
     persistent_log("info", "vigil", "end=clean");
     sync();
-    if (s_got_reboot) {
-        vigil_log("rebooting");
-        syscall(169, 1L);  /* sys_reboot(1) = warm reset */
-    } else {
-        vigil_log("powering off");
-        syscall(169, 0L);  /* sys_reboot(0) = ACPI S5 power off */
-    }
-    /* Should not return */
+    vigil_log(s_got_reboot ? "rebooting" : "powering off");
+    if (aegis_power(s_got_reboot ? AEGIS_REBOOT : AEGIS_POWER_OFF) < 0)
+        vigil_log("power control failed");
     for (;;) pause();
 }

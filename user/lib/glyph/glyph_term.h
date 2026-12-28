@@ -90,7 +90,8 @@ typedef struct {
     int  cursor_style;   /* GLYPH_TERM_CURSOR_* */
     int  cursor_blink;   /* 1 = blink, 0 = steady */
     int  font_px;        /* glyph size used to render cells */
-    int  scrollback;     /* history lines above the visible area */
+    int  scrollback;     /* history capacity, applied when resizing */
+    int  history_rows;   /* rows actually saved above the live screen */
 } glyph_term_t;
 
 /* Lifecycle */
@@ -99,8 +100,8 @@ glyph_term_t *glyph_term_create(int cols, int rows, int cell_w, int cell_h,
 void glyph_term_destroy(glyph_term_t *t);
 
 /* Resize the grid to new cols×rows with new cell metrics (font-size change or
- * window resize). Reallocs the ring buffer preserving the top-left overlap,
- * clamps the cursor, and pushes the new size to the PTY via TIOCSWINSZ.
+ * window resize). Preserves history and the live screen's top-left overlap
+ * without reflow, clamps the cursor, and pushes the size via TIOCSWINSZ.
  * Returns 0 on success, -1 on alloc failure (grid unchanged). */
 int glyph_term_resize(glyph_term_t *t, int cols, int rows,
                       int cell_w, int cell_h, int font_px);

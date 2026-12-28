@@ -1,8 +1,8 @@
 /* window.c -- Glyph window: chrome rendering, dirty tracking, dispatch */
 #include "glyph.h"
 #include "font.h"
+#include <limits.h>
 #include <stdlib.h>
-#include <string.h>
 
 /* Rectangle geometry helpers — used by window dirty-tracking and by the
  * compositor's dirty-rect coalescing. (Formerly in the removed widget.c.) */
@@ -29,8 +29,9 @@ glyph_rect_union(glyph_rect_t a, glyph_rect_t b)
 int
 glyph_rect_intersects(glyph_rect_t a, glyph_rect_t b)
 {
-    return a.x < b.x + b.w && a.x + a.w > b.x &&
-           a.y < b.y + b.h && a.y + a.h > b.y;
+    if (glyph_rect_empty(a) || glyph_rect_empty(b)) return 0;
+    return a.x < (int64_t)b.x + b.w && (int64_t)a.x + a.w > b.x &&
+           a.y < (int64_t)b.y + b.h && (int64_t)a.y + a.h > b.y;
 }
 
 #define TB_H  GLYPH_TITLEBAR_HEIGHT
@@ -80,19 +81,10 @@ glyph_window_create(const char *title, int client_w, int client_h)
     if (!win)
         return NULL;
 
-    win->client_w = client_w;
-    win->client_h = client_h;
-    win->surf_w = client_w + 2 * BD_W + SH_OFF;
-    win->surf_h = client_h + TB_H + 2 * BD_W + SH_OFF;
-
-    win->surface.buf = calloc((unsigned)(win->surf_w * win->surf_h), sizeof(uint32_t));
-    if (!win->surface.buf) {
+    if (!glyph_window_resize(win, client_w, client_h)) {
         free(win);
         return NULL;
     }
-    win->surface.w = win->surf_w;
-    win->surface.h = win->surf_h;
-    win->surface.pitch = win->surf_w;
 
     if (title) {
         int len = 0;
@@ -107,12 +99,7 @@ glyph_window_create(const char *title, int client_w, int client_h)
     win->presented = 1;   /* in-process windows paint immediately */
     win->closeable = 1;
     win->frosted = 1;
-    win->has_dirty = 1;
     win->tag = -1;  /* sentinel: callers set to a valid PTY fd if applicable */
-    win->dirty_rect.x = 0;
-    win->dirty_rect.y = 0;
-    win->dirty_rect.w = win->surf_w;
-    win->dirty_rect.h = win->surf_h;
 
     return win;
 }
@@ -126,9 +113,12 @@ glyph_window_resize(glyph_window_t *win, int client_w, int client_h)
     if (!win || client_w < 1 || client_h < 1)
         return 0;
 
-    int sw = client_w + 2 * BD_W + SH_OFF;
-    int sh = client_h + TB_H + 2 * BD_W + SH_OFF;
-    uint32_t *nb = calloc((unsigned)(sw * sh), sizeof(uint32_t));
+    /* Drawing indexes pixels with int offsets, including the chrome. */
+    int64_t sw = (int64_t)client_w + 2 * BD_W + SH_OFF;
+    int64_t sh = (int64_t)client_h + TB_H + 2 * BD_W + SH_OFF;
+    if (sw * sh > INT_MAX)
+        return 0;
+    uint32_t *nb = calloc((size_t)(sw * sh), sizeof(uint32_t));
     if (!nb)
         return 0;
 
@@ -147,8 +137,7 @@ glyph_window_resize(glyph_window_t *win, int client_w, int client_h)
     win->blur_cache = NULL;
     win->blur_cache_valid = 0;
 
-    win->has_dirty   = 1;
-    win->dirty_rect  = (glyph_rect_t){ 0, 0, sw, sh };
+    glyph_window_mark_all_dirty(win);
     return 1;
 }
 
@@ -267,10 +256,7 @@ render_chrome(glyph_window_t *win)
         font_draw_text(s, g_font_ui, 13, tx, ty, win->title,
                        C_CHROME_TITLE_T);
     } else {
-        int len = 0;
-        const char *p = win->title;
-        while (*p++) len++;
-        int tx = (total_w - len * FONT_W) / 2;
+        int tx = (total_w - glyph_text_width(win->title)) / 2;
         draw_text_t(s, tx, BD_W + 5, win->title, C_CHROME_TITLE_T);
     }
 
@@ -353,7 +339,7 @@ glyph_window_get_dirty_rect(glyph_window_t *win, glyph_rect_t *out)
 void
 glyph_window_mark_dirty_rect(glyph_window_t *win, glyph_rect_t r)
 {
-    if (!win)
+    if (!win || glyph_rect_empty(r))
         return;
     if (win->has_dirty) {
         win->dirty_rect = glyph_rect_union(win->dirty_rect, r);

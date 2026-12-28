@@ -1,4 +1,4 @@
-/* selftest.c — host-side regression checks for herald's parsers.
+/* selftest.c — host-side regression checks for herald's parsers and database.
  *
  * These are the invariants the installer's containment depends on, and both
  * were broken until a fuzzing pass on 2026-08-09 found them:
@@ -12,12 +12,12 @@
  *      the anti-rollback guard so a replayed older package reads as newer.
  *
  * Built and run on the BUILD HOST (plain cc, no musl/BearSSL): `make selftest`.
- * It links manifest.c + repo.c against the stubs below, which stand in for the
- * crypto/network symbols repo.c needs but the tested parsers never call.
+ * The stubs below satisfy repo.c’s crypto and network dependencies.
  */
 #include <stdio.h>
 #include <string.h>
 
+#include "db.h"
 #include "manifest.h"
 #include "repo.h"
 
@@ -108,8 +108,20 @@ static void test_version_gt(void)
                              "1.0.1754870400000000001"));
 }
 
+static void test_db_read_error(void)
+{
+    herald_db_entry_t entry;
+    herald_db_t db;
+    /* Reading a directory fails, possibly only on the first fgets(). */
+    CHECK(db_set_path(".") == 0);
+    CHECK(db_read(&db) < 0 && !db.entries && !db.count);
+    CHECK(db_find("demo", &entry) < 0);
+    CHECK(db_set_path(NULL) == 0);
+}
+
 int main(void)
 {
+    test_db_read_error();
     test_bare_names();
     test_version_gt();
     if (fails) {

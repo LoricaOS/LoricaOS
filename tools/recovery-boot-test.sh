@@ -12,10 +12,16 @@ cc -std=c99 -O2 -Wall -Wextra -Werror tools/ext2-repair-file.c \
 cp build/esp-server.img "$TMP/esp.img"
 cp build/rootfs-server.img "$TMP/root.ext2"
 truncate -s 44M "$TMP/root.ext2"
-debugfs -w -R 'set_super_value state 0' "$TMP/root.ext2" >/dev/null 2>&1
+# Prove the test introduces a repairable fault. debugfs can exit zero on error.
+"$TMP/ext2-repair" "$TMP/root.ext2"
+debugfs -w -R 'set_super_value state 0' "$TMP/root.ext2"
+rc=0
+"$TMP/ext2-repair" "$TMP/root.ext2" || rc=$?
+[[ $rc == 3 ]] || { echo 'recovery-boot: expected a repairable root' >&2; exit 1; }
 mkdir -p "$TMP/boot"
 mcopy -i "$TMP/esp.img" ::boot/aegis.old "$TMP/boot/aegis.old"
 mcopy -i "$TMP/esp.img" ::boot/recovery.img "$TMP/boot/recovery.img"
+cmp build/recovery-rootfs.img "$TMP/boot/recovery.img"
 kernel_hash="$(tools/blake2b.sh "$TMP/boot/aegis.old")"
 recovery_hash="$(tools/blake2b.sh "$TMP/boot/recovery.img")"
 cat > "$TMP/limine.conf" <<EOF

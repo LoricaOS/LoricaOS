@@ -8,7 +8,7 @@ BEARSSL     = ../../../build/bearssl-install
 
 all: $(TARGET)
 
-$(TARGET): main.c $(LIBINSTALL)
+$(TARGET): main.c $(LIBINSTALL) ../../lib/libinstall/password_input.h ../../lib/first_boot.h
 	$(CC) $(CFLAGS) -o $@ main.c \
 	    -L../../lib/libinstall -linstall -L$(BEARSSL)/lib -lbearssl -lcrypt
 

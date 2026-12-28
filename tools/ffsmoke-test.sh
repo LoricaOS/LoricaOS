@@ -8,44 +8,35 @@
 #   video: demux + threaded H.264 decode + swscale       → "[FFSMOKE] PASS"
 #   audio: decode AAC + swresample → /dev/audio + the A/V clock (syscall 505)
 #          → "[FFSMOKE] audio: PASS"
-# Run from the repo root; builds ffmpeg + the ISO itself if needed.
-set -u
-REPO="$(git rev-parse --show-toplevel)"
-cd "$REPO"
+# Run from the repo root. A host FFmpeg with libx264 generates the clip
+# unless a nonempty H.264 + AAC fixture is already staged.
+set -eu
+cd "$(dirname "$0")/.."
+source tools/boot-test.sh
 
 MEDIA_DIR="build/ffsmoke-media"
 MEDIA="$MEDIA_DIR/clip.mp4"
-# A small clip carrying BOTH an H.264 video track and an AAC audio track.
-MEDIA_URL="https://download.samplelib.com/mp4/sample-5s.mp4"
 
 [ -f build/ffmpeg-install/lib/libavcodec.a ] || bash tools/build-ffmpeg.sh
-if [ ! -f "$MEDIA" ]; then
+# Normal ISO builds create a zero-byte placeholder. The 30th frame should
+# arrive at decoder drain, and 44.1 kHz silence exercises resampling to 48 kHz.
+if [ ! -s "$MEDIA" ]; then
     mkdir -p "$MEDIA_DIR"
-    wget -q -O "$MEDIA" "$MEDIA_URL" || { echo "[ffsmoke] FAIL: media fetch"; exit 1; }
+    clip=$(mktemp "$MEDIA_DIR/clip.XXXXXXXX")
+    if ! ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=160x120:rate=10 \
+            -f lavfi -i anullsrc=r=44100:cl=stereo -t 3 -c:v libx264 -bf 2 \
+            -c:a aac -f mp4 -y "$clip" || [ ! -s "$clip" ]; then
+        rm -f "$clip"
+        echo "[ffsmoke-test] FAIL: generating H.264 + AAC clip (requires ffmpeg with libx264)" >&2
+        exit 1
+    fi
+    chmod 0644 "$clip"    # debugfs copies the host file mode into /usr/share
+    mv "$clip" "$MEDIA"
 fi
 
-make ffsmoke-iso || exit 1
-
-LOG="$(mktemp)"
-timeout 150 qemu-system-x86_64 -machine pc -cdrom build/loricaos-ffsmoke.iso \
-    -boot order=d -display none -vga std -nodefaults -serial stdio \
-    -no-reboot -m 2048M -smp 4 \
-    -audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
-    > "$LOG" 2>&1 || true
-
-video_ok=0; audio_ok=0
-grep -q "\[FFSMOKE\] PASS" "$LOG" && video_ok=1
-grep -q "\[FFSMOKE\] audio: PASS" "$LOG" && audio_ok=1
-
-if [ "$video_ok" = 1 ] && [ "$audio_ok" = 1 ]; then
-    echo "[ffsmoke] PASS: FFmpeg decoded H.264 + drove the A/V clock on Aegis"
-    grep "\[FFSMOKE\]" "$LOG" | sed 's/^/  /'
-    rm -f "$LOG"
-    exit 0
-fi
-
-echo "[ffsmoke] FAIL: video_ok=$video_ok audio_ok=$audio_ok"
-grep "\[FFSMOKE\]" "$LOG" | sed 's/^/  /'
-echo "----- last 30 serial lines -----"; tail -30 "$LOG"
-rm -f "$LOG"
-exit 1
+make ffsmoke-iso
+boot_iso build/loricaos-ffsmoke.iso 150 '\[FFSMOKE\] audio: PASS' \
+    '\[FFSMOKE\] .*(FAIL|SKIP)' 5 -smp 4 \
+    -audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0
+echo "[ffsmoke-test] PASS: H.264 conversion, AAC playback and audio clock on LoricaOS"
+LC_ALL=C grep -aF '[FFSMOKE]' "$LOG"

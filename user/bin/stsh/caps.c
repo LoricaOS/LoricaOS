@@ -1,40 +1,21 @@
 #include "stsh.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/syscall.h>
+#include <limits.h>
 #include "../../lib/libinstall/admin_targets.h"
 
-#define SYS_CAP_QUERY      362
-#define SYS_SPAWN          514
-#define SYS_ADMIN_SESSION  517   /* drop (arg 0) is self/ungated; elevate is login's job */
+enum { CAP_DELEGATE = 13, CAP_QUERY = 14, CAP_READ = 1 };
 
-static int s_has_delegate = 0;
-static int s_has_query    = 0;
+static int s_has_delegate;
 
-/* Human-readable cap names — index = kind value from kernel/cap/cap.h */
-static const char *cap_names[] = {
-    "NULL",            /*  0 */
-    "VFS_OPEN",        /*  1 */
-    "VFS_WRITE",       /*  2 */
-    "VFS_READ",        /*  3 */
-    "AUTH",            /*  4 */
-    "CAP_GRANT",       /*  5 */
-    "SETUID",          /*  6 */
-    "NET_SOCKET",      /*  7 */
-    "NET_ADMIN",       /*  8 */
-    "THREAD_CREATE",   /*  9 */
-    "PROC_READ",       /* 10 */
-    "DISK_ADMIN",      /* 11 */
-    "FB",              /* 12 */
-    "CAP_DELEGATE",    /* 13 */
-    "CAP_QUERY",       /* 14 */
-    "IPC",             /* 15 */
-    "POWER",           /* 16 */
+/* Indices follow the Aegis cap_slot_t ABI. */
+static const char *const cap_names[] = {
+    "NULL", "VFS_OPEN", "VFS_WRITE", "VFS_READ", "AUTH", "CAP_GRANT",
+    "SETUID", "NET_SOCKET", "NET_ADMIN", "THREAD_CREATE", "PROC_READ",
+    "DISK_ADMIN", "FB", [CAP_DELEGATE] = "CAP_DELEGATE", [CAP_QUERY] = "CAP_QUERY",
+    "IPC", "POWER", "INSTALL", "NET_LISTEN", "ADMIN_AUTH", "MOUNT", "IPC_BIND",
+    "AUDIO_CONTROL", "TIME", "VOLUME"
 };
-#define NUM_CAP_NAMES 17
+#define NUM_CAP_NAMES (sizeof cap_names / sizeof cap_names[0])
+_Static_assert(NUM_CAP_NAMES <= CAP_TABLE_SIZE, "capability kinds must fit spawn mask");
 
 static const char *
 rights_str(unsigned int rights)
@@ -50,33 +31,31 @@ rights_str(unsigned int rights)
 }
 
 static int
-cap_name_to_kind(const char *name)
+query_caps(long pid, cap_slot_t *slots)
 {
-    for (int i = 1; i < NUM_CAP_NAMES; i++) {
-        if (strcmp(cap_names[i], name) == 0)
-            return i;
-    }
-    return -1;
+    long n = syscall(SYS_CAP_QUERY, pid, (long)slots,
+                     (long)(CAP_TABLE_SIZE * sizeof *slots));
+    if (n > CAP_TABLE_SIZE) { errno = EOVERFLOW; return -1; }
+    return (int)n;
 }
 
-/*
- * caps_init — cache whether we hold CAP_DELEGATE and CAP_QUERY.
- * Uses sys_cap_query(0, buf, sizeof(buf)) which always succeeds for pid=0.
- */
+static int
+can_delegate(const cap_slot_t *slots, int count)
+{
+    for (int i = 0; i < count; i++)
+        if (slots[i].kind == CAP_DELEGATE && (slots[i].rights & CAP_READ))
+            return 1;
+    return 0;
+}
+
+/* This cache controls only prompt/history. The kernel checks live authority
+ * on each query and masked spawn. */
 void
 caps_init(void)
 {
     cap_slot_t slots[CAP_TABLE_SIZE];
-    memset(slots, 0, sizeof(slots));
-
-    long ret = syscall(SYS_CAP_QUERY, 0L, (long)slots, (long)sizeof(slots));
-    if (ret <= 0)
-        return;
-
-    for (int i = 0; i < (int)ret; i++) {
-        if (slots[i].kind == 13) s_has_delegate = 1;
-        if (slots[i].kind == 14) s_has_query    = 1;
-    }
+    int n = query_caps(0, slots);
+    s_has_delegate = can_delegate(slots, n);
 }
 
 int
@@ -85,39 +64,30 @@ has_cap_delegate(void)
     return s_has_delegate;
 }
 
-/*
- * caps_builtin — display capabilities.
- * No args = own caps (pid=0, always allowed).
- * With PID arg = target's caps (requires CAP_QUERY).
- */
 int
 caps_builtin(int argc, char **argv)
 {
     long pid = 0;
-    if (argc >= 2) {
-        pid = atol(argv[1]);
-        if (pid != 0 && !s_has_query) {
-            fprintf(stderr, "caps: permission denied (CAP_QUERY not held)\n");
+    if (argc > 1) {
+        char *end;
+        pid = strtol(argv[1], &end, 10);
+        if (argc != 2 || end == argv[1] || *end || pid < 0 || pid > INT_MAX) {
+            fprintf(stderr, "usage: caps [pid]\n");
             return 1;
         }
     }
-
     cap_slot_t slots[CAP_TABLE_SIZE];
-    memset(slots, 0, sizeof(slots));
-
-    long ret = syscall(SYS_CAP_QUERY, pid, (long)slots, (long)sizeof(slots));
+    int ret = query_caps(pid, slots);
     if (ret < 0) {
-        if (ret == -130)
-            fprintf(stderr, "caps: permission denied (ENOCAP)\n");
-        else if (ret == -3)
-            fprintf(stderr, "caps: no such process\n");
+        if (errno == EPERM)
+            fprintf(stderr, "caps: permission denied (CAP_QUERY not held)\n");
         else
-            fprintf(stderr, "caps: error %ld\n", ret);
+            perror("caps");
         return 1;
     }
 
     int first = 1;
-    for (int i = 0; i < (int)ret; i++) {
+    for (int i = 0; i < ret; i++) {
         if (slots[i].kind == 0) continue;
         if (!first) printf(" ");
         first = 0;
@@ -139,85 +109,57 @@ caps_builtin(int argc, char **argv)
 int
 sandbox_builtin(int argc, char **argv, char **envp)
 {
-    if (!s_has_delegate) {
-        fprintf(stderr, "sandbox: permission denied (CAP_DELEGATE not held)\n");
-        return 1;
-    }
-
-    if (argc < 4 || strcmp(argv[1], "-allow") != 0) {
+    if (argc < 5 || strcmp(argv[1], "-allow") || strcmp(argv[3], "--") || !*argv[4]) {
         fprintf(stderr, "usage: sandbox -allow CAP[,CAP,...] -- command [args...]\n");
         return 1;
     }
 
-    /* Find -- separator */
-    int cmd_start = -1;
-    for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "--") == 0) {
-            cmd_start = i + 1;
-            break;
-        }
-    }
-    if (cmd_start < 0 || cmd_start >= argc) {
-        fprintf(stderr, "sandbox: missing -- before command\n");
+    cap_slot_t held[CAP_TABLE_SIZE];
+    int n = query_caps(0, held);
+    if (n < 0) { perror("sandbox: query capabilities"); return 1; }
+
+    if (!can_delegate(held, n)) {
+        fprintf(stderr, "sandbox: permission denied (CAP_DELEGATE not held)\n");
         return 1;
     }
 
-    /* Parse allowlist into cap_mask */
-    cap_slot_t mask[CAP_TABLE_SIZE];
-    memset(mask, 0, sizeof(mask));
-    int nmask = 0;
-
-    char allowlist[256];
-    strncpy(allowlist, argv[2], 255);
-    allowlist[255] = '\0';
-
-    char *tok = allowlist;
-    while (*tok && nmask < (int)CAP_TABLE_SIZE) {
-        char *comma = strchr(tok, ',');
-        if (comma) *comma = '\0';
-
-        int kind = cap_name_to_kind(tok);
-        if (kind < 0) {
-            fprintf(stderr, "sandbox: unknown capability '%s'\n", tok);
+    /* Spawn always copies the full mask. Request only rights from a single
+     * live slot, never merge disjoint rights or assume every cap is rwx. */
+    cap_slot_t mask[CAP_TABLE_SIZE] = {0};
+    const char *name = argv[2];
+    for (;;) {
+        size_t len = strcspn(name, ",");
+        unsigned kind;
+        for (kind = 1; kind < NUM_CAP_NAMES; kind++)
+            if (strlen(cap_names[kind]) == len && !memcmp(cap_names[kind], name, len))
+                break;
+        if (kind == NUM_CAP_NAMES || mask[kind].kind) {
+            fprintf(stderr, "sandbox: invalid or duplicate capability '%.*s'\n", (int)len, name);
             return 1;
         }
-        mask[nmask].kind   = (unsigned int)kind;
-        mask[nmask].rights = 1 | 2 | 4;  /* all rights */
-        nmask++;
-
-        if (comma) tok = comma + 1;
-        else break;
+        for (int i = 0; i < n; i++) {
+            if (held[i].kind == kind && held[i].rights) {
+                mask[kind] = held[i];
+                break;
+            }
+        }
+        if (!mask[kind].kind) {
+            fprintf(stderr, "sandbox: %s not held\n", cap_names[kind]);
+            return 1;
+        }
+        if (!name[len]) break;
+        name += len + 1;
     }
 
-    /* Build path */
     char path[256];
-    if (argv[cmd_start][0] != '/')
-        snprintf(path, sizeof(path), "/bin/%s", argv[cmd_start]);
-    else
-        snprintf(path, sizeof(path), "%s", argv[cmd_start]);
-
-    /* Build child argv */
-    char *child_argv[MAX_ARGV + 1];
-    int ci = 0;
-    for (int i = cmd_start; i < argc && ci < MAX_ARGV; i++)
-        child_argv[ci++] = argv[i];
-    child_argv[ci] = NULL;
-
-    /* sys_spawn with cap_mask (5th arg).
-     * Use syscall() from libc which handles 6-arg calls correctly. */
-    long pid = syscall(SYS_SPAWN, (long)path, (long)child_argv,
-                       (long)envp, (long)-1, (long)mask);
-    if (pid < 0) {
-        fprintf(stderr, "sandbox: spawn failed (%ld)\n", pid);
+    int len = snprintf(path, sizeof path, "%s%s", argv[4][0] == '/' ? "" : "/bin/", argv[4]);
+    if (len < 0 || len >= (int)sizeof path) {
+        fprintf(stderr, "sandbox: command path too long\n");
         return 1;
     }
-
-    int status;
-    waitpid((int)pid, &status, 0);
-
-    if ((status & 0x7f) == 0)
-        return (status >> 8) & 0xff;
-    return 128 + (status & 0x7f);
+    long pid = syscall(SYS_SPAWN, (long)path, (long)&argv[4], (long)envp, -1L, (long)mask);
+    if (pid < 0) { perror("sandbox: spawn"); return 1; }
+    return sh_wait((pid_t)pid, argv[4]);
 }
 
 /*

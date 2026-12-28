@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 #
-# mkpi.sh — prepare a Raspberry Pi boot SD card for Aegis ARM64.
+# mkpi.sh — legacy kernel-only SD writer for the old Aegis ARM64 image.
 #
-# Usage:
-#   sudo tools/mkpi.sh <pi-version> <sd-device> <path-to-aegis.img>
+# For LoricaOS on Pi 5, use one of these commands instead:
+#   bash tools/build-pi5-image.sh pi5-kernel.img rootfs.ext2
+#   bash tools/build-pi5-sdimg.sh pi5-kernel.img rootfs.ext2 loricaos.img
+# Both take the native kernel and ARM64 filesystem from the loricaos-arm64
+# build. This legacy writer uses a different load address and omits the
+# root filesystem, so it cannot boot that LoricaOS build.
 #
-# Examples:
-#   sudo tools/mkpi.sh 4 /dev/sdX kernel/arch/arm64/build/aegis.img
-#   sudo tools/mkpi.sh 5 /dev/disk4 kernel/arch/arm64/build/aegis.img
+# Legacy example (Linux, requires wipefs and fdisk):
+#   sudo tools/mkpi.sh 4 /dev/sdX path/to/legacy/aegis.img
 #
 # What it does:
 #   1. Sanity-checks the device (refuses anything that looks like a
@@ -17,12 +20,7 @@
 #   4. Writes a minimal config.txt that loads aegis.img as kernel8.img.
 #   5. Copies aegis.img and syncs.
 #
-# STATUS: UNTESTED on real hardware as of 2026-04-12. Aegis ARM64 boots
-# in QEMU virt via `make -C kernel/arch/arm64 image && make run-image`,
-# but the Pi serial path hasn't yet been verified on a physical device.
-# The linker layout expects the Image to load at physical 0x40200000
-# (kernel_address=0x200000 in config.txt, written below). Real Pi 4/5
-# firmware defaults to 0x80000 for arm_64bit=1; we override that here.
+# STATUS: UNTESTED on real hardware as of 2026-04-12.
 
 set -euo pipefail
 
@@ -32,8 +30,12 @@ if [ "$#" -lt 3 ]; then
 Usage: $0 <pi-version> <sd-device> <path-to-aegis.img>
 
   pi-version      4 | 5
-  sd-device       /dev/sdX or /dev/diskN (NOT a partition)
-  path-to-aegis.img   usually kernel/arch/arm64/build/aegis.img
+  sd-device       /dev/sdX (NOT a partition)
+  path-to-aegis.img   legacy kernel only, no LoricaOS root filesystem
+
+For LoricaOS on Pi 5, use:
+  bash tools/build-pi5-image.sh pi5-kernel.img rootfs.ext2
+  bash tools/build-pi5-sdimg.sh pi5-kernel.img rootfs.ext2 loricaos.img
 EOF
     exit 1
 fi
@@ -53,7 +55,7 @@ if [ ! -b "$SD_DEVICE" ] && [ ! -c "$SD_DEVICE" ]; then
 fi
 
 if [ ! -f "$IMG_PATH" ]; then
-    echo "error: $IMG_PATH not found. Run 'make -C kernel/arch/arm64 image' first." >&2
+    echo "error: legacy kernel image $IMG_PATH not found" >&2
     exit 1
 fi
 
@@ -148,5 +150,5 @@ sudo umount "$MOUNT_DIR"
 trap - EXIT
 rmdir "$MOUNT_DIR"
 
-echo ">>> Done. Insert into the Pi and connect a UART cable on GPIO 14/15."
+echo ">>> Done. Insert into the Pi and connect a UART cable to its debug port."
 echo ">>> You should see the Pi firmware banner followed by Aegis boot output."

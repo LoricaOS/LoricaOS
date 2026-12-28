@@ -8,7 +8,10 @@
 # package is a pinned, cached, versioned artifact (vendor/components/).
 #
 # STALE-BINARY GUARD (tools/components.list is a lockfile):
-#   Each line is `<id> <version> [fingerprint]`. The fingerprint is a content
+#   Each line is `<id> <version> [fingerprint [local-fingerprint]]`.
+#   An explicitly pinned local build takes precedence when present. A
+#   mismatch fails the build without falling back to the release.
+#   The fingerprint is a content
 #   hash of the package PAYLOAD (file contents, not mtimes, not the ECDSA
 #   signature — so it is stable across rebuilds of identical source and
 #   independent of the .hpkg wrapper). On every build we recompute it and:
@@ -61,11 +64,16 @@ rm -rf "$OVERLAY"; mkdir -p "$OVERLAY"
 : > "$DB"
 
 unpinned=0
-while read -r id ver pin _; do
+while read -r id ver pin local_pin _; do
     [ -z "${id:-}" ] && continue
     case "$id" in \#*) continue ;; esac
     cache="$VENDOR/${id}-${ver}.hpkg"
-    if [ ! -f "$cache" ]; then
+    local_pkg="$VENDOR/${id}-${ver}.local.hpkg"
+    if [[ -n "${local_pin:-}" && -f "$local_pkg" ]]; then
+        cache="$local_pkg"
+        pin="$local_pin"
+        echo "[fetch-components] using pinned local build $cache"
+    elif [ ! -f "$cache" ]; then
         url="$BASE/$id/releases/download/v$ver/$id.hpkg"
         echo "[fetch-components] $id v$ver"
         echo "[fetch-components]   $url"

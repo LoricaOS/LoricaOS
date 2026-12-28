@@ -20,7 +20,7 @@
 void glyph_cursor_init(surface_t *target);
 /* Restore the pixels saved under the cursor (call before writing the target). */
 void glyph_cursor_hide(void);
-/* Save the pixels under (x,y) and blit the arrow sprite there. */
+/* Restore any visible cursor, save the pixels under (x,y) and draw there. */
 void glyph_cursor_show(int x, int y);
 /* hide() then show(x,y) — move the cursor to a new position. */
 void glyph_cursor_move(int x, int y);

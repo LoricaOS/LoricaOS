@@ -4,6 +4,7 @@
 *.o
 *.a
 *.elf
+__pycache__/
 
 # `make selftest` scratch dir (host-built parser regression checks)
 /user/bin/herald/.selftest/

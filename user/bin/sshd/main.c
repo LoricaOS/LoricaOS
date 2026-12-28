@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <signal.h>
+#include <errno.h>
 
 extern char **environ;
 
@@ -35,10 +36,14 @@ static volatile sig_atomic_t g_children = 0;
 static void sigchld_handler(int sig)
 {
     (void)sig;
-    int st;
-    while (waitpid(-1, &st, WNOHANG) > 0) {
+    int saved_errno = errno;
+    for (;;) {
+        pid_t pid = waitpid(-1, NULL, WNOHANG);
+        if (pid < 0 && errno == EINTR) continue;
+        if (pid <= 0) break;
         if (g_children > 0) g_children--;
     }
+    errno = saved_errno;
 }
 
 int main(void)
@@ -52,8 +57,8 @@ int main(void)
 
     /* Ensure ed25519 host keys exist (first boot generates them). Done before
      * the SIGCHLD handler is installed so this waitpid() is unambiguous.
-     * tinysshd-makekey is idempotent enough for our purposes; failure (keys
-     * present) is harmless. */
+     * A nonzero exit can indicate existing keys. Distinguish that from a
+     * failure to launch or reap the helper. */
     {
         pid_t kp = fork();
         if (kp == 0) {
@@ -61,7 +66,19 @@ int main(void)
             execve("/bin/tinysshd-makekey", kargv, environ);
             _exit(127);
         }
-        if (kp > 0) { int st; waitpid(kp, &st, 0); }
+        if (kp < 0) {
+            log_str("[SSHD] cannot start host key setup\n");
+            return 1;
+        }
+        int st;
+        pid_t waited;
+        do waited = waitpid(kp, &st, 0); while (waited < 0 && errno == EINTR);
+        if (waited != kp || !WIFEXITED(st) || WEXITSTATUS(st) == 127) {
+            log_str("[SSHD] host key setup failed\n");
+            return 1;
+        }
+        if (WEXITSTATUS(st) != 0)
+            log_str("[SSHD] host key setup skipped or failed; existing keys required\n");
     }
 
     /* Reap connection handlers via a real SIGCHLD handler (not SIG_IGN) so we
@@ -72,12 +89,16 @@ int main(void)
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = sigchld_handler;
         sa.sa_flags   = SA_RESTART | SA_NOCLDSTOP;
-        sigaction(SIGCHLD, &sa, NULL);
+        if (sigaction(SIGCHLD, &sa, NULL) < 0) {
+            log_str("[SSHD] SIGCHLD setup failed\n");
+            return 1;
+        }
     }
 
     srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { log_str("[SSHD] socket() failed\n"); return 1; }
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    if (setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) < 0)
+        log_str("[SSHD] SO_REUSEADDR unavailable\n");
 
     memset(&addr, 0, sizeof addr);
     addr.sin_family      = AF_INET;
@@ -89,10 +110,18 @@ int main(void)
     }
     if (listen(srv, 8) < 0) { log_str("[SSHD] listen() failed\n"); return 1; }
     log_str("[SSHD] listening on :22\n");
+    log_str("[SSHD] SSH sessions unavailable on strict Aegis\n");
 
     for (;;) {
         cli = accept(srv, NULL, NULL);
-        if (cli < 0) continue;
+        if (cli < 0) {
+            if (errno == EINTR || errno == ECONNABORTED || errno == ECONNRESET) continue;
+            int err = errno;
+            log_str("[SSHD] accept failed\n");
+            if (err == EBADF || err == EINVAL || err == ENOTSOCK) return 1;
+            sleep(1);
+            continue;
+        }
 
         /* Concurrency cap: refuse new connections once MAX_CHILDREN handlers
          * are in flight. Dropping past the cap bounds memory/PID use under a
@@ -113,6 +142,7 @@ int main(void)
         pid_t pid = fork();
         if (pid < 0) {
             g_children--;   /* fork failed: nothing will be reaped for it */
+            log_str("[SSHD] handler fork failed\n");
             close(cli);
             continue;
         }
@@ -123,11 +153,13 @@ int main(void)
              * execve, and tinysshd's signing/auth subprocesses rely on
              * waitpid() — an auto-reaping disposition would make the fast
              * signing child vanish before waitpid (ECHILD → kexdh failure). */
-            signal(SIGCHLD, SIG_DFL);
-            close(srv);
-            if (cli != 0) dup2(cli, 0);
-            if (cli != 1) dup2(cli, 1);
-            if (cli > 1)  close(cli);
+            if (signal(SIGCHLD, SIG_DFL) == SIG_ERR || close(srv) < 0 ||
+                (cli != 0 && dup2(cli, 0) < 0) ||
+                (cli != 1 && dup2(cli, 1) < 0) ||
+                (cli > 1 && close(cli) < 0)) {
+                log_str("[SSHD] handler setup failed\n");
+                _exit(127);
+            }
             execve("/bin/tinysshd", argv, environ);
             log_str("[SSHD] exec /bin/tinysshd failed\n");
             _exit(127);

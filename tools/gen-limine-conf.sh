@@ -37,9 +37,8 @@ hashed_path() { # $1 path, $2 hash environment value
 }
 
 # Live media (anything booted from the ISO) marks the cmdline with
-# aegis_live=1. Userspace branches on it: vigil removes the installer
-# binaries on unmarked (installed) boots; citadel-dock only shows the
-# installer icon on marked (live) boots.
+# aegis_live=1. Vigil checks for leftover installers on installed boots.
+# The dock shows the installer icon only on live boots.
 case "$mode" in
     installed)
         WITH_MODULES=0
@@ -73,7 +72,7 @@ case "$mode" in
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
         ;;
-    test|installer-test|dltest|perfbench|selftest|infer|soak|ffsmoke|videoplay)
+    test|migration|installer-test|dltest|perfbench|selftest|infer|soak|ffsmoke|videoplay)
         WITH_MODULES=1
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
@@ -133,6 +132,9 @@ case "$mode" in
             emit_old_entry
             emit_recovery_entry
         fi
+        ;;
+    migration)
+        emit_entry "LoricaOS (migration test)" "boot=text quiet vfork_stress$LIVE_ARG"
         ;;
     test)
         emit_entry "LoricaOS (test)" "boot=text quiet$LIVE_ARG"

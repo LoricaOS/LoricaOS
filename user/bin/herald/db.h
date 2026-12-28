@@ -13,9 +13,14 @@ typedef struct {
     char sha256[65];   /* 64 hex chars + NUL */
 } herald_db_entry_t;
 
-/* Read all entries into out[] (capacity max). Missing file => returns 0.
- * Returns count (>=0) or negative on error. */
-int db_read(herald_db_entry_t *out, int max);
+typedef struct {
+    herald_db_entry_t *entries;
+    size_t count, capacity;
+} herald_db_t;
+
+/* Load the entire database. Missing file => empty. On success the caller
+ * frees db->entries. Returns 0 on success, negative on error. */
+int db_read(herald_db_t *db);
 
 /* Insert or replace (matched by id). Creates HERALD_DB_DIR if needed.
  * Returns 0 on success, negative on error. */
@@ -27,6 +32,7 @@ int db_remove(const char *id);
 /* Find by id: 1 found (fills *out), 0 not found, negative error. */
 int db_find(const char *id, herald_db_entry_t *out);
 
-/* Direct database I/O at a transaction-staged copy; NULL restores default. */
-void db_set_path(const char *path);
+/* Direct database I/O at a transaction-staged copy, or NULL for the default.
+ * An overlong path returns -1 and leaves the previous selection unchanged. */
+int db_set_path(const char *path);
 #endif

@@ -1,5 +1,13 @@
 #include "stsh.h"
 
+/* With no job control, Ctrl-C reaches the shell and the command together.
+ * A caught disposition resets on exec so commands still receive SIGINT. */
+static void
+catch_interrupt(int sig)
+{
+    (void)sig;
+}
+
 /*
  * build_prompt — format "user@loricaos:path$ " or "user@loricaos:path# ".
  * Replaces HOME prefix with ~.
@@ -38,8 +46,8 @@ main(int argc, char **argv, char **envp)
     env_init(envp);
 
     /* Ensure PATH is set */
-    if (!env_get("PATH"))
-        env_set("PATH", "/bin");
+    if (!env_get("PATH") && env_set("PATH", STSH_DEFAULT_PATH) < 0)
+        return 2;
 
     /* Cache capability presence */
     caps_init();
@@ -58,7 +66,11 @@ main(int argc, char **argv, char **envp)
 
     /* -c command mode: run the string. Per POSIX the first operand after the
      * command_string is $0, and the rest are $1.. */
-    if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
+    if (argc >= 2 && strcmp(argv[1], "-c") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "stsh: -c requires a command string\n");
+            return 2;
+        }
         const char *a0     = (argc >= 4) ? argv[3] : argv[0];
         char      **params = (argc >= 5) ? &argv[4] : NULL;
         int         nparam = (argc >= 5) ? argc - 4 : 0;
@@ -73,6 +85,15 @@ main(int argc, char **argv, char **envp)
     }
 
     g_jobcontrol=isatty(STDIN_FILENO);
+    /* Some kernels expose a console but no process-group syscalls. Only
+     * ENOSYS selects shared-group operation. Never ignore setpgid failures. */
+    if (g_jobcontrol && getpgid(0)<0 && errno==ENOSYS) {
+        g_jobcontrol=0;
+        struct sigaction sa;
+        memset(&sa,0,sizeof sa); sa.sa_handler=catch_interrupt;
+        sa.sa_flags=SA_RESTART;
+        if (sigaction(SIGINT,&sa,NULL)<0) { perror("stsh: SIGINT"); return 1; }
+    }
     /* A shell restoring its own group is temporarily in the background.
      * Noninteractive/fresh interpreters never manipulate terminal ownership. */
     if (g_jobcontrol) {
@@ -80,10 +101,6 @@ main(int argc, char **argv, char **envp)
          * temporarily redirects stdin. Children close this private duplicate. */
         g_tty_fd=sh_save_fd(STDIN_FILENO);
         if (g_tty_fd<0) { perror("stsh: controlling descriptor"); return 1; }
-        if (fcntl(g_tty_fd,F_SETFD,FD_CLOEXEC)<0) {
-            perror("stsh: controlling descriptor flags");
-            close(g_tty_fd); g_tty_fd=-1; return 1;
-        }
         struct sigaction sa;
         memset(&sa,0,sizeof sa); sa.sa_handler=SIG_IGN;
         sigaction(SIGTTOU,&sa,NULL);

@@ -13,6 +13,7 @@
  */
 
 #include "repo.h"
+#include "dirs.h"
 #include "net.h"
 #include "verify.h"
 #include "trusted_key.h"   /* herald_trusted_key[65] */
@@ -56,18 +57,6 @@ static int read_file(const char *path, unsigned char **out, size_t *outlen)
     *out = buf;
     *outlen = got;
     return 0;
-}
-
-static void mkdir_p(const char *path)
-{
-    char tmp[256];
-    size_t i;
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-    for (i = 1; tmp[i]; i++) {
-        if (tmp[i] == '/') { tmp[i] = '\0'; mkdir(tmp, 0755); tmp[i] = '/'; }
-    }
-    mkdir(tmp, 0755);
 }
 
 static void hex32(const unsigned char *d, char out[65])
@@ -231,6 +220,15 @@ static int parse_stanza(const char *buf, size_t len, size_t *off, herald_stanza_
     return got && s->name[0];
 }
 
+static int fetch_dist(const herald_source_t *s, const char *file, const char *dest)
+{
+    char url[700];
+    int n = snprintf(url, sizeof(url), "%s/dists/%s/%s", s->url, s->suite, file);
+    if (n < 0 || (size_t)n >= sizeof(url))
+        return -1;
+    return herald_fetch(url, dest);
+}
+
 /* ---- public API ------------------------------------------------------- */
 
 int repo_sync(void)
@@ -247,11 +245,14 @@ int repo_sync(void)
         fprintf(stderr, "herald: %s is empty\n", HERALD_SOURCES);
         return -1;
     }
-    mkdir_p(HERALD_LISTS_DIR);
+    if (mkdir_p(HERALD_LISTS_DIR) != 0) {
+        fprintf(stderr, "herald: cannot create %s: %s\n", HERALD_LISTS_DIR, strerror(errno));
+        return -1;
+    }
 
     for (i = 0; i < n; i++) {
         herald_source_t *s = &srcs[i];
-        char key[400], url[700], relpath[520], sigpath[540], pkgpath[520];
+        char key[400], relpath[520], sigpath[540], pkgpath[520];
         char want[160], wanthash[65], gothash[65];
         unsigned char *rbuf, *sbuf, *pbuf, dg[32];
         size_t rlen, slen, plen, off;
@@ -260,20 +261,23 @@ int repo_sync(void)
         srckey(s, key, sizeof(key));
 
         /* Release + signature */
-        snprintf(url, sizeof(url), "%s/dists/%s/Release", s->url, s->suite);
         snprintf(relpath, sizeof(relpath), "%s/%s.Release", HERALD_LISTS_DIR, key);
-        if (herald_fetch(url, relpath) != 0) {
+        if (fetch_dist(s, "Release", relpath) != 0) {
             fprintf(stderr, "herald: failed to fetch Release from %s (%s)\n", s->url, s->suite);
             return -1;
         }
-        snprintf(url, sizeof(url), "%s/dists/%s/Release.sig", s->url, s->suite);
         snprintf(sigpath, sizeof(sigpath), "%s.sig", relpath);
-        if (herald_fetch(url, sigpath) != 0) {
+        if (fetch_dist(s, "Release.sig", sigpath) != 0) {
             fprintf(stderr, "herald: failed to fetch Release signature\n");
             return -1;
         }
-        if (read_file(relpath, &rbuf, &rlen) != 0 || read_file(sigpath, &sbuf, &slen) != 0) {
+        if (read_file(relpath, &rbuf, &rlen) != 0) {
             fprintf(stderr, "herald: cannot read fetched Release\n");
+            return -1;
+        }
+        if (read_file(sigpath, &sbuf, &slen) != 0) {
+            fprintf(stderr, "herald: cannot read fetched Release signature\n");
+            free(rbuf);
             return -1;
         }
         if (!herald_verify_p256_sha256(herald_trusted_key, sizeof(herald_trusted_key),
@@ -294,10 +298,8 @@ int repo_sync(void)
         }
         free(rbuf);
 
-        snprintf(url, sizeof(url), "%s/dists/%s/%s/binary-%s/Packages",
-                 s->url, s->suite, s->component, HERALD_ARCH);
         snprintf(pkgpath, sizeof(pkgpath), "%s/%s.Packages", HERALD_LISTS_DIR, key);
-        if (herald_fetch(url, pkgpath) != 0) {
+        if (fetch_dist(s, want, pkgpath) != 0) {
             fprintf(stderr, "herald: failed to fetch Packages\n");
             return -1;
         }
@@ -389,21 +391,22 @@ done:
 int repo_find(const char *name, herald_stanza_t *out)
 {
     herald_source_t srcs[16];
-    int n, i, found = 0;
+    int n, i, found = -1;  /* No usable list yet. */
 
     n = sources_load(srcs, 16);
     if (n < 0)
         return -1;
 
     for (i = 0; i < n; i++) {
-        char key[400], pkgpath[520];
+        char key[400];
         unsigned char *pbuf;
         size_t plen, off = 0;
         herald_stanza_t st;
         srckey(&srcs[i], key, sizeof(key));
-        (void)pkgpath;
         if (lists_load_verified(&srcs[i], key, &pbuf, &plen) != 0)
             continue;
+        if (found < 0)
+            found = 0;
         while (parse_stanza((char *)pbuf, plen, &off, &st)) {
             if (strcmp(st.name, name) != 0)
                 continue;
@@ -418,7 +421,7 @@ int repo_find(const char *name, herald_stanza_t *out)
         }
         free(pbuf);
     }
-    return found ? 1 : 0;
+    return found;
 }
 
 int repo_search(const char *term)
@@ -431,12 +434,11 @@ int repo_search(const char *term)
         return -1;
 
     for (i = 0; i < n; i++) {
-        char key[400], pkgpath[520];
+        char key[400];
         unsigned char *pbuf;
         size_t plen, off = 0;
         herald_stanza_t st;
         srckey(&srcs[i], key, sizeof(key));
-        (void)pkgpath;
         /* Same verified load as repo_find: `search` output feeds the name the
          * user then installs, so an unverified list steers the install. */
         if (lists_load_verified(&srcs[i], key, &pbuf, &plen) != 0)

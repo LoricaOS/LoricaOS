@@ -2,12 +2,13 @@
 #include "ext2_repair.h"
 #include "cryptroot_crypto.h"
 #include <stdint.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <termios.h>
 #include <unistd.h>
+#include "../../lib/boot_cmdline.h"
+#include "../../lib/aegis_power.h"
 
 #define SYS_BLKDEV_LIST 510
 #define SYS_BLKDEV_IO   511
@@ -66,16 +67,6 @@ static int read_choice(void)
     return first;
 }
 
-static int automatic_test(void)
-{
-    char buf[256]; int fd = open("/proc/cmdline", O_RDONLY);
-    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
-    if (fd >= 0) close(fd);
-    if (n < 0) return 0;
-    buf[n] = '\0';
-    return strstr(buf, "recovery_auto") != NULL;
-}
-
 static int choose_target(target_t *out)
 {
     blkdev_t devs[MAX_DEVS]; int n, i, count = 0, choice = 0;
@@ -121,7 +112,7 @@ int main(int argc, char **argv)
         goto stay;
     }
     (void)argv;
-    automatic = automatic_test();
+    automatic = boot_has_token("recovery_auto");
     puts("\nLoricaOS Offline Recovery");
     puts("The installed root filesystem is not mounted.");
     if (choose_target(&target) < 0) {
@@ -158,7 +149,8 @@ int main(int argc, char **argv)
     }
     if (automatic) goto stay;
     printf("Press r to reboot, or any other key to remain in recovery: ");
-    if (read_choice() == 'r') syscall(169, 1L);
+    if (read_choice() == 'r' && aegis_power(AEGIS_REBOOT) < 0)
+        perror("reboot");
 stay:
     puts("Recovery halted. Reboot with Ctrl-Alt-Del when ready.");
     for (;;) pause();

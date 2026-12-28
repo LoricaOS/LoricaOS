@@ -1,10 +1,5 @@
-/* libinstall.h — Aegis installer library (Phase 2 extraction)
- *
- * Pure install logic shared between the text-mode installer and the
- * upcoming Glyph-based GUI installer.  All UI concerns (prompts,
- * progress display) live in the caller; libinstall emits progress
- * via callbacks and returns 0 / -1 on each operation.
- */
+/* libinstall.h — LoricaOS installation logic shared by the text and GUI
+ * installers. Callers handle prompts and display progress via callbacks. */
 #ifndef LIBINSTALL_H
 #define LIBINSTALL_H
 
@@ -17,11 +12,33 @@
  * installer raw-copies the esp.img ramdisk onto the ESP partition. */
 #define ESP_ALIGN_BYTES (1ULL * 1024 * 1024)   /* 1 MiB start alignment */
 #define ESP_SIZE_BYTES  (8ULL * 1024 * 1024)   /* 8 MiB: two 3 MiB kernels */
+#define GPT_ENTRY_BYTES (128ULL * 128)
+#define CRYPT_HEADER_SECTORS 8ULL
+
+/* Aegis exposes the root partition in 512-byte sectors, including on
+ * 4 KiB disks. Leave space for the backup entries and final GPT header.
+ * The Aegis GPT scanner skips single-native-block partitions. */
+static inline uint64_t install_root_sectors(uint64_t disk_blocks, uint32_t block_size)
+{
+    if ((block_size != 512 && block_size != 4096) ||
+        disk_blocks > UINT64_MAX / block_size)
+        return 0;
+    uint64_t reserved = (ESP_ALIGN_BYTES + ESP_SIZE_BYTES + GPT_ENTRY_BYTES)
+                        / block_size + 1;
+    if (disk_blocks <= reserved + 1) return 0;
+    return (disk_blocks - reserved) * (block_size / 512);
+}
+
+/* Compare in 512-byte sectors after reserving the GPT and ESP. */
+static inline int install_root_fits(uint64_t root, uint64_t image, int encrypted)
+{
+    return image && image <= root && (!encrypted || root - image >= CRYPT_HEADER_SECTORS);
+}
 
 /* Progress callback struct.  All callbacks are optional (NULL is OK).
  *
  *   on_step     — called at the start of each named phase
- *                 ("Writing GPT", "Copying rootfs", ...).
+ *                 ("Writing partition table", "Copying root filesystem", ...).
  *   on_progress — called while a phase is running, 0..100.
  *   on_error    — called with a human-readable message if a step fails.
  *                 libinstall always returns -1 from the failing call;
@@ -37,6 +54,7 @@ typedef struct {
 
 /* Block device enumeration.  Layout matches the kernel syscall-510
  * ABI exactly: {char[16], uint64, uint32, uint32 pad}. */
+#define INSTALL_MAX_BLKDEVS 16  /* Aegis BLKDEV_MAX */
 typedef struct {
     char     name[16];
     uint64_t block_count;
@@ -46,11 +64,33 @@ typedef struct {
 
 int install_list_blkdevs(install_blkdev_t *out, int max);
 
-/* Returns 1 if the given disk has at least one Aegis-typed partition
- * registered (i.e. an existing Aegis installation), 0 otherwise.
- * Detection: any blkdev whose name is `<devname>p<digit>` was
- * registered by the kernel's gpt_scan, which only registers
- * partitions matching the Aegis GUID prefix. */
+/* Validate ramdisk0 (rootfs) or ramdisk1 (exact ESP image) and return
+ * its length in 512-byte sectors, or zero with a diagnostic. */
+uint64_t install_image_sectors(const char *name, install_progress_t *p);
+
+/* Only whole disks supported by the installer. The filtered list preserves
+ * kernel order and returns a negative value if enumeration failed. */
+int install_disk_eligible(const install_blkdev_t *dev);
+int install_list_disks(install_blkdev_t out[INSTALL_MAX_BLKDEVS]);
+
+/* Live installers only. Keep disks that can fit the root image and flag
+ * whether the optional header also fits. On zero or error, set *reason. */
+typedef struct {
+    install_blkdev_t disk;
+    int fits_encrypted;
+} install_target_t;
+
+int install_list_targets(install_target_t out[INSTALL_MAX_BLKDEVS], const char **reason);
+
+/* For whole disks returned by install_list_disks. Both the block count
+ * and size are native, and eligibility checks their product fits. */
+static inline uint64_t install_disk_mib(const install_blkdev_t *dev)
+{
+    return dev->block_count * dev->block_size / (1024 * 1024);
+}
+
+/* Aegis registers system partitions as <disk>pN and data partitions as
+ * <disk>dN. Only a system partition indicates an existing installation. */
 int install_disk_has_aegis(const char *devname);
 
 /* GPT — write protective MBR + primary GPT + backup GPT.
@@ -74,21 +114,12 @@ int install_copy_esp(const char *devname, uint32_t block_size,
 /* Copy ramdisk0 (the ext2 rootfs image embedded as module 1) to
  * `dst_dev` (the Aegis root partition found via install_rescan_gpt).
  * Then grow the copied filesystem to the partition, capped at 16 GiB by
- * Aegis's one-block ext2 group-descriptor table. block_size: native LBA size
- * of dst_dev. Emits on_progress every 10%. */
+ * the installer's one-block ext2 group-descriptor table. dst_blocks and
+ * block_size refer to the partition's logical 512-byte sectors, even on
+ * 4 KiB disks. Emits on_progress every 10%. */
 int install_copy_rootfs(const char *dst_dev, uint64_t dst_blocks,
                         uint32_t block_size, const char *root_password,
                         install_progress_t *p);
-
-/* Installed-system boot config step. No-op under Limine: the bootloader and
- * limine.conf are carried in the ESP image (install_copy_esp), which boots the
- * kernel from the ext2 root by GPT GUID — nothing is written to the ext2 fs.
- * Retained as an ordered phase for progress UX / ABI stability. */
-int install_write_boot_cfg(void);
-
-/* Delete test binaries (thread_test, mmap_test, etc.) from the
- * currently mounted rootfs.  Must run before install_copy_rootfs. */
-void install_strip_test_binaries(void);
 
 /* Hash a password using crypt(3) with a fresh SHA-512 salt.
  * `out` must be at least 128 bytes.  Returns 0 on success. */
@@ -106,6 +137,12 @@ int install_username_valid(const char *username);
  * 0 on success, -1 on failure. */
 int install_make_home(const char *home, int uid, int gid);
 
+/* Write a complete account record through the existing protected path.
+ * flags selects O_APPEND or O_TRUNC (optionally O_CREAT). Pass mode 0 to
+ * retain existing permissions. Returns -1 on write, mode, sync or close error. */
+int install_write_account_file(const char *path, const char *text,
+                               int flags, unsigned mode);
+
 /* Write /etc/passwd, /etc/shadow, /etc/group and the /etc/aegis/admin
  * elevation credential on the currently mounted rootfs for the single
  * primary user. LoricaOS has no "root": that user IS uid 0 (uid 0 is just
@@ -121,15 +158,9 @@ int install_write_credentials(const char *username,
  * the supplied progress struct.  Both the TUI and GUI installer
  * drive this after collecting disk + credentials from the user.
  *
- * Phases, in order:
- *   1. install_write_boot_cfg
- *   2. install_strip_test_binaries
- *   3. install_write_credentials (using the supplied hashes)
- *   4. install_write_gpt
- *   5. install_rescan_gpt
- *   6. install_copy_rootfs (to the rescanned root partition)
- *   7. install_copy_esp
- *   8. sync()
+ * Write accounts, write and rescan the GPT, flush the live filesystem,
+ * copy and verify the root filesystem, grow it, then copy and verify the
+ * ESP (including Limine and its configuration) and sync the disk.
  *
  * Returns 0 on success, -1 on any failure.  On failure, the error
  * callback has been called with a diagnostic and the partially-

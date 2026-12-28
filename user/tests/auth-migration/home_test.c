@@ -40,6 +40,7 @@ static int test_open(const char *p, int flags, ...)
 { (void)p; (void)flags; return next() ? -1 : 3; }
 static ssize_t test_write(int fd, const void *p, size_t n)
 { (void)fd; (void)p; return next() ? -1 : (ssize_t)n; }
+static int test_fsync(int fd) { (void)fd; return next(); }
 static int test_close(int fd) { (void)fd; return next(); }
 static char *test_crypt(const char *p, const char *s)
 { (void)p; (void)s; return NULL; }
@@ -49,6 +50,7 @@ static char *test_crypt(const char *p, const char *s)
 #define chmod test_chmod
 #define open test_open
 #define write test_write
+#define fsync test_fsync
 #define close test_close
 #define crypt test_crypt
 #include "../../lib/libinstall/credentials.c"

@@ -329,7 +329,10 @@ lumen_window_t *lumen_panel_create(int fd, int w, int h)
 {
     lumen_msg_hdr_t hdr = { LUMEN_OP_CREATE_PANEL,
                              sizeof(lumen_create_panel_t) };
-    lumen_create_panel_t req = { (uint16_t)w, (uint16_t)h };
+    lumen_create_panel_t req = {
+        .width = (uint16_t)w, .height = (uint16_t)h,
+        .anchor = LUMEN_PANEL_BOTTOM,
+    };
 
     if (write(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
         lumen_diag("[LUMEN-CLI] panel_create: write hdr errno=%d\n", errno);

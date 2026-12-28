@@ -64,4 +64,7 @@ this for optional extras (e.g. games) rather than bloating the base image.
 - Match the surrounding code. Prefer general fixes over per-caller patches.
 - Build/test produces real ISOs — validate a change by booting the resulting
   ISO (greeter for desktop, login for server), not just by compiling.
-- Commit trailer: `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
+- When AI materially contributes to a commit, use a `Co-Authored-By` trailer
+  that matches the actual model and harness doing the work. Use an identity
+  supplied by that harness; if none is supplied, omit the trailer rather than
+  inventing a model, vendor, or email address.

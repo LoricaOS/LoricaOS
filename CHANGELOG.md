@@ -85,8 +85,8 @@ endpoint and makes desktop-service failures visible.
   Glyph v1.2.3 supplies its matching panel/protocol API.
 - **Error Viewer:** Vigil records failed managed services in
   `/run/vigil-errors.log`; Lumen displays those failures in a built-in viewer
-  and also surfaces direct application-launch failures. The About window uses
-  neutral OpenAI/Anthropic model attribution with no vendor logo.
+  and also surfaces direct application-launch failures. The About window
+  shows development credits without vendor logos.
 - **Validated:** 16-CPU bare-metal server and desktop boots, Bastion autologin,
   Lumen, shell, and dock startup; a missing-shell fault injection exercises the
   new visible error path.

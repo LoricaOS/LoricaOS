@@ -16,25 +16,20 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <string.h>
+#include <strings.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include "../../lib/boot_cmdline.h"
+#include "../../lib/aegis_netcfg.h"
+#include "../../lib/tcp_probe.h"
 
-#define SYS_NETCFG 500
 #define DLTEST_HOST 0x0A0A0A28u   /* 10.10.10.40 (CT112 nginx) */
 #define DLTEST_PORT 80
-
-typedef struct {
-    uint8_t  mac[6];
-    uint8_t  pad[2];
-    uint32_t ip;
-    uint32_t mask;
-    uint32_t gateway;
-} netcfg_info_t;
 
 static int g_con = 2;
 
@@ -57,18 +52,6 @@ static void con_hex64(uint64_t n)
     con(b);
 }
 
-static int armed(void)
-{
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    int n = (int)read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    return strstr(buf, "dltest") != 0;
-}
-
 static uint64_t now_ms(void)
 {
     struct timespec ts;
@@ -76,25 +59,46 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+/* The probe hashes a raw file. Zero means the server omitted Content-Length
+ * and closes the connection at the end of the response. */
+static int valid_headers(char *line, uint64_t *expected)
+{
+    if (probe_http_status(line) != 200) return 0;
+    char *end = strstr(line, "\r\n");
+    for (line = end + 2; *line; line = end + 2) {
+        end = strstr(line, "\r\n");
+        if (!end) return 0;
+        *end = '\0';
+        char *value = strchr(line, ':');
+        if (!value || value == line || strpbrk(line, "\r\n")) return 0;
+        *value++ = '\0';
+        if (strpbrk(line, " \t") || !strcasecmp(line, "Transfer-Encoding")) return 0;
+        if (strcasecmp(line, "Content-Length")) continue;
+        value += strspn(value, " \t");
+        if (*expected || *value < '0' || *value > '9') return 0;
+        errno = 0;
+        char *tail;
+        *expected = strtoull(value, &tail, 10);
+        if (errno || !*expected || tail[strspn(tail, " \t")]) return 0;
+    }
+    return 1;
+}
+
 int
 main(void)
 {
-    if (!armed())
+    if (!boot_has_token("dltest"))
         return 0;
 
     int c = open("/dev/console", O_WRONLY);
     if (c >= 0) g_con = c;
 
-    /* Wait up to 30s for DHCP. */
     netcfg_info_t info;
-    int i;
-    for (i = 0; i < 30; i++) {
-        memset(&info, 0, sizeof(info));
-        (void)syscall(SYS_NETCFG, 1, (long)&info, 0, 0);
-        if (info.ip != 0) break;
-        sleep(1);
+    if (netcfg_wait_ip(&info) < 0) {
+        con(errno == ETIMEDOUT ? "[DLTEST] no IP after 30s\n"
+                               : "[DLTEST] netcfg query failed\n");
+        return 1;
     }
-    if (info.ip == 0) { con("[DLTEST] no IP after 30s\n"); return 1; }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { con("[DLTEST] socket failed\n"); return 1; }
@@ -108,50 +112,56 @@ main(void)
         con("[DLTEST] connect failed\n"); close(fd); return 1;
     }
 
-    const char *req =
+    static const char req[] =
         "GET /ttest.bin HTTP/1.0\r\n"
         "Host: herald.byexec.com\r\n"
         "User-Agent: LoricaOS/dltest\r\n"
         "Connection: close\r\n"
         "\r\n";
-    int rlen = (int)strlen(req);
-    if ((int)send(fd, req, (size_t)rlen, 0) != rlen) {
+    if (tcp_send_all(fd, req, sizeof req - 1) < 0) {
         con("[DLTEST] send failed\n"); close(fd); return 1;
     }
 
     /* Drain the response. Strip headers (up to the first CRLFCRLF), then count
      * and FNV-1a-hash every body byte and time the body transfer. */
-    static uint8_t buf[16384];
+    static char buf[16384 + 1];
     uint64_t fnv   = 0xcbf29ce484222325ULL;
     const uint64_t prime = 0x100000001b3ULL;
-    uint64_t body  = 0;
+    uint64_t body = 0, expected = 0;
     int      in_body = 0;
-    int      hdr_match = 0;   /* state machine over \r\n\r\n */
+    size_t   used = 0;
     uint64_t t0 = 0;
-    int n;
-    while ((n = (int)recv(fd, buf, sizeof(buf), 0)) > 0) {
-        int j = 0;
+    ssize_t n;
+    while ((n = tcp_recv(fd, buf + used, sizeof buf - 1 - used)) > 0) {
+        size_t total = used + (size_t)n, j = 0;
         if (!in_body) {
-            for (; j < n; j++) {
-                char ch = (char)buf[j];
-                if (ch == '\r') continue;
-                if (ch == '\n') {
-                    if (++hdr_match == 2) { in_body = 1; j++; break; }
-                } else {
-                    hdr_match = 0;
-                }
+            /* Retain split headers. Only the last three previous bytes can
+             * start a delimiter that ends in this read. */
+            buf[total] = '\0';
+            char *end = strstr(buf + (used > 3 ? used - 3 : 0), "\r\n\r\n");
+            if (!end) {
+                if (total == sizeof buf - 1) break;
+                used = total;
+                continue;
             }
-            if (in_body) t0 = now_ms();
+            end[2] = '\0';
+            if (memchr(buf, 0, (size_t)(end - buf)) || !valid_headers(buf, &expected)) break;
+            j = (size_t)(end - buf) + 4;
+            used = 0;
+            in_body = 1;
+            t0 = now_ms();
         }
-        if (in_body) {
-            for (; j < n; j++) {
-                fnv = (fnv ^ buf[j]) * prime;
-                body++;
-            }
-        }
+        body += total - j;
+        if (expected && body > expected) break;
+        for (; j < total; j++) fnv = (fnv ^ (uint8_t)buf[j]) * prime;
     }
     uint64_t t1 = now_ms();
     close(fd);
+    if (n < 0) { con("[DLTEST] recv failed\n"); return 1; }
+    if (!in_body || !body || (expected && body != expected)) {
+        con("[DLTEST] invalid or incomplete response\n");
+        return 1;
+    }
 
     uint64_t ms  = (t0 && t1 > t0) ? (t1 - t0) : 1;
     uint64_t bps = body * 1000u / ms;

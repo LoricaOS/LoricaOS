@@ -17,9 +17,8 @@ is_first_token(const char *buf, int pos)
 
 /*
  * extract_prefix — extract the word being completed at cursor position.
- * Returns start index of the word in buf.
  */
-static int
+static void
 extract_prefix(const char *buf, int pos, char *prefix, int plen)
 {
     int start = pos;
@@ -31,7 +30,6 @@ extract_prefix(const char *buf, int pos, char *prefix, int plen)
         wlen = plen - 1;
     memcpy(prefix, &buf[start], wlen);
     prefix[wlen] = '\0';
-    return start;
 }
 
 /*
@@ -84,7 +82,8 @@ void
 complete(char *buf, int *pos, int *len, const char *prompt)
 {
     char prefix[256];
-    int word_start = extract_prefix(buf, *pos, prefix, sizeof(prefix));
+    (void)prompt;
+    extract_prefix(buf, *pos, prefix, sizeof(prefix));
     int plen = (int)strlen(prefix);
     int first_token = is_first_token(buf, *pos);
 
@@ -93,13 +92,9 @@ complete(char *buf, int *pos, int *len, const char *prompt)
 
     if (first_token) {
         /* Builtin completion */
-        static const char *builtins[] = {
-            "cd", "exit", "help", "export", "env",
-            "caps", "sandbox", "grant", NULL
-        };
-        for (int bi = 0; builtins[bi] && ncands < MAX_CANDIDATES; bi++) {
-            if (plen == 0 || strncmp(builtins[bi], prefix, plen) == 0) {
-                candidates[ncands] = strdup(builtins[bi]);
+        for (int bi = 0; sh_builtins[bi] && ncands < MAX_CANDIDATES; bi++) {
+            if (plen == 0 || strncmp(sh_builtins[bi], prefix, plen) == 0) {
+                candidates[ncands] = strdup(sh_builtins[bi]);
                 if (candidates[ncands])
                     ncands++;
             }
