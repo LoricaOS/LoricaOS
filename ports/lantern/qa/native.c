@@ -3,7 +3,9 @@
  * runs also allow NET_SOCKET for the policy-selected networking helper.
  * Only the serial console is copied into the new fd table. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/wait.h>
@@ -68,6 +70,12 @@ static int launch(void)
     char *env[] = {
 #ifdef LANTERN_BROWSER
         "LANTERN_INTERACTIVE=1",
+#ifdef LANTERN_FAULT_TEST
+        "LANTERN_FAULT_TEST=1",
+#endif
+#ifdef LANTERN_SOAK
+        "WEBKIT_DEBUG=ProcessSwapping,ProcessPrewarming",
+#endif
         /* Attribute GIO connections to WebKit's helper in the serial log. */
         "G_MESSAGES_DEBUG=GLib-GIO",
 #else
@@ -115,12 +123,30 @@ int main(void)
 #ifdef LANTERN_SOAK
     sleep(3); /* Let the desktop and startup chime settle. */
     sample("baseline");
-    for (int i = 0; i < 2; ++i) {
+#ifdef LANTERN_FAULT_TEST
+    int launches = 10;
+#else
+    int launches = 2;
+#endif
+    for (int i = 0; i < launches; ++i) {
         if (launch()) return 1;
         /* Helpers can outlive the launcher. The host checks their exits
          * before accepting the settled sample or the next launch. */
         for (int j = 0; j < 12; ++j) {
             sleep(1);
+            if (j == 11) {
+                DIR *tmp = opendir("/tmp");
+                if (!tmp) return 1;
+                struct dirent *entry;
+                while ((entry = readdir(tmp))) {
+                    if (!strncmp(entry->d_name, "lantern.", 8)) {
+                        fprintf(stderr, "[LANTERN-QA] Leftover %s\n", entry->d_name);
+                        closedir(tmp);
+                        return 1;
+                    }
+                }
+                closedir(tmp);
+            }
             sample(j == 11 ? "closed" : "closing");
         }
     }

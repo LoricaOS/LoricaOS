@@ -71,6 +71,42 @@ class TestSoak(unittest.TestCase):
         self.assertEqual(trace.results["over_budget"], [4, 5])
         self.assertEqual(trace.processes(), {})
 
+    def test_settlement_before_warmup(self):
+        trace = Trace(dict(samples=[], over_budget=[], process_failures=[]))
+        trace.line("[LANTERN-QA] sample 1 baseline 3103904 KiB")
+        trace.line("[PROC] exec pid=24 ppid=16 /usr/lib/wpe/WPEWebProcess")
+        trace.line("[LANTERN-QA] sample 2 running 2441920 KiB")
+        trace.settled(dict(step="launch"), trace.samples[-1])
+        trace.line("[PROC] exec pid=55 ppid=16 /usr/lib/wpe/WPEWebProcess")
+        trace.line("[LANTERN-QA] sample 3 running 1841460 KiB")
+        record = dict(step="cross-site")
+        trace.settled(record, trace.samples[-1])
+        self.assertEqual(record["initial_loss_kib"], 600460)
+        self.assertEqual(trace.results["over_budget"], [3])
+        self.assertEqual(trace.results["process_failures"],
+                         [dict(step="cross-site", web=["24", "55"])])
+        trace.line("[PROC] exit pid=24 ppid=16 /usr/lib/wpe/WPEWebProcess")
+        trace.line("[LANTERN-QA] sample 4 running 2441920 KiB")
+        trace.settled(dict(step="back"), trace.samples[-1])
+        self.assertEqual(len(trace.results["process_failures"]), 1)
+        self.assertEqual(trace.results["over_budget"], [3])
+
+    def test_fault_scope(self):
+        trace = Trace(dict(samples=[]))
+        trace.line("[lantern] slot keeper pid=15")
+        self.assertEqual(trace.processes(), {"15": "slot keeper"})
+        trace.fault = "web"
+        trace.line("[lantern-view] Web process stopped (reason 0)")
+        trace.line("[PROC] exec pid=16 ppid=14 /bin/lantern-view")
+        with self.assertRaises(RuntimeError):
+            trace.line("[PROC] exit pid=16 ppid=14 /bin/lantern-view")
+        trace.fault = "view"
+        trace.expected_exits = {"16"}
+        trace.line("[PROC] exec pid=16 ppid=14 /bin/lantern-view")
+        trace.line("[PROC] exit pid=16 ppid=14 /bin/lantern-view")
+        with self.assertRaises(RuntimeError):
+            trace.line("[LANTERN-QA] Leftover lantern.running")
+
     def test_missing_and_faults(self):
         for line in ("[LANTERN-QA] sample 2 running 1000 KiB", "[LANTERN-QA] Missing MemFree",
                      "[LANTERN-QA] sample 1 running 1000 KiB", "[PANIC]", "[MMAP] OOM",

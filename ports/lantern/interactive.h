@@ -17,7 +17,9 @@
 
 enum { L_MOVE = 1, L_BUTTON, L_SCROLL, L_KEY, L_GO, L_BACK, L_FORWARD,
        L_RELOAD, L_ACK, L_CLOSE, L_FRAME, L_LOCATION, L_ERROR, L_RESIZE,
-       L_SAVE_PAGE, L_DOCUMENT };
+       L_SAVE_PAGE, L_DOCUMENT, L_ALIVE };
+/* Only the shell can ask the launcher to replace a disconnected view. */
+enum { L_RELAUNCH = 75 };
 /* L_SAVE_PAGE.x is the navigation seen by the user. L_DOCUMENT.value
  * is a positive byte count or a negative error (no ACK on errors).
  * The shell selects an extension from .x and owns the destination. */

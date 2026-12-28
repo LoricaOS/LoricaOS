@@ -10,7 +10,8 @@ static WPEView *platform;
 static struct frame_stream stream;
 static int channel;
 static lantern_msg location, error;
-static bool failed, crashed;
+static bool failed, crashed, stalled;
+static gint64 next_alive, next_probe, probe_started;
 static char retry_uri[sizeof location.text];
 static unsigned navigation;
 
@@ -121,6 +122,8 @@ static void terminated(WebKitWebView *view, WebKitWebProcessTerminationReason re
     (void)unused;
     fprintf(stderr, "[lantern-view] Web process stopped (reason %d)\n", reason);
     crashed = true;
+    if (!retry_uri[0] && https_url(location.text))
+        g_strlcpy(retry_uri, location.text, sizeof retry_uri);
     report_error("Web process stopped. Reload to try again.");
 }
 
@@ -145,11 +148,22 @@ static void history_changed(WebKitBackForwardList *list, WebKitBackForwardListIt
 /* WPE headless retains its committed buffer until the next render. Keep
  * only the newest one while Lumen owns the shared viewport. */
 static WPEBufferSHM *latest;
-static bool committed, have_shm, snapshot_pending;
+static bool committed, have_shm;
+static GCancellable *snapshot;
 static int snapshot_generation;
-static gint64 next_snapshot;
+static gint64 next_snapshot, snapshot_started;
 static unsigned frames;
 static void refresh(void);
+
+static void cancel_snapshot(void)
+{
+    GCancellable *old = g_steal_pointer(&snapshot);
+    snapshot_started = 0;
+    if (old) {
+        g_cancellable_cancel(old);
+        g_object_unref(old);
+    }
+}
 
 /* Save the current main resource without reissuing the page request.
  * The view's private profile is not the desktop user's home. The shell
@@ -218,7 +232,9 @@ static void load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer un
         ++navigation;
         retry_uri[0] = 0;
         stream_reset(&stream);
-        failed = committed = have_shm = false;
+        failed = committed = have_shm = stalled = false;
+        probe_started = 0;
+        cancel_snapshot();
         error.type = 0;
         g_clear_object(&latest);
     }
@@ -238,11 +254,13 @@ static void load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer un
             char message[64];
             snprintf(message, sizeof message, "HTTP response %u", status);
             report_error(message);
-        } else if (stream.first) {
+        } else {
+            crashed = false;
+            if (!stream.first) return;
             /* A process swap may finish loading before its first paint.
              * Request a visible snapshot now unless a buffer is ready. */
             fprintf(stderr, "[lantern-view] awaiting document %u (stream %d, snapshot %d)\n",
-                    navigation, stream.state, snapshot_pending);
+                    navigation, stream.state, snapshot != NULL);
             next_snapshot = 0;
             refresh();
         }
@@ -254,6 +272,10 @@ static void rendered(WPEView *view, WPEBuffer *buffer, gpointer unused)
     (void)view;
     (void)unused;
     if (!committed || failed) return;
+#ifdef LANTERN_FAULT_TEST
+    /* Exercise the fallback even if WPE supplies an ARGB buffer. */
+    return;
+#endif
     have_shm = WPE_IS_BUFFER_SHM(buffer) &&
         wpe_buffer_get_width(buffer) == stream.width && wpe_buffer_get_height(buffer) == stream.height &&
         wpe_buffer_shm_get_format(WPE_BUFFER_SHM(buffer)) == WPE_PIXEL_FORMAT_ARGB8888;
@@ -277,8 +299,15 @@ static void snapshot_ready(GObject *object, GAsyncResult *async, gpointer id)
 {
     GError *cause = NULL;
     WebKitImage *image = webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(object), async, &cause);
-    snapshot_pending = false;
-    if (page && !failed && !have_shm && GPOINTER_TO_UINT(id) == navigation &&
+    /* Cancellation can complete after a replacement page's first request. */
+    if (GPOINTER_TO_UINT(id) != navigation) {
+        g_clear_error(&cause);
+        g_clear_object(&image);
+        return;
+    }
+    g_clear_object(&snapshot);
+    snapshot_started = 0;
+    if (page && !failed && !have_shm &&
         snapshot_generation == stream.generation && stream.state == WRITABLE) {
         /* The content process can finish an old-size paint after the
          * platform has resized. Only publish the requested rectangle. */
@@ -298,14 +327,15 @@ static void refresh(void)
     if (latest) {
         copy_frame(wpe_buffer_shm_get_data(latest), wpe_buffer_shm_get_stride(latest));
         g_clear_object(&latest);
-    } else if (!have_shm && !snapshot_pending && g_get_monotonic_time() >= next_snapshot) {
+    } else if (!have_shm && !snapshot && g_get_monotonic_time() >= next_snapshot) {
         /* No usable platform buffer. Limit the asynchronous fallback to
          * one request in flight, sampling idle pages for timer changes. */
-        snapshot_pending = true;
+        snapshot = g_cancellable_new();
+        snapshot_started = g_get_monotonic_time();
         snapshot_generation = stream.generation;
         next_snapshot = g_get_monotonic_time() + 250000;
         webkit_web_view_get_snapshot(page, WEBKIT_SNAPSHOT_REGION_VISIBLE,
-            WEBKIT_SNAPSHOT_OPTIONS_NONE, NULL, snapshot_ready, GUINT_TO_POINTER(navigation));
+            WEBKIT_SNAPSHOT_OPTIONS_NONE, snapshot, snapshot_ready, GUINT_TO_POINTER(navigation));
     }
 }
 
@@ -336,6 +366,18 @@ static void input(const lantern_msg *m)
                     m->down ? "button down" : "button up", m->x, m->y);
     }
     if (m->type == L_KEY) {
+#ifdef LANTERN_FAULT_TEST
+        if (!m->down && (m->value == 'v' || m->value == 'w' || m->value == 'h')) return;
+        if (m->down && m->value == 'v') {
+            fprintf(stderr, "[lantern-qa] injecting view exit\n");
+            _exit(42);
+        }
+        if (m->down && (m->value == 'w' || m->value == 'h')) {
+            WebKitUserMessage *fault = webkit_user_message_new(m->value == 'w' ? "exit" : "stall", NULL);
+            webkit_web_view_send_message_to_page(page, fault, NULL, NULL, NULL);
+            return;
+        }
+#endif
         if (m->value <= 0 || m->x < 0 || m->x > 767) return;
         dispatch(wpe_event_keyboard_new(m->down ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP,
             platform, WPE_INPUT_SOURCE_KEYBOARD, time, buttons | keys, m->x ? m->x + 8 : 0, m->value));
@@ -383,6 +425,42 @@ static int resize(void)
     return 0;
 }
 
+/* A static page need never repaint. Ask its main thread for a cheap
+ * asynchronous reply in an isolated world, independently of the view
+ * heartbeat. Never queue a backlog of probes behind a busy script. */
+static void probe_done(GObject *object, GAsyncResult *result, gpointer id)
+{
+    GError *cause = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(object), result, &cause);
+    g_clear_object(&value);
+    g_clear_error(&cause);
+    if (page && GPOINTER_TO_UINT(id) == navigation) probe_started = 0;
+}
+
+static int watchdog(void)
+{
+    gint64 now = g_get_monotonic_time();
+    if (now >= next_alive) {
+        int rc = lantern_send(channel, &(lantern_msg){ .type=L_ALIVE });
+        if (rc < 0) return -1;
+        if (rc) next_alive = now + 2 * G_USEC_PER_SEC;
+    }
+    if (!committed || failed || webkit_web_view_is_loading(page)) return 0;
+    if ((probe_started && now - probe_started >= 30 * G_USEC_PER_SEC) ||
+        (snapshot_started && now - snapshot_started >= 30 * G_USEC_PER_SEC)) {
+        stalled = true;
+        g_strlcpy(retry_uri, location.text, sizeof retry_uri);
+        report_error("Web process unresponsive. Reload to retry or close.");
+    } else if (!probe_started && now >= next_probe) {
+        probe_started = now;
+        next_probe = now + 5 * G_USEC_PER_SEC;
+        webkit_web_view_evaluate_javascript(page, "0", 1, "LanternWatchdog", NULL,
+                                             NULL, probe_done, GUINT_TO_POINTER(navigation));
+    }
+    return 0;
+}
+
 /* Bound each input batch to leave time for WebKit IPC and drawing. */
 static int pump(void)
 {
@@ -416,6 +494,7 @@ static int pump(void)
         case L_RELOAD:
             if (failed && retry_uri[0]) {
                 g_strlcpy(m.text, retry_uri, sizeof m.text);
+                if (stalled) webkit_web_view_stop_loading(page);
                 navigate(m.text);
             } else webkit_web_view_reload(page);
             break;
@@ -427,6 +506,7 @@ static int pump(void)
         }
     }
     if (resizing && resize()) return -1;
+    if (watchdog()) return -1;
     if (document.ready && stream.state == WRITABLE) {
         int rc = stream_document(&stream,channel,document.kind,document.bytes,document.size);
         if (rc <= 0) return rc;
@@ -484,6 +564,9 @@ int run_browser(WebKitWebView *view, GMainLoop *loop, const char *url, int fd, u
                      G_CALLBACK(history_changed), loop);
     g_signal_connect(platform, "buffer-rendered", G_CALLBACK(rendered), loop);
     WebKitSettings *settings = webkit_web_view_get_settings(view);
+    /* Keep the history list without pinning the old site's page and
+     * process in the back/forward cache. */
+    webkit_settings_set_enable_page_cache(settings, FALSE);
     /* After a process swap the headless view can present only visible
      * snapshots. Keep wheel scrolling on the page thread so it updates
      * the same scroll position that those snapshots paint. Discrete
@@ -494,12 +577,10 @@ int run_browser(WebKitWebView *view, GMainLoop *loop, const char *url, int fd, u
         webkit_settings_set_feature_enabled(settings, threaded, FALSE);
     webkit_feature_list_unref(features);
     webkit_settings_set_enable_smooth_scrolling(settings, FALSE);
-    /* There is no native window manager to focus a headless WPEView. */
-    wpe_view_focus_in(platform);
+    /* Leave focus to WPE and the actual field click. */
     g_timeout_add(16, tick, loop);
     navigate(url);
     g_main_loop_run(loop);
-    wpe_view_focus_out(platform);
     /* Keep any remaining WebKit cleanup callbacks away from the shell
      * channel. A pending snapshot callback also checks page before use. */
     g_signal_handlers_disconnect_by_data(view, loop);
@@ -507,6 +588,7 @@ int run_browser(WebKitWebView *view, GMainLoop *loop, const char *url, int fd, u
     g_signal_handlers_disconnect_by_data(platform, loop);
     g_clear_object(&latest);
     page = NULL;
+    cancel_snapshot();
     if (document.request) g_cancellable_cancel(document.request);
     g_clear_object(&document.request);
     g_clear_pointer(&document.bytes,g_free);

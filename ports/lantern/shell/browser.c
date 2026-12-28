@@ -35,6 +35,8 @@ typedef struct {
     lantern_msg pending[3];
     int count, ack;
     int navigation, waiting, have_frame;
+    int disconnected;
+    time_t deadline, alive, blocked;
     unsigned presented;
     uint32_t *pixels;
 } browser;
@@ -44,8 +46,18 @@ static int page_visible(const browser *b)
     return b->have_frame && !b->waiting && !b->error[0];
 }
 
+static time_t seconds(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
+}
+
 static void queue(browser *b, lantern_msg m)
 {
+    if (m.type == L_GO || m.type == L_BACK || m.type == L_FORWARD ||
+        m.type == L_RELOAD || m.type == L_RESIZE)
+        b->deadline = seconds() + 120;
     b->pending[b->count++] = m;
 }
 
@@ -487,6 +499,9 @@ static int receive(browser *b, int channel, const uint32_t *shared, lumen_window
     int rc = lantern_recv(channel, &m);
     if (rc <= 0) return rc;
     switch (m.type) {
+    case L_ALIVE:
+        b->alive = seconds();
+        return 0;
     case L_DOCUMENT: {
         if (!b->saving || b->ack) return -1;
         b->saving = 0;
@@ -523,6 +538,7 @@ static int receive(browser *b, int channel, const uint32_t *shared, lumen_window
             return 0;
         memcpy(b->pixels, shared, (size_t)m.x * m.y * sizeof(*shared));
         if (!b->error[0]) b->have_frame = 1;
+        if (!b->waiting && !(b->flags & L_LOADING)) b->deadline = 0;
         break;
     case L_LOCATION:
         /* The URI may change before WebKit starts the next document. Old
@@ -538,10 +554,13 @@ static int receive(browser *b, int channel, const uint32_t *shared, lumen_window
             b->waiting = 1;
         }
         b->flags = m.value;
+        if (!b->waiting && b->have_frame && !(b->flags & L_LOADING)) b->deadline = 0;
+        else if (!b->deadline) b->deadline = seconds() + 120;
         b->error[0] = 0;
         if (m.text[0]) strcpy(b->location, m.text);
         break;
     case L_ERROR:
+        b->deadline = 0;
         b->flags &= ~L_LOADING;
         b->have_frame = b->waiting = 0;
         strcpy(b->error, m.text[0] ? m.text : "WebKit could not load this address");
@@ -553,9 +572,46 @@ static int receive(browser *b, int channel, const uint32_t *shared, lumen_window
     return m.type == L_FRAME && page_visible(b);
 }
 
+static void warning(browser *b, const char *reason)
+{
+    b->flags = b->have_frame = b->waiting = 0;
+    b->deadline = 0;
+    b->notice = NULL;
+    strcpy(b->error, reason);
+    fprintf(stderr, "[LANTERN] %s\n", reason);
+    b->repaint = 1;
+}
+
+/* Don't depend on the GLib loop to diagnose its own failure. The original
+ * view has no heartbeat, so arm that check only after the first one. */
+static void check_view(browser *b)
+{
+    time_t now = seconds();
+    if (b->count && !b->blocked) b->blocked = now;
+    if (!b->count) b->blocked = 0;
+    if ((b->alive && now - b->alive >= 45) || (b->blocked && now - b->blocked >= 45)) {
+        b->count = 0;
+        b->blocked = b->alive = 0;
+        warning(b, "View unresponsive. Retry with Reload or close.");
+    } else if (b->deadline && now >= b->deadline) {
+        warning(b, b->navigation ? "Page timed out. Reload to retry or close."
+                                 : "Startup timed out. Reload to retry or close.");
+    }
+}
+
+static void disconnected(browser *b, int *channel)
+{
+    close(*channel);
+    *channel = -1;
+    b->count = b->ack = b->saving = 0;
+    b->disconnected = 1;
+    warning(b, "View stopped. Reload to relaunch or close.");
+}
+
 int browser_run(lumen_window_t *win, const char *url)
 {
     int channel = lantern_channel();
+    int supervisor = getenv("LANTERN_SUPERVISOR") ? lantern_descriptor("LANTERN_SUPERVISOR") : -1;
     uint32_t *shared = lantern_pixels(0);
     browser *b = calloc(1, sizeof(*b));
     int rc = 1;
@@ -565,9 +621,11 @@ int browser_run(lumen_window_t *win, const char *url)
     }
     snprintf(b->location, sizeof(b->location), "%s", url);
     b->flags = L_LOADING;
+    b->deadline = seconds() + 120;
     b->initial_width = win->w > L_WIDTH ? win->w : L_WIDTH;
     b->viewport = (glyph_rect_t){ 0, BAR, L_WIDTH, L_HEIGHT };
-    if (layout(b, win) < 0 || flush(b, channel) < 0) goto out;
+    if (layout(b, win) < 0) goto out;
+    if (flush(b, channel) < 0) disconnected(b, &channel);
     if (paint(b, win)) goto out;
     for (;;) {
         /* Wait on both sources so a quiet desktop never stalls a page and
@@ -575,17 +633,20 @@ int browser_run(lumen_window_t *win, const char *url)
          * the renderer starts up, retaining each frame ACK on EAGAIN. */
         struct pollfd fds[] = {
             { .fd=b->count ? -1 : win->fd, .events=POLLIN },
-            { .fd=channel, .events=POLLIN | ((b->count || b->ack) ? POLLOUT : 0) }
+            { .fd=channel, .events=POLLIN | ((b->count || b->ack) ? POLLOUT : 0) },
+            { .fd=supervisor, .events=POLLIN }
         };
-        int n = poll(fds, 2, -1);
+        int n = poll(fds, 3, 1000);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 || (fds[1].revents & (POLLERR|POLLHUP|POLLNVAL))) break;
+        if (n < 0 || fds[2].revents) break;
+        if (fds[1].revents & (POLLERR|POLLHUP|POLLNVAL)) disconnected(b, &channel);
         if (fds[0].revents) {
             lumen_event_t e;
             int got = lumen_poll_event(win->fd, &e);
             if (got < 0 || (!got && (fds[0].revents & (POLLERR|POLLHUP|POLLNVAL)))) break;
             if (got) {
                 if (e.type == LUMEN_EV_CLOSE_REQUEST) {
+                    if (b->disconnected) { rc = 0; break; }
                     int sent = close_view(b, channel);
                     if (sent > 0) rc = 0;
                     if (!sent) {
@@ -608,8 +669,26 @@ int browser_run(lumen_window_t *win, const char *url)
                 if (e.type == LUMEN_EV_KEY && e.key.pressed) key(b, e.key.keycode);
             }
         }
-        int frame = (fds[1].revents & POLLIN) ? receive(b, channel, shared, win) : 0;
-        if (frame < 0 || flush(b, channel) < 0) break;
+        int frame = 0;
+        if (b->disconnected) {
+            for (int i = 0; i < b->count; ++i) {
+                if (b->pending[i].type != L_RELOAD && b->pending[i].type != L_GO) continue;
+                lantern_msg retry = { .type=L_GO };
+                strcpy(retry.text, b->location);
+                if (lantern_send(supervisor, &retry) == 1) {
+                    rc = L_RELAUNCH;
+                    goto out;
+                }
+                warning(b, "Cannot relaunch. Close and reopen Lantern.");
+            }
+            b->count = 0;
+        } else {
+            if (fds[1].revents & POLLIN) frame = receive(b, channel, shared, win);
+            if (frame < 0 || flush(b, channel) < 0) {
+                disconnected(b, &channel);
+                frame = 0;
+            } else check_view(b);
+        }
         if (b->repaint && paint(b, win)) break;
         if (frame) {
             ++b->presented;
@@ -620,6 +699,7 @@ int browser_run(lumen_window_t *win, const char *url)
     }
     if (rc) fprintf(stderr, "[LANTERN] renderer or display disconnected\n");
 out:
+    if (supervisor >= 0) close(supervisor);
     if (channel >= 0) close(channel);
     if (shared) munmap(shared, L_CAPACITY);
     if (b) { free(b->pixels); free(b); }

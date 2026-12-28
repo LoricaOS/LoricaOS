@@ -233,6 +233,9 @@ int main(int argc, char **argv)
 {
     const char *native = getenv("LANTERN_AEGIS_QA");
     const char *interactive = getenv("LANTERN_INTERACTIVE");
+#ifdef LANTERN_FAULT_TEST
+    if (!interactive || g_strcmp0(getenv("LANTERN_FAULT_TEST"), "1")) return EXIT_FAILURE;
+#endif
     uint32_t *pixels = NULL;
     if (native || interactive) {
         if ((native && interactive) || strcmp(native ? native : interactive, "1") || !baseline_caps()) {
@@ -292,6 +295,11 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    if (getenv("LANTERN_LAUNCHED")) {
+        char *cache = g_build_filename(g_get_user_cache_dir(), "fontconfig", NULL);
+        if (mkdir(cache, 0700) && errno != EEXIST) perror("[lantern-view] font cache");
+        g_free(cache);
+    }
     setenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1", 1);
     fprintf(stderr, "[lantern-view] WPE %u.%u.%u, headless %dx%d\n",
             webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
@@ -312,6 +320,13 @@ int main(int argc, char **argv)
      * on the default context and stays isolated from normal navigation. */
     WebKitWebContext *context = interactive ? webkit_web_context_new() :
         g_object_ref(webkit_web_context_get_default());
+    /* Configure the pool before creating its first page or helper. Keep
+     * process swaps, but don't retain idle site processes for reuse. */
+    if (interactive)
+        webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+#ifdef LANTERN_FAULT_TEST
+    webkit_web_context_set_web_process_extensions_directory(context, "/lib/lantern/qa");
+#endif
     WebKitNetworkSession *session = webkit_network_session_new_ephemeral();
     WebKitWebView *view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
                                       "web-context", context, "display", display,

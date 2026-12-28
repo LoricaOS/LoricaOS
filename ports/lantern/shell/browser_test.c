@@ -195,6 +195,38 @@ static void close_under_pressure(int fd, const char *font, int drain)
     close(view);
 }
 
+static void view_exit(int fd, const char *font, int retry)
+{
+    int control[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+    descriptor("LANTERN_SUPERVISOR", control[1]);
+    size_t padding;
+    pid_t child = start_browser(fd, font, &padding, 1);
+    unsetenv("LANTERN_SUPERVISOR");
+    close(control[1]);
+    painted();
+    const char *last = "https://example.net/final";
+    lantern_msg location = { .type=L_LOCATION, .x=2 };
+    strcpy(location.text, last);
+    assert(lantern_send(view, &location) == 1);
+    project(last);
+    painted();
+    close(view);
+    painted(); /* A visible error, with the Lumen event loop still alive. */
+    if (retry) {
+        press(18);
+        lantern_msg request;
+        assert(recv(control[0], &request, sizeof request, MSG_PEEK) > 0);
+        assert(lantern_recv(control[0], &request) == 1);
+        assert(request.type == L_GO && !strcmp(request.text, last));
+    } else event((lumen_event_t){ .type=LUMEN_EV_CLOSE_REQUEST });
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    assert(WEXITSTATUS(status) == (retry ? L_RELAUNCH : 0));
+    close(desktop);
+    close(control[0]);
+}
+
 static void resize(int w, int h)
 {
     event((lumen_event_t){ .type=LUMEN_EV_RESIZED, .resized={ .new_w=w, .new_h=h } });
@@ -383,6 +415,8 @@ int main(int argc, char **argv)
     assert(fd >= 0 && !ftruncate(fd, L_CAPACITY));
     close_under_pressure(fd, argv[2], 1);
     close_under_pressure(fd, argv[2], 0);
+    view_exit(fd, argv[2], 0);
+    view_exit(fd, argv[2], 1);
     uint32_t *shared = mmap(NULL, L_CAPACITY, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
     assert(shared != MAP_FAILED);
     check_projects(fd, argv[2]);

@@ -54,6 +54,22 @@ view="$PWD/build/lantern/lantern-view"
 SYSROOT="$runtime/sysroot" OUT="$view" sh ports/lantern/view/build.sh
 make -C ports/lantern/shell
 python3 -B ports/lantern/qa/test_soak.py
+```
+
+For a bundle staged before the Fontconfig change, make a separate runtime
+copy and update its cache configuration. The launcher now gives Fontconfig
+a writable directory under the temporary profile.
+
+```sh
+copy=$(mktemp -d)/wpe
+cp -a "$runtime" "$copy"
+install -m 0644 ports/lantern/engine/fonts.conf "$copy/bundle/lib/lantern/etc/fonts.conf"
+runtime=$copy
+```
+
+Run the short regression or the longer soak on new media.
+
+```sh
 python3 -B ports/lantern/qa/run.py browser build/lantern/short \
   --kernel "$KERNEL" --runtime "$runtime" --view "$view" --soak
 python3 -B ports/lantern/qa/run.py browser build/lantern/long \
@@ -65,11 +81,12 @@ launch and one relaunch. Each cycle follows links between atlas.test and
 birch.test, uses Back and Forward, types into a form, reloads, maximizes
 and restores, opens a 404, and navigates out of the error via Ctrl+L.
 The first cycle also sends two real PS/2 wheel ticks each way on both
-long pages. The header reports the DOM wheel direction and scroll position.
+long pages. After Forward it checks typed input and repeats both directions
+with the field focused. The header reports the DOM wheel direction and scroll position.
 The test checks the direction indicator and tracks a color boundary in
 the page from 320 px up by at least 24 px and back to 320 px.
 
-Only the soak disk uses the fixture names and a temporary test CA in
+Only the local soak and fault-recovery disks use the fixture names and a temporary test CA in
 place of the public roots. QEMU restricts outbound networking and forwards
 10.0.2.100:443 to the local [HTTPS responder](qa/fixture.py). The browser
 still validates certificates and hostnames. Private keys stay in a temporary
@@ -82,26 +99,61 @@ runs. Navigation records index the one-based samples. Compare the first
 `cross-site` record with later ones. `load_to_frame_ms` measures host time
 between observing WebKit's load start and the shell's first presentation
 for that document, polling serial every 50 ms. `trigger_to_frame_ms` also
-includes delays before WebKit reports the start. The 404 ends at the
+includes delays before WebKit reports the start. Compare `web_exec_ms`
+with `load_start_ms` to see how much startup happens before the load event.
+The 404 ends at the
 shell error instead. Each successful document must show its JS-painted
 color in Lumen. For a baseline comparison, repeat with the original
 `lantern-view` and the same `--ram` (3072 MiB by default, or 2048).
-Scroll and budget failures are recorded and fail the run after collection.
+Scroll, process count, font cache and budget failures fail the run after
+collection so an older view can still provide comparison data.
 
 The broker reads guest MemFree before spawning, once per guest second,
 and through 12 seconds after each launcher exit. The runner derives live
 process counts and browser PIDs from Aegis spawn, exec and exit records.
-It excludes thread forks. Missing samples, crashes, timeouts or leftover
-browser processes fail the test. Loss above 64 MiB fails against the end
-of cycle one during steady use and against the pre-launch baseline after
-each close. No process needs a new grant. Reading other processes' file
+It also tracks the launcher's lock keeper and excludes thread forks.
+Missing samples, crashes, timeouts or leftover processes, locks or profiles
+fail the test. After a site change the runner waits four more guest samples
+and requires exactly one web process. Compare `web_before`, `web_settled`
+and the PID log to distinguish a retained process from a new spare.
+Loss above 64 MiB fails against the initial page at settlement, against
+the end of cycle one continuously during steady use and against the
+pre-launch baseline after each close. No process needs a new grant. Reading other processes' file
 descriptor tables would require PROC_READ and is outside these measurements.
+
+## Local crash and hang test
+
+```sh
+CC=gcc-14 LD=ld python3 -B ports/lantern/qa/run.py browser build/lantern/faults \
+  --kernel "$KERNEL" --runtime "$runtime" --fault-recovery
+```
+
+Use a new output directory. This scenario builds a test view and web
+process extension from the runtime sysroot. It accepts no `--view` override.
+Only that disposable image uses the injection keys and forces fallback
+snapshots. The test types and scrolls on Birch, stalls the web thread for
+55 guest seconds, exits the web process and exits the view in separate
+steps. During the stall it opens Editor and saves a document. It requires
+a visible error, user Reload and the Birch page after each fault. Inspect
+`{stall,web,view}-{detected,recovered}.png` and `stall-editor.png`. Ten
+launch/close cycles check helper exits, profile cleanup and lock release.
+The broker only spawns, waits and observes.
+
+The shell watches startup, load and first paint for 120 seconds, and loss
+of the view heartbeat for 45 seconds. The view checks for an unanswered
+web thread probe or fallback snapshot after 30 seconds. Static content
+does not have to repaint. Reload retries a failed page. If the view died,
+Reload starts a fresh window at the last address. The launcher waits up
+to ten seconds for the view after the interactive shell closes. A separate
+child cleans up when the launcher closes its socket or dies. Neither
+Lantern nor the test broker forces a hung process to exit. A permanent
+stall can outlive the window.
 
 ## Native browsing
 
 * The [broker](qa/native.c) reads the initial address from the image.
   WebKit loads the actual HTTPS origin and its subresources. The browser
-  image outside `--soak` includes no site fixture, relay or fixed demo address. It uses
+  image outside the two local scenarios includes no fixture or relay. It uses
   WebKit's normal TLS validation, the OS CA bundle and an ephemeral session.
   The [resolver](engine/nss_lorica.c) reads the guest's DHCP nameservers.
   It currently supports IPv4 and UDP DNS. Truncated replies fail.
@@ -111,7 +163,9 @@ descriptor tables would require PROC_READ and is outside these measurements.
   frame before returning ownership. Resizing, maximize, restore and snap
   update the WPE viewport and discard stale frames. A document number
   prevents delayed updates from keeping the previous page on screen.
-  Cross-site process startup can take several seconds under emulation.
+  The interactive context uses the document viewer cache model and keeps
+  history without caching live pages. Cross-site process swaps remain
+  enabled. New helpers can take several seconds to start under emulation.
 * The shell supports US keyboard text, arrows and paired presses/releases.
   It has one resizable window, a 1,023-byte address limit and a 4,096-pixel
   per-axis viewport ceiling. The shared buffer limits practical viewports to

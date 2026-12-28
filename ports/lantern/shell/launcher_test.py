@@ -7,6 +7,8 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
+import sys
+import time
 
 SHELL = """#!/bin/sh
 set -eu
@@ -94,4 +96,52 @@ with tempfile.TemporaryDirectory() as directory:
         observed.unlink()
         assert not list(root.glob("lantern.*")), (case, list(root.iterdir()))
         assert "runtime error" not in p.stderr and "Sanitizer" not in p.stderr, p.stderr
+    if sys.platform.startswith("linux"):
+        # Exercise actual fork/exec, view EOF, the private relaunch channel
+        # and lock ownership. No process outside this fixture is signalled.
+        for name in ("lantern-view", "lantern-shell"):
+            path = root / name
+            path.write_text(f"#!{sys.executable}\n" + """
+import os, socket, struct, sys
+from pathlib import Path
+channel = socket.socket(fileno=int(os.environ['LANTERN_CHANNEL']))
+if 'LANTERN_SUPERVISOR' in os.environ:
+    launcher = socket.socket(fileno=int(os.environ['LANTERN_SUPERVISOR']))
+    if os.environ['CASE'] == 'orphan':
+        Path('active').touch()
+        assert not launcher.recv(1)
+    elif sys.argv[1].endswith('/first'):
+        assert not channel.recv(1)
+        launcher.sendall(struct.pack('6i',5,0,0,0,0,0) + b'https://example.org/last')
+        sys.exit(75)
+    else:
+        assert sys.argv[1] == 'https://example.org/last'
+        channel.send(b'close')
+elif sys.argv[1].endswith('/first') and os.environ['CASE'] != 'orphan':
+    sys.exit(42)
+else:
+    data = channel.recv(32)
+    if os.environ['CASE'] != 'orphan':
+        assert data == b'close'
+        Path('last').write_text(sys.argv[1])
+""")
+            path.chmod(0o755)
+        args = [target, "https://example.org/first"]
+        env = dict(os.environ, LANTERN_INTERACTIVE="1", CASE="orphan")
+        with subprocess.Popen(args, cwd=root, env=env, stderr=subprocess.PIPE) as proc:
+            try:
+                for _ in range(200):
+                    if (root/"active").exists():
+                        break
+                    time.sleep(.01)
+                assert (root/"active").exists() and lock.is_dir()
+                assert subprocess.run(args, cwd=root, env=env, timeout=5).returncode == 1
+            finally:
+                proc.terminate()
+                proc.communicate(timeout=5)
+        assert not list(root.glob("lantern.*"))
+        env["CASE"] = "restart"
+        subprocess.run(args, cwd=root, env=env, check=True, timeout=5)
+        assert (root/"last").read_text() == "https://example.org/last"
+        assert not list(root.glob("lantern.*"))
 print("Lantern launcher passed success, cancellation, concurrent launch and failure cases")

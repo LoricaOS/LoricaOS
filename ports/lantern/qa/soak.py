@@ -17,11 +17,11 @@ from qemu_guest import machine
 
 Desktop = runpy.run_path(str(TOOLS/"test-desktop.py"))["Desktop"]
 BUDGET = 64 * 1024  # KiB
-BROWSER = {"lantern", "lantern-shell", "lantern-view", "WPEWebProcess",
+BROWSER = {"lantern", "slot keeper", "lantern-shell", "lantern-view", "WPEWebProcess",
            "WPENetworkProcess", "WPEGPUProcess"}
 FAULT = re.compile(r"\[PANIC\]|\[SIG\] pid |\bOOM\b|ERROR \*\*:|Web process stopped|"
                    r"renderer or display disconnected|interactive channel closed|"
-                   r"\[VIGIL-ERROR\] lantern-qa|\[LANTERN-QA\] (?:Launcher failed|Missing|confined spawn)")
+                   r"\[VIGIL-ERROR\] lantern-qa|\[LANTERN-QA\] (?:Launcher failed|Missing|Leftover|confined spawn)")
 
 
 class Trace:
@@ -32,21 +32,45 @@ class Trace:
         self.live = {}
         self.samples = results["samples"]
         self.closed = 0
-        self.warm = None
+        self.warm = self.initial = None
+        self.fault = None
+        self.expected_exits = set()
         self.closing = False
 
     def processes(self):
         return {pid: name for pid, name in self.live.items() if name in BROWSER}
 
+    def settled(self, record, sample):
+        web = [pid for pid, name in sample["browser"].items() if name == "WPEWebProcess"]
+        record["settled_sample"] = sample["sequence"]
+        record["web_settled"] = web
+        if len(web) != 1:
+            self.results["process_failures"].append(dict(step=record["step"], web=web))
+        if self.initial is None:
+            self.initial = sample["free_kib"]
+        # Keep the original continuous warm and post-close checks too.
+        loss = self.initial - sample["free_kib"]
+        record["initial_loss_kib"] = loss
+        if loss > BUDGET and sample["sequence"] not in self.results["over_budget"]:
+            self.results["over_budget"].append(sample["sequence"])
+
     def line(self, line):
-        if FAULT.search(line):
+        expected = self.fault == "web" and "Web process stopped" in line
+        if "Fontconfig error: No writable cache directories" in line:
+            self.results["font_cache_error"] = True
+        if FAULT.search(line) and not expected:
             raise RuntimeError(line)
+        keeper = re.search(r"\[lantern\] slot keeper pid=(\d+)", line)
+        if keeper:
+            # Unlike WebKit threads, this fork-only child owns a resource.
+            self.live[keeper[1]] = "slot keeper"
         event = re.search(r"\[PROC\] (spawn|exec|exit) pid=(\d+) ppid=\d+ (\S+)", line)
         if event:
             action, pid, path = event.groups()
             if action == "exit":
                 name = self.live.pop(pid, None)
-                if name in BROWSER - {"WPEWebProcess"} and not self.closing:
+                if (name in BROWSER - {"WPEWebProcess"} and not self.closing
+                        and pid not in self.expected_exits):
                     raise RuntimeError("Unexpected process exit: " + line)
             else:
                 self.live[pid] = Path(path).name
@@ -70,7 +94,7 @@ class Trace:
                 raise RuntimeError(f"Unexpected processes after close: {sample}")
             self.closed += 1
             self.closing = False
-            self.warm = None
+            self.warm = self.initial = None
             sample["loss_kib"] = self.samples[0]["free_kib"] - free
         elif phase == "running" and self.warm is not None and not self.closing:
             sample["loss_kib"] = self.warm - free
@@ -162,11 +186,13 @@ class Soak:
             self.vm.command("mouse_button 0")
         elif action == "address":
             self.vm.command("sendkey ret")
-        elif action == "reload":
+        elif action in ("reload", "recover", "restart"):
             self.vm.command("sendkey ctrl-r")
 
         record = dict(step=self.prefix, url=url, document=number)
         self.results["navigations"].append(record)
+        record["web_before"] = [pid for pid, name in self.trace.processes().items()
+                                if name == "WPEWebProcess"]
         status = 404 if url == ERROR else 200
         marker = ("[LANTERN] HTTP response 404\n" if url == ERROR else
                   f"[LANTERN] presented frame 1 document {number}\n")
@@ -174,6 +200,9 @@ class Soak:
         def presented():
             log = self.log[start:]
             now = time.monotonic()
+            if "web_exec_ms" not in record and re.search(
+                    r"\[PROC\] exec pid=\d+ ppid=\d+ \S+/WPEWebProcess\b", log):
+                record["web_exec_ms"] = round((now-trigger)*1000)
             if "[lantern-view] load event 0 " in log:
                 record.setdefault("load_start_ms", round((now-trigger)*1000))
             if marker in log and "load_start_ms" in record:
@@ -202,6 +231,12 @@ class Soak:
                 "WPEWebProcess"}.issubset(sample["browser"].values()):
             raise RuntimeError(f"Incomplete running sample: {sample}")
         record["sample"] = sample["sequence"]
+        if action in ("cross-site", "back", "forward", "address"):
+            # Allow IPC teardown after the first paint. Still collect the
+            # whole baseline run if an old process survives settlement.
+            self.wait(lambda: len(self.trace.samples) >= sample["sequence"] + 4,
+                      "settled navigation samples")
+        self.trace.settled(record, self.trace.samples[-1])
         print(record, sample["free_kib"], "KiB free", flush=True)
 
     def scroll(self, url):
@@ -225,6 +260,11 @@ class Soak:
                 if self.image is not None:
                     self.image.save(self.work/f"{self.prefix}-{direction}.png")
                 self.results["scroll_failures"].append(str(exc))
+
+    def type_form(self):
+        self.ui.click(580, 248)
+        self.vm.keys(":lorica")
+        self.visual("typed", lambda im: matches(im, 772, 240, "#16c464"))
 
     def resize(self):
         for key, left, top in (("alt-3", 0, 116), ("alt-0", 320, 210)):
@@ -264,9 +304,9 @@ class Soak:
                 self.scroll(FORM)
             self.navigate("back", HOME, (345, 184))
             self.navigate("forward", FORM, (381, 184))
-            self.ui.click(580, 248)
-            self.vm.keys(":lorica")
-            self.visual("typed", lambda im: matches(im, 772, 240, "#16c464"))
+            self.type_form()
+            if not cycle:
+                self.scroll(FORM)
             self.navigate("reload", FORM)
             self.visual("reset", lambda im: matches(im, 772, 240, "#444444"))
             self.resize()
@@ -285,23 +325,99 @@ class Soak:
         self.navigate("relaunch", HOME)
         verify_network(self.log.split("Launcher exited successfully")[-1])
         self.close()
+        self.finish()
+
+    def finish(self):
         self.wait(lambda: re.search(r"\[PROC\] exit pid=\d+ ppid=1 /bin/lantern-qa\b", self.log),
                   "broker exit")
         self.screen().save(self.work/"closed.png")
-        if self.results["over_budget"] or self.results["scroll_failures"]:
-            raise RuntimeError("Memory or scroll checks failed. See results.json")
+        if self.results.get("font_cache_error"):
+            raise RuntimeError("Missing writable Fontconfig cache")
+        if any(self.results[k] for k in ("over_budget", "process_failures", "scroll_failures")):
+            raise RuntimeError("Memory, web process or scroll checks failed. See results.json")
+
+    def fault(self, kind, key, injection, warning):
+        self.prefix = kind
+        start = len(self.log)
+        old = self.trace.processes()
+        self.trace.fault = kind
+        if kind == "view":
+            self.trace.expected_exits = {pid for pid, name in old.items()
+                                         if name not in ("lantern", "slot keeper")}
+        self.vm.keys(key)
+        self.wait(lambda: f"[lantern-qa] injecting {injection}" in self.log[start:],
+                  "test injection")
+        self.wait(lambda: f"[LANTERN] {warning}" in self.log[start:], "visible warning", 90)
+        self.visual("detected", lambda im: not any(page(im, u) for u in PAGES)
+                    and im.crop((480, 365, 800, 460)).getcolors(8) is None)
+        if kind == "stall":
+            # Exercise an independent desktop client during the stall.
+            self.vm.keys("alt-spc", ":editor", "ret")
+            self.wait(lambda: "[EDIT] connected" in self.log[start:], "Editor launch")
+            self.vm.keys(":stillworking", "ctrl-s")
+            self.wait(lambda: "[EDIT] saved " in self.log[start:], "Editor save")
+            self.screen().save(self.work/"stall-editor.png")
+            self.vm.keys("alt-w")
+            self.wait(lambda: re.search(r"\[PROC\] exit pid=\d+ ppid=\d+ /(?:apps/editor|bin)/editor\b",
+                                        self.log[start:]), "Editor exit")
+            if "web stall ended" in self.log[start:]:
+                raise RuntimeError("Stall ended before user recovery")
+        if kind == "view":
+            self.document = 0
+        self.navigate("restart" if kind == "view" else "recover", FORM,
+                      (417, 184) if kind == "stall" else None)
+        self.image.save(self.work/f"{kind}-recovered.png")
+        if kind == "view":
+            if f"[lantern] Relaunching at {FORM}" not in self.log[start:]:
+                raise RuntimeError("View was not relaunched at the last URL")
+            self.wait(lambda: self.trace.expected_exits.isdisjoint(self.trace.processes()),
+                      "original shell, view and helper exits")
+            self.trace.expected_exits.clear()
+            broker = re.search(r"Aegis masked spawn pid=\d+ ", self.log)
+            verify_network(broker[0] + "\n" + self.log[start:])
+        elif kind == "web":
+            stopped = re.search(r"injecting web exit pid=(\d+)", self.log[start:])
+            if not stopped or old.get(stopped[1]) != "WPEWebProcess":
+                raise RuntimeError("Missing web process identity")
+            self.wait(lambda: stopped[1] not in self.trace.processes(), "dead web process exit")
+        elif "web stall ended" not in self.log[start:]:
+            raise RuntimeError("Missing cooperative recovery")
+        self.trace.fault = None
+
+    def recovery(self):
+        self.wait(lambda: self.trace.samples, "pre-launch baseline", 90)
+        self.navigate("launch", HOME)
+        verify_network(self.log)
+        self.navigate("cross-site", FORM, (400, 248))
+        if "(snapshot) document 2 " not in self.log:
+            raise RuntimeError("Missing cross-site fallback snapshot")
+        self.type_form()
+        self.scroll(FORM)
+        self.fault("stall", "h", "web stall", "Web process unresponsive.")
+        self.fault("web", "w", "web exit", "Web process stopped.")
+        self.fault("view", "v", "view exit", "View stopped.")
+        self.close()
+        for _ in range(9):
+            self.document = 0
+            self.navigate("relaunch", HOME)
+            verify_network(self.log.split("Launcher exited successfully")[-1])
+            self.close()
+        self.finish()
 
 
-def check_soak(work, command, cycles):
+def check_soak(work, command, cycles, recovery=False):
     view = work/"overlay/bin/lantern-view"
-    results = dict(cycles=cycles, budget_kib=BUDGET, ram_mib=int(command[command.index("-m")+1]),
+    results = dict(cycles=0 if recovery else cycles, recovery=recovery, budget_kib=BUDGET, ram_mib=int(command[command.index("-m")+1]),
                    view_sha256=hashlib.sha256(view.read_bytes()).hexdigest(), navigations=[], samples=[],
-                   over_budget=[], scroll_failures=[], passed=False)
+                   over_budget=[], process_failures=[], scroll_failures=[], passed=False)
     try:
         with (work/"qemu.log").open("w") as stderr, machine(work, "vm", command, stderr=stderr) as (vm, _):
             soak = Soak(vm, work, results)
             try:
-                soak.run(cycles)
+                if recovery:
+                    soak.recovery()
+                else:
+                    soak.run(cycles)
             except BaseException:
                 try:
                     soak.screen().save(work/"failure.png")

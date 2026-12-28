@@ -95,6 +95,8 @@ static void run_view(const char *url, const char *profile)
         { "GIO_USE_PROXY_RESOLVER", "dummy" }, { "NO_AT_BRIDGE", "1" },
         { "EGL_PLATFORM", "surfaceless" }, { "LIBGL_ALWAYS_SOFTWARE", "1" },
         { "GALLIUM_DRIVER", "softpipe" },
+        /* Bound glibc arena reservations across the many helper threads. */
+        { "MALLOC_ARENA_MAX", "2" },
         { "LC_ALL", "C.UTF-8" }, { "HOME", profile }, { "XDG_RUNTIME_DIR", profile },
         { "XDG_CONFIG_HOME", profile }, { "XDG_DATA_HOME", profile },
         { "XDG_CACHE_HOME", profile },
@@ -149,7 +151,9 @@ static int new_viewport(void)
 #endif
 }
 
-static int supervise(const char *url, const char *profile)
+/* The shell has a separate route to the launcher after a view dies.
+ * A retry always gets a fresh viewport and pair of endpoints. */
+static int supervise(const char *url, const char *profile, lantern_msg *retry)
 {
     const char *mode = getenv("LANTERN_INTERACTIVE");
     if (mode && strcmp(mode, "1")) {
@@ -157,11 +161,13 @@ static int supervise(const char *url, const char *profile)
         return 1;
     }
     int interactive = mode != NULL;
-    int pair[2] = {-1, -1}, pixels = -1;
+    int pair[2] = {-1, -1}, pixels = -1, control[2] = {-1, -1};
     if (interactive) {
         pixels = new_viewport();
         if (pixels < 0 || ftruncate(pixels, L_CAPACITY) ||
-            socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+            socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) ||
+            socketpair(AF_UNIX, SOCK_SEQPACKET, 0, control)) {
+            if (pair[0] >= 0) { close(pair[0]); close(pair[1]); }
             perror("Lantern viewport");
             if (pixels >= 0) close(pixels);
             return 1;
@@ -169,28 +175,55 @@ static int supervise(const char *url, const char *profile)
     }
     pid_t shell = fork();
     if (!shell) {
-        if (interactive) select_endpoint(pair[0], pair[1], pixels);
+        if (interactive) {
+            char fd[20];
+            close(control[0]);
+            snprintf(fd, sizeof fd, "%d", control[1]);
+            if (setenv("LANTERN_SUPERVISOR", fd, 1)) _exit(127);
+            select_endpoint(pair[0], pair[1], pixels);
+        }
         execl(LANTERN_BIN "/lantern-shell", "lantern-shell", url, (char *)NULL);
         perror("Cannot launch lantern-shell");
         _exit(127);
     }
     pid_t view = shell < 0 ? -1 : fork();
     if (!view) {
-        if (interactive) select_endpoint(pair[1], pair[0], pixels);
+        if (interactive) {
+            close(control[0]);
+            close(control[1]);
+            select_endpoint(pair[1], pair[0], pixels);
+        }
         run_view(url, profile);
     }
     int saved = errno;
     if (interactive) {
+        close(control[1]);
         close(pair[0]);
         close(pair[1]);
         close(pixels);
     }
-    if (shell < 0) { errno = saved; perror("Cannot start Lantern"); return 1; }
+    if (shell < 0) {
+        if (interactive) close(control[0]);
+        errno = saved;
+        perror("Cannot start Lantern");
+        return 1;
+    }
     int failed = view < 0;
     if (failed) fail_view("Cannot start the renderer");
+    int restart = 0;
+    unsigned waits = 0;
     while (view > 0 || shell > 0) {
         int status;
-        pid_t pid = waitpid(-1, &status, 0);
+        pid_t pid = waitpid(-1, &status, interactive && shell < 0 ? WNOHANG : 0);
+        if (!pid) {
+            if (++waits > 100) {
+                fprintf(stderr, "[lantern] View still running after close. Cannot force exit.\n");
+                failed = 1;
+                break;
+            }
+            usleep(100000);
+            continue;
+        }
         if (pid < 0) {
             if (errno == EINTR) continue;
             perror("Lantern wait");
@@ -198,9 +231,12 @@ static int supervise(const char *url, const char *profile)
         }
         if (pid == shell) {
             shell = -1;
-            if (!WIFEXITED(status) || WEXITSTATUS(status)) failed = 1;
-            /* Cooperative shutdown keeps the launcher free of process
-             * management privileges. Always reap the renderer afterwards. */
+            if (interactive && WIFEXITED(status) && WEXITSTATUS(status) == L_RELAUNCH &&
+                lantern_recv(control[0], retry) == 1 && retry->type == L_GO && retry->text[0])
+                restart = 1;
+            else if (!WIFEXITED(status) || WEXITSTATUS(status)) failed = 1;
+            /* The snapshot viewer still uses its file cancellation path.
+             * Interactive shutdown is bounded by the wait loop above. */
             if (!interactive && view > 0 && mark(CANCEL_PATH)) failed = 1;
         } else if (pid == view) {
             view = -1;
@@ -209,7 +245,44 @@ static int supervise(const char *url, const char *profile)
             } else if (report_view(status)) failed = 1;
         }
     }
-    return failed;
+    if (interactive) close(control[0]);
+    return restart && view < 0 ? L_RELAUNCH : failed;
+}
+
+/* On Aegis fcntl record locks are no-ops and probing another PID is
+ * privileged. Give an independent child ownership of the reservation.
+ * EOF releases it even on abrupt launcher death. Neither front end
+ * inherits the lease across exec. */
+static int reserve(const char *profile, pid_t *keeper)
+{
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) return -1;
+    *keeper = fork();
+    if (*keeper < 0) { close(pair[0]); close(pair[1]); return -1; }
+    char byte;
+    if (!*keeper) {
+        close(pair[0]);
+        if (mkdir(LOCK_PATH, 0700)) {
+            perror("Cannot reserve the Lantern preview slot");
+            _exit(1);
+        }
+        if (send(pair[1], "1", 1, MSG_NOSIGNAL) == 1)
+            while (recv(pair[1], &byte, 1, 0) < 0 && errno == EINTR) {}
+        int failed = reset_outputs();
+        if (remove_profile(profile) && errno != ENOENT) {
+            perror("Lantern profile cleanup");
+            failed = 1;
+        }
+        if (rmdir(LOCK_PATH)) { perror("Lantern slot cleanup"); failed = 1; }
+        _exit(failed != 0);
+    }
+    close(pair[1]);
+    ssize_t n;
+    do n = recv(pair[0], &byte, 1, 0); while (n < 0 && errno == EINTR);
+    if (n == 1 && !fcntl(pair[0], F_SETFD, FD_CLOEXEC)) return pair[0];
+    close(pair[0]);
+    while (waitpid(*keeper, NULL, 0) < 0 && errno == EINTR) {}
+    return -1;
 }
 
 int main(int argc, char **argv)
@@ -223,21 +296,27 @@ int main(int argc, char **argv)
         perror("Lantern setup");
         return 1;
     }
-    /* The snapshot transport has one slot. Never consume or erase the
-     * active browser's output when a second launch races it. */
-    if (mkdir(LOCK_PATH, 0700)) {
-        perror("Cannot reserve the Lantern preview slot");
-        return 1;
-    }
-    int rc = 1;
     char profile[] = LANTERN_RUNTIME "/lantern.XXXXXX";
+    if (!mkdtemp(profile)) { perror("Lantern profile"); return 1; }
+    pid_t keeper;
+    int lease = reserve(profile, &keeper);
+    if (lease < 0) { rmdir(profile); return 1; }
+    fprintf(stderr, "[lantern] slot keeper pid=%d\n", (int)keeper);
+    int rc = 1;
     if (!reset_outputs()) {
-        if (mkdtemp(profile)) {
-            rc = supervise(argv[1], profile);
-            if (remove_profile(profile)) { perror("Lantern profile cleanup"); rc = 1; }
-        } else perror("Lantern profile");
+        lantern_msg retry;
+        char url[sizeof retry.text];
+        const char *next = argv[1];
+        while ((rc = supervise(next, profile, &retry)) == L_RELAUNCH) {
+            strcpy(url, retry.text);
+            next = url;
+            fprintf(stderr, "[lantern] Relaunching at %s\n", next);
+        }
     }
-    if (reset_outputs()) rc = 1;
-    if (rmdir(LOCK_PATH)) { perror("Lantern slot cleanup"); rc = 1; }
+    close(lease);
+    int status;
+    pid_t done;
+    do done = waitpid(keeper, &status, 0); while (done < 0 && errno == EINTR);
+    if (done < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) rc = 1;
     return rc;
 }

@@ -40,8 +40,19 @@ def overlay(a, work):
         if a.mode != "native" and a.site:
             raise ValueError("A live native run takes no local site")
         view = a.view or a.runtime/"lantern-view"
+        if a.fault_recovery:
+            # This view and its matching extension exist only in the new
+            # local test build. Never modify the supplied runtime.
+            view = work/"fault-view"
+            run("sh", PORT/"view/build.sh", env=dict(os.environ,
+                SYSROOT=str(a.runtime.resolve()/"sysroot"), OUT=str(view),
+                QA_FAULT_EXTENSION=str(work/"fault.so")))
         run(sys.executable, PORT/"engine/stage.py", "--mesa", "--check-view", view, a.runtime)
         shutil.copytree(a.runtime/"bundle", root)
+        if a.fault_recovery:
+            extensions = root/"lib/lantern/qa"
+            extensions.mkdir()
+            shutil.copy(work/"fault.so", extensions)
         if a.mode == "native":
             (root/"lantern-site").mkdir()
             for name, digest in SITE.items():
@@ -81,6 +92,8 @@ def overlay(a, work):
             sources.append("-DLANTERN_BROWSER")
             if a.soak:
                 sources.append("-DLANTERN_SOAK")
+                if a.fault_recovery:
+                    sources.append("-DLANTERN_FAULT_TEST")
                 hosts += "10.0.2.100 atlas.test birch.test\n"
                 (root/"etc/nsswitch.conf").write_text("hosts: files\n")
                 store = root/fixture.CA.lstrip("/")
@@ -246,7 +259,7 @@ def boot(a, work):
            "-device", "virtio-blk-pci,drive=root"]
     if a.soak:
         from soak import check_soak
-        check_soak(work, cmd, a.cycles or 2)
+        check_soak(work, cmd, a.cycles or 2, a.fault_recovery)
         return
     cmd.extend(("-serial", "file:vm.log", "-no-reboot"))
     log = work/"vm.log"
@@ -315,6 +328,8 @@ if __name__ == "__main__":
     p.add_argument("--view", type=Path, help="use a separately built lantern-view with --runtime")
     p.add_argument("--cc", default=os.getenv("MUSL_CC", str(OS/"build/musl-dynamic/usr/bin/musl-gcc")))
     scenarios = p.add_mutually_exclusive_group()
+    scenarios.add_argument("--fault-recovery", action="store_true",
+                           help="build isolated local media for crash and stall tests")
     scenarios.add_argument("--soak", action="store_true", help="exercise offline HTTPS fixtures")
     p.add_argument("--cycles", type=int, help="ten navigations per soak cycle (default 2, minimum 2)")
     p.add_argument("--ram", type=int, choices=(2048, 3072), help="soak guest RAM in MiB (default 3072)")
@@ -326,6 +341,10 @@ if __name__ == "__main__":
     p.add_argument("--show", action="store_true", help="open a QEMU window instead of checking a screenshot")
     p.add_argument("--live-media", type=Path, help="reuse guest.iso and disk.img from a previous live run")
     args = p.parse_args()
+    if args.fault_recovery:
+        if args.view or args.cycles is not None:
+            p.error("--fault-recovery builds its own test view and has a fixed workload")
+        args.soak = True
     if args.view and (not args.runtime or args.mode not in NATIVE):
         p.error("--view requires a native runtime")
     if args.soak and (args.mode != "browser" or args.show or args.url is not None or args.live_media):
@@ -353,7 +372,7 @@ if __name__ == "__main__":
                 (out/"results.json").write_text(json.dumps(dict(passed=False, error=str(error))) + "\n")
                 raise
             boot(args, out)
-        print("PASS", args.mode, "soak")
+        print("PASS", args.mode, "fault recovery" if args.fault_recovery else "soak")
         sys.exit(0)
     if args.live_media:
         for name in ("guest.iso", "disk.img"):
