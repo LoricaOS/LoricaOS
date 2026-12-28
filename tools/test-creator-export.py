@@ -68,14 +68,19 @@ def exercise(vm, ui, marker):
     time.sleep(.85)
     vm.keys(":cd", "spc", "shift-p", ":rojects", "ret")
     time.sleep(.3)
-    # The live home is a ramdisk. Read the saved file independently of Archive
-    # while it is still available and carry both results through safe eject.
-    vm.line("cp horizon/main.c /mnt/usb0d2/saved.c && "
-            "archive --quiet --create zip /mnt/usb0d2/horizon.zip horizon && exit")
+    vm.line("archive --quiet --create zip /mnt/usb0d2/horizon.zip horizon && exit")
     vm.expect("[TERM] exit", 18)
     time.sleep(.8)
+    # Files has VOLUME access. Copy the saved source directly from the live
+    # home so the independent check survives eject without reading the ZIP.
+    vm.keys("ctrl-g", "shift-p", ":rojects", "slash", ":horizon", "ret")
+    vm.expect("[FILES] go cwd=/home/live/Projects/horizon", 10)
+    vm.keys("ctrl-f", ":main", "dot", "c", "tab", "ctrl-c")
     vm.keys("u", "ret")
+    vm.expect("[FILES] volumes cwd=/mnt/usb0d2 count=1 mode=2", 10)
+    vm.keys("ctrl-v")
     vm.expect("[FILES] volumes cwd=/mnt/usb0d2 count=2 mode=2", 10)
+    vm.expect("[FILES] op=copy from=/home/live/Projects/horizon/main.c to=/mnt/usb0d2/main.c", 8)
     shot("exported")
     vm.keys("backspace")
     vm.expect("[FILES] volumes cwd=/mnt count=1", 8)
@@ -119,8 +124,8 @@ def verify(root, captures, expected):
             destination.write(source.read(MIB))
     subprocess.run([shutil.which("fsck.fat") or "fsck_msdos", "-n", fat], check=True, timeout=30)
     archive = root/"horizon.zip"
-    saved = root/"saved.c"
-    subprocess.run(["mcopy", "-i", fat, "::/saved.c", saved], check=True, timeout=20)
+    saved = root/"main.c"
+    subprocess.run(["mcopy", "-i", fat, "::/main.c", saved], check=True, timeout=20)
     if saved.read_bytes() != expected["horizon/main.c"]:
         raise RuntimeError("Saved main.c differs from the marker plus the ISO template")
     subprocess.run(["mcopy", "-i", fat, "::/horizon.zip", archive], check=True, timeout=20)
