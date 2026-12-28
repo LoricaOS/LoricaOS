@@ -22,15 +22,26 @@ int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
 
 enum { BAR = 52 };
 static int desktop, view;
+static const char *buffered_keys, *resize_keys;
 
 int lumen_poll_event(int fd, lumen_event_t *e)
 {
+    if (buffered_keys && *buffered_keys) {
+        *e = (lumen_event_t){ .type=LUMEN_EV_KEY, .key={.keycode=*buffered_keys++, .pressed=1} };
+        return 1;
+    }
+    struct pollfd p = { .fd=fd, .events=POLLIN };
+    if (poll(&p, 1, 0) <= 0) return 0;
     return recv(fd, e, sizeof(*e), MSG_WAITALL) == sizeof(*e) ? 1 : -1;
 }
 
 int lumen_window_apply_resize(lumen_window_t *w, int width, int height)
 {
     if (!lantern_size(width, height)) return -1;
+    if (w->backbuf) {
+        buffered_keys = resize_keys;
+        resize_keys = NULL;
+    }
     /* Force a new backing store and a pitch distinct from the page pitch. */
     int stride = width + 3;
     void *buf = calloc((size_t)stride * height, sizeof(uint32_t));
@@ -113,13 +124,18 @@ static lantern_msg expect(int kind)
     return m;
 }
 
-static void check_key(unsigned c, int keysym, int code, int mods)
+static void expect_key(int keysym, int code, int mods)
 {
-    press(c);
     for (int down = 1; down >= 0; --down) {
         lantern_msg m = expect(L_KEY);
         assert(m.down == down && m.value == keysym && m.x == code && m.mods == mods);
     }
+}
+
+static void check_key(unsigned c, int keysym, int code, int mods)
+{
+    press(c);
+    expect_key(keysym, code, mods);
 }
 
 static void descriptor(const char *name, int fd)
@@ -287,10 +303,21 @@ static void frame_edge(uint32_t *shared, int w, int h, int generation, uint32_t 
 
 static void check_resize(int fd, const char *font, uint32_t *shared)
 {
+    /* Glyph can read keys while waiting for create and resize replies.
+     * No further desktop traffic should be needed to deliver them. */
+    buffered_keys = "lori";
+    resize_keys = "ca";
     pid_t child = start_browser(fd, font, NULL, 1);
+    buffered_keys = resize_keys = NULL;
     painted();
+    expect_key('l', 38, 0);
+    expect_key('o', 24, 0);
+    expect_key('r', 19, 0);
+    expect_key('i', 23, 0);
     resize(1278, 612);
     expect_size(1278, 560, 1);
+    expect_key('c', 46, 0);
+    expect_key('a', 30, 0);
     frame_edge(shared, L_WIDTH, L_HEIGHT, 0, 0x11111111);
     frame_edge(shared, 1278, 559, 1, 0x12121212); /* Incorrect height. */
     frame_edge(shared, 1278, 560, 1, 0x22222222);

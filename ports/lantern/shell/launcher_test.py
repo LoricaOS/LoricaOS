@@ -37,6 +37,7 @@ test -d "$HOME"
 test "$HOME" = "$XDG_RUNTIME_DIR"
 test "$HOME" != "$QA"
 test "$LD_LIBRARY_PATH" = /lib/lantern
+test "$Malloc" = 1
 test "$GSETTINGS_BACKEND" = memory
 test ! -e lantern.frame
 test ! -e lantern.error

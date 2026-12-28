@@ -104,6 +104,8 @@ static void run_view(const char *url, const char *profile)
 {
     const struct { const char *name, *value; } settings[] = {
         { "LD_LIBRARY_PATH", "/lib/lantern" },
+        /* Route WebKit's bmalloc through glibc to avoid libpas crashes on Aegis. */
+        { "Malloc", "1" },
         { "FONTCONFIG_PATH", "/lib/lantern/etc" },
         { "FONTCONFIG_FILE", "/lib/lantern/etc/fonts.conf" },
         { "GIO_MODULE_DIR", "/usr/lib/x86_64-linux-gnu/gio/modules" },

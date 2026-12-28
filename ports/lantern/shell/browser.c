@@ -629,6 +629,9 @@ int browser_run(lumen_window_t *win, const char *url)
     if (layout(b, win) < 0) goto out;
     if (flush(b, channel) < 0) disconnected(b, &channel);
     if (paint(b, win)) goto out;
+    /* Glyph may buffer events while waiting for a create or resize reply.
+     * Check that queue before sleeping, even when the socket is quiet. */
+    int drain_lumen = 1;
     for (;;) {
         /* Wait on both sources so a quiet desktop never stalls a page and
          * a busy page never starves the desktop. Queue bounded input while
@@ -651,7 +654,7 @@ int browser_run(lumen_window_t *win, const char *url)
             control = &fds[count++];
             *control = (struct pollfd){ .fd=supervisor, .events=POLLIN };
         }
-        int n = poll(fds, count, 1000);
+        int n = poll(fds, count, desktop && drain_lumen ? 0 : 1000);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) break;
         if (control && control->revents) {
@@ -665,10 +668,11 @@ int browser_run(lumen_window_t *win, const char *url)
             break;
         }
         if (view && (view->revents & (POLLERR|POLLHUP|POLLNVAL))) disconnected(b, &channel);
-        if (desktop && desktop->revents) {
+        if (desktop && (desktop->revents || drain_lumen)) {
             lumen_event_t e;
             int got = lumen_poll_event(win->fd, &e);
             if (got < 0 || (!got && (desktop->revents & (POLLERR|POLLHUP|POLLNVAL)))) break;
+            if (!got) drain_lumen = 0;
             if (got) {
                 if (e.type == LUMEN_EV_CLOSE_REQUEST) {
                     if (b->disconnected) { rc = 0; break; }
@@ -685,6 +689,7 @@ int browser_run(lumen_window_t *win, const char *url)
                 if (e.type == LUMEN_EV_RESIZED) {
                     int w = e.resized.new_w, h = e.resized.new_h;
                     if (w != win->w || h != win->h) {
+                        drain_lumen = 1;
                         if (lumen_window_apply_resize(win, w, h) < 0)
                             fprintf(stderr, "[LANTERN] could not resize window to %dx%d\n", w, h);
                         else if (layout(b, win) < 0) goto out;

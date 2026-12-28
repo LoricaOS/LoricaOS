@@ -11,6 +11,7 @@ static struct frame_stream stream;
 static int channel;
 static lantern_msg location, error;
 static bool failed, crashed, stalled;
+static bool key_trace;
 static gint64 next_alive, next_probe, probe_started;
 static char retry_uri[sizeof location.text];
 static unsigned navigation;
@@ -354,7 +355,10 @@ static void input(const lantern_msg *m)
     WPEModifiers keys = ((m->mods & L_SHIFT) ? WPE_MODIFIER_KEYBOARD_SHIFT : 0) |
                         ((m->mods & L_CTRL) ? WPE_MODIFIER_KEYBOARD_CONTROL : 0) |
                         ((m->mods & L_ALT) ? WPE_MODIFIER_KEYBOARD_ALT : 0);
-    if (logged[m->type] < 4) {
+    if (m->type == L_KEY && key_trace) {
+        fprintf(stderr, "[lantern-view] key %s value=%d keycode=%d\n",
+                m->down ? "down" : "up", m->value, m->x);
+    } else if (logged[m->type] < 4) {
         ++logged[m->type];
         if (m->type == L_KEY)
             fprintf(stderr, "[lantern-view] key %s\n", m->down ? "down" : "up");
@@ -552,6 +556,7 @@ static gboolean tick(gpointer loop)
 int run_browser(WebKitWebView *view, GMainLoop *loop, const char *url, int fd, uint32_t *pixels)
 {
     channel = fd;
+    key_trace = !g_strcmp0(getenv("LANTERN_KEY_TRACE"), "1");
     page = view;
     platform = webkit_web_view_get_wpe_view(view);
     stream.pixels = pixels;
