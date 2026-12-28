@@ -3,6 +3,7 @@
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import Mock, patch
 
 soak = runpy.run_path(str(Path(__file__).with_name("test-soak.py")))
 check = soak["check"]
@@ -31,6 +32,28 @@ class SoakChecks(unittest.TestCase):
         self.assertEqual(check(self.data, self.clocks, self.painted), [])
         self.assertFalse(check(self.data, self.clocks, self.painted, min_cycles=len(self.painted)))
         self.assertTrue(check(self.data, self.clocks, self.painted, min_cycles=len(self.painted)+1))
+
+    def test_terminal_frame(self):
+        frame = soak["terminal_frame"]
+        # A tall Terminal is flush against the panel. A shorter one is
+        # centered between the panel and the reserved space for the dock.
+        self.assertEqual(frame(b" 832x828 cols=100 rows=48\r\n"), (1057, 34))
+        self.assertEqual(frame(b" 732x540 cols=100 rows=30\n"), (1007, 83))
+        for bad in (b"", b" 832x828", b" 1280x540 cols=100 rows=30",
+                    b" 0x0 cols=100 rows=30", b"\n[TERM] connected 832x828 cols=100 rows=48"):
+            with self.subTest(geometry=bad), self.assertRaises(RuntimeError):
+                frame(bad)
+
+    def test_terminal_requires_visible_close_button(self):
+        desktop = runpy.run_path(str(Path(__file__).with_name("test-desktop.py")))["Desktop"]
+        ui = Mock()
+        ui.check_close = desktop.check_close
+        ui.vm.offset = 0
+        ui.vm.log.read_bytes.return_value = b" 832x828 cols=100 rows=48\r\n"
+        ui.screen.return_value = bytes(1280*800*3)
+        with patch("time.sleep"), self.assertRaisesRegex(RuntimeError, "Missing close control"):
+            soak["observe_client"](ui, b"TERM")
+        ui.click.assert_not_called()
 
     def test_duration(self):
         for seconds in (120, 610, 3600):

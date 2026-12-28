@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fetch the matching source alpha and verify it against this LoricaOS tree."""
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -87,8 +88,20 @@ def main():
         for name, field in (("Aegis", "KERNEL_VERSION"), ("glyph", "GLYPH_VERSION")):
             if (sources / name / "VERSION").read_bytes() != (ROOT / field).read_bytes():
                 raise ValueError(f"{name}: mismatched {field}")
-        if ((sources / "glyph/lib/glyph/lumen_proto.h").read_bytes()
-                != (ROOT / "user/lib/glyph/lumen_proto.h").read_bytes()):
+        # Compare the header shipped in the preview SDK, leaving the source
+        # archives untouched for the tag and workflow checks below.
+        header = Path("glyph/lib/glyph/lumen_proto.h")
+        sdk = Path(tmp) / "sdk"
+        (sdk / header).parent.mkdir(parents=True)
+        (sdk / header).write_bytes((sources / header).read_bytes())
+        if (ROOT / "PRERELEASE").is_file() and (ROOT / "GLYPH_VERSION").read_text().strip() == "2.0.0":
+            # A destination under build/ lives inside the OS checkout.
+            # Apply relative to the staging tree even in that case.
+            env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(sdk.parent.resolve()))
+            for patch in ("v2-desktop-polish.patch", "v2-workbench.patch"):
+                subprocess.run(["git", "apply", f"--include={header}", ROOT / "docs" / patch],
+                               cwd=sdk, env=env, check=True)
+        if (sdk / header).read_bytes() != (ROOT / "user/lib/glyph/lumen_proto.h").read_bytes():
             raise ValueError("Glyph and Setup protocol headers differ")
         subprocess.run([sys.executable, "-B", TOOLS / "component-workflows.py",
                         sources, "glyph", *components], check=True)

@@ -46,6 +46,7 @@ static int unlock_target(target_t *t)
     if(raw_io(t,0,8,h,0)<0)return -1;
     if(memcmp(h,"LORICRY1",8))return 0;
     uint32_t rounds=le32(h+16);if(le32(h+8)!=1||le32(h+12)!=8||rounds<10000||rounds>2000000){puts("Invalid encrypted-root header.");return -1;}
+    puts("Use the original account password you chose during installation.");
     for(int tries=0;tries<3;tries++){
         struct termios old,noecho;printf("Root passphrase: ");fflush(stdout);tcgetattr(0,&old);noecho=old;noecho.c_lflag&=~ECHO;tcsetattr(0,TCSANOW,&noecho);
         if(!fgets(pw,sizeof(pw),stdin)){tcsetattr(0,TCSANOW,&old);return -1;}tcsetattr(0,TCSANOW,&old);putchar('\n');pw[strcspn(pw,"\r\n")]=0;
@@ -83,6 +84,25 @@ static int read_choice(void)
     return first;
 }
 
+/* Up to 16 partitions can be listed. Consume the complete number before
+ * selecting a target, so 10 never silently becomes partition 1. */
+static int partition_choice(int count)
+{
+    for (;;) {
+        printf("Select a partition [1-%d] or press Enter to cancel: ", count);
+        fflush(stdout);
+        int c = getchar(), choice = 0;
+        if (c == '\n' || c == EOF) return 0;
+        for (; c != '\n' && c != EOF; c = getchar()) {
+            if (c < '0' || c > '9' || choice > count) choice = count + 1;
+            else choice = choice * 10 + c - '0';
+        }
+        if (c == EOF) return 0;
+        if (choice > 0 && choice <= count) return choice;
+        puts("Enter a number from the list.");
+    }
+}
+
 static int automatic_test(void)
 {
     char buf[256]; int fd = open("/proc/cmdline", O_RDONLY);
@@ -101,7 +121,7 @@ static int choose_target(target_t *out)
         perror("recovery: block-device list");
         return -1;
     }
-    printf("Installed Aegis filesystems:\n");
+    puts("Available partitions:");
     for (i = 0; i < n && i < MAX_DEVS; i++) {
         if (!is_partition(devs[i].name)) continue;
         if (devs[i].block_size != 512) {
@@ -113,11 +133,13 @@ static int choose_target(target_t *out)
                (unsigned long long)(devs[i].block_count / 2048u));
         if (count == 1) out->dev = devs[i];
     }
-    if (count == 0) return -1;
+    if (count == 0) {
+        puts("No supported partitions found. Check the disk connection.");
+        return -1;
+    }
     if (count == 1) return 0;
-    printf("Select filesystem [1-%d]: ", count); fflush(stdout);
-    choice = read_choice() - '0';
-    if (choice < 1 || choice > count) return -1;
+    choice = partition_choice(count);
+    if (!choice) { puts("Cancelled. No changes made."); return -1; }
     count = 0;
     for (i = 0; i < n && i < MAX_DEVS; i++) {
         if (!is_partition(devs[i].name) || devs[i].block_size != 512) continue;
@@ -141,10 +163,8 @@ int main(int argc, char **argv)
     automatic = automatic_test();
     puts("\nLoricaOS Offline Recovery");
     puts("The installed root filesystem is not mounted.");
-    if (choose_target(&target) < 0) {
-        puts("No single repairable Aegis partition was found.");
-        goto stay;
-    }
+    if (choose_target(&target) < 0) goto stay;
+    printf("Selected partition: %s\n", target.dev.name);
     uint64_t generation=li_media_generation(target.dev.name);
     if(unlock_target(&target)<0){puts("Could not unlock encrypted root.");goto stay;}
     uint8_t sb[1024];
@@ -181,7 +201,7 @@ int main(int argc, char **argv)
         printf("Repairable inconsistencies found on %s.\n", target.dev.name);
         printf("Repair now? [y/N]: "); answer = automatic ? 'y' : read_choice();
         if (answer != 'y' && answer != 'Y') {
-            puts("No changes made."); goto stay;
+            puts("Skipped bitmap repair."); goto stay;
         }
         rc = ext2_repair(disk_io, &target, target.dev.block_count, 1,
                          &report, &error);
@@ -195,7 +215,7 @@ int main(int argc, char **argv)
         if (automatic) puts("[RECOVERY] PASS");
     }
     if (automatic) goto stay;
-    printf("Press r to reboot, or any other key to remain in recovery: ");
+    printf("Type r and press Enter to reboot, or press Enter to stay in recovery: ");
     if (read_choice() == 'r') syscall(169, 1L);
 stay:
     install_wipe(&target,sizeof(target));

@@ -153,6 +153,7 @@ static int recv_event(int fd, lumen_event_t *ev)
         ev->window_id = c.window_id;
         break;
     }
+    case LUMEN_EV_SHUTTER:
     case LUMEN_EV_THEME:
         if (hdr.len != 0) { errno = EPROTO; return -1; }
         break;

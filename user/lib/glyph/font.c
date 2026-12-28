@@ -30,13 +30,14 @@ typedef struct {
     uint32_t scalar;
     font_t *face;
     int size, index, advance, x, y, w, h;
+    int64_t step;
     unsigned char *pixels;
 } cached_glyph_t;
 
 struct font {
     unsigned char *ttf_data;  /* raw TTF file contents */
     stbtt_fontinfo info;
-    int ascent, height, replacement;
+    int ascent, height, design_height, replacement;
     cached_glyph_t cache[CACHE_SIZE];
 };
 
@@ -66,6 +67,80 @@ uint32_t font_next(const char **text)
     return c;
 }
 
+/* Map only the canonical letter/mark pairs present in the shipped UI
+ * face. This is a display operation, never a rewrite of a filename. */
+uint32_t font_next_display(const char **text)
+{
+    uint32_t c = font_next(text);
+    if (c > 127 || (unsigned char)**text != 0xcc) return c;
+    static const struct {
+        unsigned mark;
+        const char *base;
+        uint16_t composed[12];
+    } pairs[] = {
+        {0x300, "AEIOUaeiou",   {0xc0,0xc8,0xcc,0xd2,0xd9,0xe0,0xe8,0xec,0xf2,0xf9}},
+        {0x301, "AEIOUYaeiouy", {0xc1,0xc9,0xcd,0xd3,0xda,0xdd,0xe1,0xe9,0xed,0xf3,0xfa,0xfd}},
+        {0x302, "AEIOUaeiou",   {0xc2,0xca,0xce,0xd4,0xdb,0xe2,0xea,0xee,0xf4,0xfb}},
+        {0x303, "ANOano",       {0xc3,0xd1,0xd5,0xe3,0xf1,0xf5}},
+        {0x308, "AEIOUYaeiouy", {0xc4,0xcb,0xcf,0xd6,0xdc,0x178,0xe4,0xeb,0xef,0xf6,0xfc,0xff}},
+        {0x30a, "Aa",           {0xc5,0xe5}},
+        {0x30c, "SZsz",         {0x160,0x17d,0x161,0x17e}},
+        {0x327, "Cc",           {0xc7,0xe7}},
+    };
+    const char *p = *text;
+    unsigned mark = font_next(&p);
+    for (size_t i = 0; i < sizeof(pairs)/sizeof(*pairs); ++i) {
+        if (pairs[i].mark != mark) continue;
+        const char *base = strchr(pairs[i].base, c);
+        if (!base) break;
+        *text = p;
+        return pairs[i].composed[base - pairs[i].base];
+    }
+    return c;
+}
+
+/* Keep a base, its combining marks, presentation selectors and joined
+ * emoji together even if some glyphs have to use the missing character.
+ * This covers common desktop names, not general script shaping. */
+const char *font_cluster_end(const char *p)
+{
+    uint32_t first = font_next(&p);
+    int flag = first >= 0x1f1e6 && first <= 0x1f1ff;
+    while ((unsigned char)*p >= 0xc2) {
+        const char *next = p;
+        uint32_t c = font_next(&next);
+        if (c == 0x200d) {
+            if (*next) font_next(&next);
+        } else if (!((c >= 0x300 && c <= 0x36f) ||
+                     (c >= 0x1ab0 && c <= 0x1aff) ||
+                     (c >= 0x1dc0 && c <= 0x1dff) ||
+                     (c >= 0x20d0 && c <= 0x20ff) ||
+                     (c >= 0xfe00 && c <= 0xfe0f) ||
+                     (c >= 0xfe20 && c <= 0xfe2f) ||
+                     (c >= 0x1f3fb && c <= 0x1f3ff) ||
+                     (flag && c >= 0x1f1e6 && c <= 0x1f1ff))) break;
+        p = next;
+        flag = 0;
+    }
+    return p;
+}
+
+/* Use fixed-point pixels so dropping a prefix gives exactly the same
+ * half-pixel decisions as measuring the remaining string on its own. */
+#define ONE_PX 65536
+
+static int64_t scaled(font_t *face, int units, int size)
+{
+    int64_t n = (int64_t)units * size * ONE_PX;
+    int half = face->design_height / 2;
+    return (n + (n < 0 ? -half : half)) / face->design_height;
+}
+
+static int rounded(int64_t width)
+{
+    return (int)((width + ONE_PX / 2) / ONE_PX);
+}
+
 static cached_glyph_t *lookup(font_t *f, int size, uint32_t c, int render)
 {
     if (!f || size <= 0 || size > 192 || c < 32 || c == 127) return NULL;
@@ -87,7 +162,9 @@ static cached_glyph_t *lookup(font_t *f, int size, uint32_t c, int render)
         font_t *metrics = f == g_font_mono ? f : g->face;
         int units, index = metrics == g->face ? g->index : f->replacement;
         stbtt_GetGlyphHMetrics(&metrics->info, index, &units, NULL);
-        g->advance = (int)(units * stbtt_ScaleForPixelHeight(&metrics->info, size) + .5f);
+        g->step = scaled(metrics, units, size);
+        g->advance = rounded(g->step);
+        if (f == g_font_mono) g->step = (int64_t)g->advance * ONE_PX;
     }
     if (render && !g->pixels && !g->h) {
         float scale = stbtt_ScaleForPixelHeight(&g->face->info, size);
@@ -163,7 +240,13 @@ font_load(const char *path)
 
     int descent, gap;
     stbtt_GetFontVMetrics(&f->info, &f->ascent, &descent, &gap);
-    f->height = f->ascent - descent + gap;
+    f->design_height = f->ascent - descent;
+    if (f->design_height <= 0) {
+        free(data);
+        free(f);
+        return NULL;
+    }
+    f->height = f->design_height + gap;
     f->replacement = stbtt_FindGlyphIndex(&f->info, 0xfffd);
     if (!f->replacement) f->replacement = stbtt_FindGlyphIndex(&f->info, '?');
     return f;
@@ -188,13 +271,82 @@ int font_advance(font_t *f, int size, uint32_t c)
     return g ? g->advance : 0;
 }
 
-int
-font_text_width(font_t *f, int size_px, const char *text)
+/* Copy the metrics we need. A lookup for the next character can evict
+ * the previous one from the direct-mapped bitmap cache. */
+typedef struct {
+    font_t *face;
+    int index;
+    int64_t step;
+} letter_t;
+
+static letter_t letter(cached_glyph_t *g)
 {
-    int width = 0;
-    while (text && *text)
-        width += font_advance(f, size_px, font_next(&text));
+    return g ? (letter_t){g->face, g->index, g->step} : (letter_t){0};
+}
+
+static int64_t kern(font_t *f, int size, letter_t left, letter_t right)
+{
+    if (!left.face || left.face != right.face || f == g_font_mono) return 0;
+    int units = stbtt_GetGlyphKernAdvance(&left.face->info, left.index, right.index);
+    return units ? scaled(left.face, units, size) : 0;
+}
+
+static letter_t measure(font_t *f, int size, uint32_t c)
+{
+    if (!f) return (letter_t){.step = FONT_W * ONE_PX};
+    return letter(lookup(f, size, c, 0));
+}
+
+static int64_t run_width(font_t *f, int size, const char **text)
+{
+    int64_t width = 0;
+    letter_t prev = {0};
+    while (**text) {
+        letter_t cur = measure(f, size, font_next_display(text));
+        width += kern(f, size, prev, cur) + cur.step;
+        prev = cur;
+    }
     return width;
+}
+
+int font_text_width(font_t *f, int size, const char *text)
+{
+    return f && text ? rounded(run_width(f, size, &text)) : 0;
+}
+
+/* Walk forward even for suffixes, so malformed bytes are consumed exactly
+ * as in the renderer. Remove the incoming pair adjustment with each cut. */
+const char *font_fit(font_t *f, int size, const char *text, int max_w,
+                     size_t bytes, int keep_end, int ellipsis)
+{
+    if (!text) return NULL;
+    letter_t marker = ellipsis ? measure(f, size, 0x2026) : (letter_t){0};
+    const char *p = text, *end = text;
+    int64_t width = keep_end ? run_width(f, size, &end) : 0;
+    letter_t prev = {0};
+    const char *cluster = text, *boundary = text;
+    while (*p) {
+        const char *start = p;
+        if (start == boundary) {
+            cluster = start;
+            boundary = font_cluster_end(start);
+        }
+        letter_t cur = measure(f, size, font_next_display(&p));
+        if (keep_end) {
+            width -= kern(f, size, prev, cur);
+            if (start == cluster && (size_t)(end - start) <= bytes &&
+                rounded(width + marker.step + kern(f, size, marker, cur)) <= max_w)
+                return start;
+            width -= cur.step;
+        } else {
+            width += kern(f, size, prev, cur) + cur.step;
+            if ((size_t)(p - text) > bytes ||
+                rounded(width + marker.step + kern(f, size, cur, marker)) > max_w)
+                return cluster;
+        }
+        prev = cur;
+    }
+    return p;
 }
 
 /* Four 16-bit lanes: B, R, G and backdrop transmission. Normalize opaque
@@ -205,10 +357,9 @@ static inline uint64_t text_lanes(uint32_t pixel)
     return (pixel | ((uint64_t)pixel << 24)) & 0x00ff00ff00ff00ffull;
 }
 
-static int draw_scalar(surface_t *s, font_t *f, int size_px,
-                       int x, int y, uint32_t ch, uint32_t color, unsigned weight)
+static int draw_scalar(surface_t *s, font_t *f, cached_glyph_t *glyph,
+                       int x, int y, uint32_t color, unsigned weight)
 {
-    cached_glyph_t *glyph = lookup(f, size_px, ch, 1);
     if (!s || !glyph) return 0;
     if (!glyph->pixels) return glyph->advance;
     int gw = glyph->w, gh = glyph->h;
@@ -260,28 +411,36 @@ static int draw_scalar(surface_t *s, font_t *f, int size_px,
 int font_draw_char(surface_t *s, font_t *f, int size_px,
                    int x, int y, char ch, uint32_t color)
 {
-    return draw_scalar(s, f, size_px, x, y, (unsigned char)ch, color, 0);
+    return draw_scalar(s, f, lookup(f, size_px, (unsigned char)ch, 1), x, y, color, 0);
 }
 
-void
-font_draw_text(surface_t *s, font_t *f, int size_px,
-               int x, int y, const char *text, uint32_t color)
+static void draw_run(surface_t *s, font_t *f, int size, int x, int y,
+                     const char *text, uint32_t color, unsigned weight)
 {
-    if (!s || !f || !text)
-        return;
-
+    if (!s || !f || !text || size < 1 || size > 192) return;
+    int64_t pen = 0;
+    letter_t prev = {0};
     while (*text) {
-        x += draw_scalar(s, f, size_px, x, y, font_next(&text), color, 0);
+        cached_glyph_t *g = lookup(f, size, font_next_display(&text), 1);
+        letter_t cur = letter(g);
+        int64_t adjust = kern(f, size, prev, cur);
+        draw_scalar(s, f, g, x + rounded(pen + adjust), y, color, weight);
+        pen += adjust + cur.step;
+        prev = cur;
     }
+}
+
+void font_draw_text(surface_t *s, font_t *f, int size_px,
+                    int x, int y, const char *text, uint32_t color)
+{
+    draw_run(s, f, size_px, x, y, text, color, 0);
 }
 
 void font_draw_emphasis(surface_t *s, font_t *f, int size_px,
                         int x, int y, const char *text, uint32_t color)
 {
-    if (!s || !f || !text || size_px < 1 || size_px > 192) return;
-    unsigned weight = size_px < 36 ? size_px * 5 : 180;
-    while (*text)
-        x += draw_scalar(s, f, size_px, x, y, font_next(&text), color, weight);
+    if (size_px < 1 || size_px > 192) return;
+    draw_run(s, f, size_px, x, y, text, color, size_px < 36 ? size_px * 5 : 180);
 }
 
 void

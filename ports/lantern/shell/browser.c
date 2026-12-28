@@ -20,6 +20,12 @@ typedef struct {
     surface_t surface;
     glyph_rect_t viewport;
     char location[URL_CAP], edit[URL_CAP], error[URL_CAP];
+#ifdef LUMEN_OP_WORK
+    char published[sizeof(((lumen_work_t *)0)->paths[0])];
+    int reported;
+#endif
+    int saving;
+    const char *notice;
     int cursor, selected, invalid, flags, page_down, inside, repaint;
     int last_x, last_y;
     int initial_width, generation, resizing;
@@ -87,7 +93,12 @@ static void address(browser *b)
     glyph_ui_t *ui = &b->ui;
     int editing = ui->focus == ADDRESS;
     glyph_colors_t p = ui->colors;
-    glyph_rect_t box = {121, 9, ui->width - 132, 34};
+    int save = !editing && ui->width >= 405 ? 88 : 0;
+    if (save)
+        glyph_ui_button(ui,L_SAVE_PAGE,(glyph_rect_t){ui->width-91,9,80,34},
+                        GLYPH_SUBTLE,b->saving ? GLYPH_DISABLED : 0,
+                        b->saving ? "Saving" : "Save",GLYPH_SMALL,GLYPH_DISK);
+    glyph_rect_t box = {121, 9, ui->width - 132 - save, 34};
     glyph_ui_add(ui, ADDRESS, box, 0);
     glyph_ui_box(ui, box, 11, p.raised);
     glyph_ui_outline(ui, box, 11, editing ? 2 : 1,
@@ -95,6 +106,7 @@ static void address(browser *b)
     glyph_ui_symbol(ui, (glyph_rect_t){131, 16, 20, 20}, GLYPH_NETWORK, p.accent);
     glyph_rect_t area = {160, 13, ui->width - (editing ? 215 : 182), 26};
     if (!editing) {
+        area.w -= save;
         glyph_ui_text(ui, area, GLYPH_BODY, GLYPH_LEFT, b->location, p.ink);
         return;
     }
@@ -118,8 +130,108 @@ static void address(browser *b)
     glyph_ui_symbol(ui, (glyph_rect_t){ui->width-43, 15, 22, 22}, GLYPH_NEXT, p.accent);
 }
 
-static void paint(browser *b, lumen_window_t *win)
+#if defined(LUMEN_OP_WORK) || defined(LUMEN_OP_ACTIVITY)
+/* The small installer SDK also builds Lantern. It exposes the wire types
+ * but not the full desktop library's work and activity helpers. */
+static int publish(int fd, const void *frame, size_t size)
 {
+    size_t sent = 0;
+    while (sent < size) {
+        ssize_t n = send(fd,(const char *)frame+sent,size-sent,MSG_NOSIGNAL);
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = {.fd=fd,.events=POLLOUT};
+            int rc = poll(&p,1,1000);
+            if ((rc > 0 && (p.revents & POLLOUT)) || (rc < 0 && errno == EINTR)) continue;
+        }
+        return -1; /* Never append damage after a partial frame. */
+    }
+    return 0;
+}
+#endif
+
+#ifdef LUMEN_OP_WORK
+/* Publish before first damage so Projects can place the restored window. */
+static int publish_location(browser *b, lumen_window_t *win)
+{
+    const char *url = b->location;
+    int valid = !strncasecmp(url,"https://",8) && url[8] && !strchr("/?#:",url[8]) &&
+                !strpbrk(url," \t\r\n") && strlen(url) < sizeof(b->published);
+    char page[sizeof(b->published)] = "";
+    if (valid) {
+        strcpy(page,"https://");
+        strcpy(page+8,url+8);
+    }
+    if (b->reported && !strcmp(page,b->published)) return 0;
+    /* An unsupported or too-long location clears a previously valid URL. */
+    struct {
+        lumen_msg_hdr_t header;
+        lumen_work_t work;
+    } msg = {{LUMEN_OP_WORK,sizeof(lumen_work_t)},
+             {.window_id=win->id,.kind=LUMEN_WORK_WEB,.count=valid}};
+    strcpy(msg.work.paths[0],page);
+    if (publish(win->fd,&msg,sizeof(msg))) return -1;
+    strcpy(b->published,page);
+    b->reported = 1;
+    return 0;
+}
+#endif
+
+/* The shell alone knows the account's home. Use local names, exclusive
+ * creation and a bounded buffer. A failed write never produces a notice. */
+static int save_document(char path[256], int kind, const void *data, int size)
+{
+    static const char *const ext[] = {
+        [DOC_BINARY]="bin", [DOC_HTML]="html", [DOC_TEXT]="txt", [DOC_PNG]="png",
+        [DOC_JPEG]="jpg", [DOC_PDF]="pdf", [DOC_JSON]="json"
+    };
+    const char *home = getenv("HOME");
+    if (!home || *home != '/' || size <= 0 || size > L_CAPACITY ||
+        (unsigned)kind >= sizeof(ext)/sizeof(*ext)) return -1;
+    char dir[256], stamp[32];
+    time_t now = time(NULL);
+    struct tm t;
+    if (!localtime_r(&now,&t) || !strftime(stamp,sizeof(stamp),"%Y%m%d-%H%M%S",&t) ||
+        snprintf(dir,sizeof(dir),"%s/Downloads",home) >= (int)sizeof(dir) ||
+        (mkdir(dir,0755) && errno != EEXIST)) return -1;
+    for (int i = 0; i < 100; ++i) {
+        if (snprintf(path,256,"%s/page-%s-%02d.%s",dir,stamp,i,ext[kind]) >= 256) return -1;
+        int fd = open(path,O_CREAT|O_EXCL|O_WRONLY,0644);
+        if (fd < 0 && errno == EEXIST) continue;
+        if (fd < 0) return -1;
+        int sent = 0;
+        while (sent < size) {
+            ssize_t n = write(fd,(const char *)data+sent,size-sent);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            sent += n;
+        }
+        int ok = sent == size && !fsync(fd);
+        if (close(fd) || !ok) { unlink(path); return -1; }
+        return 0;
+    }
+    return -1;
+}
+
+static void request_document(browser *b)
+{
+    if (b->saving) return;
+    b->repaint = 1;
+    if (!page_visible(b) || (b->flags & L_LOADING)) {
+        b->notice = "Wait for a page to load before saving";
+        return;
+    }
+    b->saving = 1;
+    b->notice = "Saving the main document…";
+    queue(b,(lantern_msg){.type=L_SAVE_PAGE,.x=b->navigation});
+}
+
+static int paint(browser *b, lumen_window_t *win)
+{
+#ifdef LUMEN_OP_WORK
+    if (publish_location(b,win)) return -1;
+#endif
     glyph_ui_t *u = &b->ui;
     surface_t *s = &b->surface;
     glyph_ui_begin_glass(u, s, u->width);
@@ -152,6 +264,13 @@ static void paint(browser *b, lumen_window_t *win)
         glyph_ui_text(u, (glyph_rect_t){20,y+23,u->width-40,25}, GLYPH_BODY, GLYPH_CENTER,
                       failed ? b->error : b->location, p.muted);
     }
+    if (b->notice && !b->invalid) {
+        int w = u->width < 360 ? u->width-20 : 340;
+        glyph_rect_t r = {u->width-w-10,59,w,36};
+        glyph_ui_box(u,r,10,p.raised);
+        glyph_ui_outline(u,r,10,1,p.line);
+        glyph_ui_text(u,r,GLYPH_SMALL,GLYPH_CENTER,b->notice,p.ink);
+    }
     if (b->invalid) {
         int x = u->width < 437 ? u->width-315 : 122;
         glyph_ui_box(u, (glyph_rect_t){x,55,303,34}, 9, p.raised);
@@ -166,6 +285,7 @@ static void paint(browser *b, lumen_window_t *win)
         b->resizing = 0;
     }
     b->repaint = 0;
+    return 0;
 }
 
 static void focus_address(browser *b)
@@ -243,6 +363,8 @@ static void edit(browser *b, unsigned c)
  * Preserve shifted characters and send a release after each press. */
 static void key(browser *b, unsigned c)
 {
+    if (b->notice) { b->notice = NULL; b->repaint = 1; }
+    if (c == 19) { b->invalid = 0; request_document(b); return; } /* Ctrl+S */
     if (c == 12) { focus_address(b); return; }  /* Ctrl+L */
     if (c == 18) { blur_address(b); queue(b, (lantern_msg){ .type = L_RELOAD }); return; }
     if (b->ui.focus == ADDRESS) { edit(b, c); return; }
@@ -317,6 +439,8 @@ static void mouse(browser *b, const lumen_event_t *e)
     int old_hover = b->ui.hover, old_pressed = b->ui.pressed;
     int hit = glyph_ui_pointer(&b->ui, x, y, what, buttons);
     if (old_hover != b->ui.hover || old_pressed != b->ui.pressed) b->repaint = 1;
+    if (b->notice && what == LUMEN_MOUSE_DOWN) { b->notice = NULL; b->repaint = 1; }
+    if (hit == L_SAVE_PAGE) { request_document(b); return; }
     if (hit == ADDRESS) { focus_address(b); return; }
     if (hit == GO) { submit(b); return; }
     if (hit) {
@@ -357,12 +481,39 @@ static void mouse(browser *b, const lumen_event_t *e)
     queue(b, m);
 }
 
-static int receive(browser *b, int channel, const uint32_t *shared)
+static int receive(browser *b, int channel, const uint32_t *shared, lumen_window_t *win)
 {
     lantern_msg m;
     int rc = lantern_recv(channel, &m);
     if (rc <= 0) return rc;
     switch (m.type) {
+    case L_DOCUMENT: {
+        if (!b->saving || b->ack) return -1;
+        b->saving = 0;
+        b->ack = m.value > 0;
+        char path[256];
+        if (m.value == DOC_TOO_LARGE || m.value > L_CAPACITY)
+            b->notice = "This document exceeds the 8 MiB limit";
+        else if (m.value <= 0) b->notice = "No complete document to save";
+        else if (save_document(path,m.x,shared,m.value))
+            b->notice = "Could not save in Downloads";
+        else {
+            b->notice = "Document saved in Downloads";
+            fprintf(stderr,"[LANTERN] saved %d bytes to %s\n",m.value,path);
+#ifdef LUMEN_OP_ACTIVITY
+            struct {
+                lumen_msg_hdr_t header;
+                lumen_activity_t event;
+            } msg = {{LUMEN_OP_ACTIVITY,sizeof(lumen_activity_t)},
+                     {.window_id=win->id,.kind=LUMEN_DOWNLOAD,.items=1,.bytes=m.value}};
+            strcpy(msg.event.path,path);
+            if (publish(win->fd,&msg,sizeof(msg))) return -1;
+#else
+            (void)win;
+#endif
+        }
+        break;
+    }
     case L_FRAME:
         if (b->ack) return -1;
         b->ack = 1;
@@ -417,7 +568,7 @@ int browser_run(lumen_window_t *win, const char *url)
     b->initial_width = win->w > L_WIDTH ? win->w : L_WIDTH;
     b->viewport = (glyph_rect_t){ 0, BAR, L_WIDTH, L_HEIGHT };
     if (layout(b, win) < 0 || flush(b, channel) < 0) goto out;
-    paint(b, win);
+    if (paint(b, win)) goto out;
     for (;;) {
         /* Wait on both sources so a quiet desktop never stalls a page and
          * a busy page never starves the desktop. Queue bounded input while
@@ -457,9 +608,9 @@ int browser_run(lumen_window_t *win, const char *url)
                 if (e.type == LUMEN_EV_KEY && e.key.pressed) key(b, e.key.keycode);
             }
         }
-        int frame = (fds[1].revents & POLLIN) ? receive(b, channel, shared) : 0;
+        int frame = (fds[1].revents & POLLIN) ? receive(b, channel, shared, win) : 0;
         if (frame < 0 || flush(b, channel) < 0) break;
-        if (b->repaint) paint(b, win);
+        if (b->repaint && paint(b, win)) break;
         if (frame) {
             ++b->presented;
             if (b->presented == 1 || b->presented % 60 == 0)

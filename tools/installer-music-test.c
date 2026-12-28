@@ -14,6 +14,8 @@
 static int no_codec, fail_write, frozen;
 static atomic_int opens, closes, writes, loops, clock_reads, audible;
 static long bytes;
+static atomic_int diagnostic;
+static long energy[2];
 
 static FILE *probe(const char *path, const char *mode)
 {
@@ -45,6 +47,11 @@ static ssize_t emit(int fd, const void *data, size_t size)
     if (fail_write) { errno = EIO; return -1; }
     if (++writes % 17 == 1) { errno = EINTR; return -1; }
     if (size > 500) size = 500;   /* Force short writes. */
+    if (diagnostic) {
+        assert(size%4==0);
+        const int16_t *pcm=data;
+        for (size_t i=0;i<size/2;++i) energy[i%2]+=pcm[i]<0 ? -(int)pcm[i] : pcm[i];
+    }
     const unsigned char *p = data;
     if (!audible) for (size_t i = 0; i < size; ++i) if (p[i]) { audible = 1; break; }
     bytes += size;
@@ -102,10 +109,26 @@ int main(void)
     installer_music_toggle();
     WAIT_FOR(opens == closes);
     assert(installer_music_state() == 0);
+    assert(!installer_music_channel(0) && !installer_music_channel(3));
+    diagnostic=1;
+    for (int ch=1;ch<=2;ch++) {
+        energy[0]=energy[1]=0;
+        assert(installer_music_channel(ch));
+        assert(!installer_music_channel(3-ch));
+        WAIT_FOR(installer_music_test()==ch+2);
+        assert(bytes==48000*36/100*4 && energy[ch-1]>0 && !energy[2-ch]);
+        assert(opens==closes && installer_music_state()==0);
+    }
+    fail_write=1;
+    assert(installer_music_channel(1));
+    WAIT_FOR(installer_music_test()==-1);
+    assert(opens==closes);
+    fail_write=0;
+    diagnostic=0;
     int before = writes;
     installer_music_toggle();
     WAIT_FOR(writes > before && opens == closes + 1);
-    assert(installer_music_state() == 1);
+    assert(installer_music_state() == 1 && !installer_music_channel(1));
     installer_music_toggle();
     WAIT_FOR(opens == closes);
     installer_music_stop();
@@ -114,5 +137,5 @@ int main(void)
     WAIT_FOR(loops >= 2);
     installer_music_stop();
     assert(audible && opens == closes && installer_music_state() == -1);
-    puts("Setup music passed (decode, loop, errors, mute, resume, shutdown)");
+    puts("Setup music passed (decode, loop, errors, stereo isolation, mute, resume, shutdown)");
 }

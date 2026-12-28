@@ -22,7 +22,7 @@ int glyph_label_width(const char *text, int size)
     if (g_font_ui)
         return font_text_width(g_font_ui, size, text);
     int len = 0;
-    while (text && *text) { font_next(&text); len++; }
+    while (text && *text) { font_next_display(&text); len++; }
     return len * FONT_W;
 }
 
@@ -52,7 +52,7 @@ draw_text_ui(surface_t *s, int x, int y, const char *str, uint32_t fg)
     if (g_font_ui)
         font_draw_text(s, g_font_ui, UI_FONT_SIZE, x, y, str, fg);
     else while (*str) {
-        unsigned c = font_next(&str);
+        unsigned c = font_next_display(&str);
         char cell[2] = {c == 0x2026 ? '.' : c < 128 ? (char)c : '?', 0};
         draw_text_t(s, x, y, cell, fg);
         x += FONT_W;
@@ -479,7 +479,6 @@ const char *glyph_label_fit(const char *src, int size, int max_w, int keep_end,
     if (!out || outsz <= 0) return out;
     if (!src) { out[0] = '\0'; return out; }
 
-    const char *p = src;
     int width = glyph_label_width(src, size);
     int cut = width > max_w;
     int marker = cut ? glyph_label_width("…", size) : 0;
@@ -488,23 +487,16 @@ const char *glyph_label_fit(const char *src, int size, int max_w, int keep_end,
         return out;
     }
     int cap = outsz - 1 - (cut ? 3 : 0);
-    int budget = max_w - marker;
+    if (!cut && strlen(src) <= (size_t)cap) {
+        strcpy(out, src);
+        return out;
+    }
+    const char *p = font_fit(g_font_ui, size, src, max_w, cap, keep_end, cut);
     if (keep_end) {
-        const char *end = src + strlen(src);
-        while (*p && (width > budget || end - p > cap)) {
-            unsigned c = font_next(&p);
-            width -= g_font_ui ? font_advance(g_font_ui, size, c) : FONT_W;
-        }
         if (cut) memcpy(out, "…", 3);
         strcpy(out + (cut ? 3 : 0), p);
     } else {
-        int used = 0;
-        while (*p && used < cap) {
-            unsigned c = font_next(&p);
-            budget -= g_font_ui ? font_advance(g_font_ui, size, c) : FONT_W;
-            if (budget < 0 || p - src > cap) break;
-            used = (int)(p - src);
-        }
+        int used = (int)(p - src);
         memcpy(out, src, used);
         strcpy(out + used, cut ? "…" : "");
     }

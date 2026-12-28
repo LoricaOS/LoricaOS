@@ -14,17 +14,19 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 
-OUT="${1:?usage: assemble-desktop-rootfs.sh <out.img> [--candidate|--candidate-light|--rehearsal|--soak]}"
+OUT="${1:?usage: assemble-desktop-rootfs.sh <out.img> [--candidate|--candidate-light|--rehearsal|--creator|--soak]}"
 SERVER=build/rootfs-server.img
 OVERLAY=build/desktop-overlay
 if [[ $# == 2 && ( $2 == --candidate || $2 == --candidate-light ) ]]; then
     OVERLAY=build/desktop-candidate/desktop-overlay
+elif [[ $# == 2 && $2 == --creator ]]; then
+    OVERLAY=build/creator/desktop-overlay
 elif [[ $# == 2 && $2 == --rehearsal ]]; then
     OVERLAY=build/desktop-rehearsal/desktop-overlay
 elif [[ $# == 2 && $2 == --soak ]]; then
     SERVER=build/rootfs-soak.img
 elif [ "$#" -ne 1 ]; then
-    echo "assemble: expected <out.img> [--candidate|--candidate-light|--rehearsal|--soak]" >&2
+    echo "assemble: expected <out.img> [--candidate|--candidate-light|--rehearsal|--creator|--soak]" >&2
     exit 2
 fi
 DB=$OVERLAY.db
@@ -64,7 +66,8 @@ write_file() {   # <src> <dest-abs> <octal-mode>
     $DEBUGFS -w -R "set_inode_field $dest mode $mode" "$OUT" >/dev/null 2>&1
     # debugfs can return success even when an operation failed (e.g. the
     # overlay exhausted the image). Check the file, not just the tool.
-    if ! $DEBUGFS -R "dump $dest /dev/stdout" "$OUT" 2>"$tmp/debugfs.log" |
+    # Use the existing pipe. Reopening /dev/stdout for dump fails on macOS.
+    if ! $DEBUGFS -R "cat $dest" "$OUT" 2>"$tmp/debugfs.log" |
             cmp -s "$src" -; then
         echo "[assemble] payload verification failed: $dest" >&2
         cat "$tmp/debugfs.log" >&2
@@ -95,6 +98,9 @@ fi
 "$STRIP" -o "$tmp/startup-chime" user/bin/startup-chime/startup-chime.elf
 write_file "$tmp/startup-chime" /bin/startup-chime 0100755
 write_file rootfs-desktop/usr/share/startup.mp3 /usr/share/startup.mp3 0100644
+for sound in rootfs-desktop/usr/share/loricaos/alpenglow/*.mp3; do
+    write_file "$sound" "${sound#rootfs-desktop}" 0100644
+done
 
 # 2. gui-installer (built in-tree; the live-only installer, not a herald package).
 tmpelf="$tmp/gui-installer"

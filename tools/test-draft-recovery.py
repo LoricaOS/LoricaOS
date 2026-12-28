@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Interrupt real Editor and Calendar windows on a disposable UEFI installation.
 
-The guest syncs before QEMU is stopped. This tests the last explicit checkpoint,
-not a power cut inside an ext2 operation. No existing disks or host accounts.
+The guest syncs before QEMU is stopped. Check explicit drafts, the Editor's
+idle checkpoint and independent edits to the originals. No existing disks or
+host accounts. Use --explicit-only for earlier clients without idle recovery.
 """
 import argparse
 from datetime import date, timedelta
@@ -55,7 +56,7 @@ def flush(vm):
     time.sleep(.6)
 
 
-def interrupt_clients(vm):
+def interrupt_clients(vm, explicit_only):
     login(vm, PRIMARY)
     launch(vm, "term", "TERM")
     desktop["provision"](vm)
@@ -68,7 +69,11 @@ def interrupt_clients(vm):
     vm.expect("[EDIT] draft kept", 8)
     vm.keys(":two", "ctrl-d")
     vm.expect("[EDIT] draft kept", 8)
-    vm.keys(":unpublished")
+    if explicit_only:
+        vm.keys(":unpublished")
+    else:
+        vm.keys(":three")
+        vm.expect("[EDIT] recovery checkpoint tab=1 bytes=11", 10)
 
     launch(vm, "calendar", "CAL")
     vm.keys(":today", "ret")
@@ -92,13 +97,14 @@ def interrupt_clients(vm):
     return today
 
 
-def verify(work, today, recovered):
+def verify(work, today, recovered, explicit_only):
     image = installer["check_disk"](work, work / "disk.raw", 512, False, True)
     notes = f"{today} newer\n"
     if recovered:
         notes += f"{today + timedelta(days=1)} next\n"
+    checkpoint = b"onetwo" if explicit_only else b"onetwothree"
     for name, expected in (("untitled.txt", b"external\n"), (".calendar", notes.encode()),
-                           ("copy.txt", b"onetwo" if recovered else None)):
+                           ("copy.txt", checkpoint if recovered else None)):
         path = f"home/{PRIMARY}/{name}"
         if file_bytes(image, path) != expected:
             raise RuntimeError(f"unexpected {'recovered' if recovered else 'interrupted'} bytes: {path}")
@@ -159,21 +165,23 @@ def main():
     cli.add_argument("--code", type=Path, default="/usr/share/OVMF/OVMF_CODE_4M.fd")
     cli.add_argument("--vars", type=Path, default="/usr/share/OVMF/OVMF_VARS_4M.fd")
     cli.add_argument("--captures", type=Path)
+    cli.add_argument("--explicit-only", action="store_true",
+                     help="verify legacy Editor builds without idle checkpoints")
     options = cli.parse_args()
     if options.captures:
         options.captures.mkdir(parents=True, exist_ok=True)
     with installed_primary(options.iso, options.code, options.vars, desktop=True,
                            captures=options.captures) as (work, args):
         with installer["boot"](work, args, False) as vm:
-            today = interrupt_clients(vm)
+            today = interrupt_clients(vm, options.explicit_only)
         check_boot(vm.log)
         vm.log.rename(work / "interrupted.log")
-        verify(work, today, False)
+        verify(work, today, False, options.explicit_only)
         print("PASS: interrupted both dirty clients; external originals intact", flush=True)
         with installer["boot"](work, args, False) as vm:
             restore(vm, args)
         check_boot(vm.log)
-        verify(work, today, True)
+        verify(work, today, True, options.explicit_only)
     print("PASS: other user, cold Later/Restore, failed save, note conflict, discard and exact bytes")
 
 

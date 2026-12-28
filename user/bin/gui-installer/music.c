@@ -15,7 +15,45 @@
 static const char track[] = "/usr/share/loricaos/The-Far-Shore.mp3";
 static pthread_t worker;
 static int started;
-static atomic_int state = -1;
+static atomic_int state = -1, sample;
+
+int installer_music_channel(int channel)
+{
+    if (state || (channel!=1 && channel!=2)) return 0;
+    int current=sample;
+    if (current==1 || current==2) return 0;
+    return atomic_compare_exchange_strong(&sample,&current,channel);
+}
+
+int installer_music_test(void) { return sample; }
+
+/* A short, soft 500 Hz diagnostic tone. Silence is exact on the other
+ * channel. This uses Setup's existing audio worker and never blocks input. */
+static int channel_test(int channel)
+{
+    int fd=open("/dev/audio",O_WRONLY|O_CLOEXEC);
+    if (fd<0) return -1;
+    int16_t pcm[480*2]={0};
+    int ok=1;
+    for (int block=0;block<36 && state>=0 && ok;block++) {
+        for (int i=0;i<480;i++) {
+            int phase=i%96;
+            int triangle=phase<48 ? phase-24 : 72-phase;
+            int level=block==0 ? i : block==35 ? 479-i : 480;
+            pcm[i*2+channel-1]=(int16_t)(triangle*level/3);
+        }
+        for (size_t done=0;done<sizeof(pcm);) {
+            ssize_t n=write(fd,(char *)pcm+done,sizeof(pcm)-done);
+            if (n<0 && errno==EINTR) continue;
+            if (n<=0) { ok=0; break; }
+            done+=(size_t)n;
+        }
+    }
+    if (close(fd) || !ok) return -1;
+    /* No new writes while the short buffer drains. */
+    for (int i=0;i<20 && state>=0;i++) usleep(20000);
+    return channel+2;
+}
 
 typedef struct {
     int fd;
@@ -40,7 +78,9 @@ static int output(void *context, int16_t *pcm, int frames)
             out->fd = -1;
             out->frames = 0;
         }
-        usleep(20000);
+        int channel=sample;
+        if (channel==1 || channel==2) sample=channel_test(channel);
+        else usleep(20000);
     }
     if (state < 0) return -1;
     if (out->fd < 0) {

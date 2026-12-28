@@ -79,7 +79,8 @@ void scene_paint(surface_t *s, int percent, int music)
                             glyph_px(&header,23),0x0d1533,178);
     glyph_ui_symbol(&header,(glyph_rect_t){r.x+16,r.y+12,22,22},GLYPH_SPEAKER,0xffdbb4);
     glyph_ui_text(&header,(glyph_rect_t){r.x+47,r.y+3,151,40},18,GLYPH_CENTER,
-                  music < 0 ? "Audio unavailable" : music ? "Mute music" : "Resume music",0xffffff);
+                  music == -2 ? "Music paused" : music < 0 ? "Audio unavailable" :
+                  music ? "Mute music" : "Resume music",0xffffff);
     glyph_ui_text(&header,(glyph_rect_t){49,723,380,45},18,GLYPH_LEFT,
                   "The Far Shore    /    Alpenglow",0xdce3ff);
 }
@@ -104,6 +105,8 @@ static void title(glyph_ui_t *u, const char *caption, const char *first, const c
 void scene_welcome(glyph_ui_t *u, const char *version)
 {
     title(u,version,"Welcome to","LoricaOS");
+    glyph_ui_text(u,(glyph_rect_t){u->width/12,u->height/2+52,u->width/2,28},18,GLYPH_LEFT,
+                  "You’ll need UEFI and a disk you can erase.",0xe5e8ff);
 }
 
 void scene_install(glyph_ui_t *u, const char *step, int percent)
@@ -123,18 +126,22 @@ void scene_install(glyph_ui_t *u, const char *step, int percent)
                   "Keep this computer powered on until Setup finishes.",0xe5e8ff);
 }
 
-void scene_complete(glyph_ui_t *u, const char *disk, const char *size, int encrypted)
+void scene_complete(glyph_ui_t *u, const char *disk, const char *size, int encrypted, const char *login)
 {
     title(u,"INSTALLATION COMPLETE","Welcome","home.");
     char line[120];
     snprintf(line,sizeof(line),"%s   /   %s   /   System and boot files verified",disk,size);
-    int x = u->width/12, y = u->height/2 + 60;
-    glyph_ui_text(u,(glyph_rect_t){x,y,u->width/2,27},18,GLYPH_LEFT,line,0xffffff);
-    glyph_ui_text(u,(glyph_rect_t){x,y+28,u->width/2,27},18,GLYPH_LEFT,
-                  "Remove the live media before starting from the disk.",0xffffff);
-    if (encrypted)
-        glyph_ui_text(u,(glyph_rect_t){x,y+56,u->width/2,27},17,GLYPH_LEFT,
-                      "Use your original account password to unlock the disk.",0xffe1bb);
+    int x = u->width/12, y = u->height/2 + 46, w = u->width/2;
+    glyph_ui_text(u,(glyph_rect_t){x,y,w,27},18,GLYPH_LEFT,line,0xffffff);
+    glyph_ui_text(u,(glyph_rect_t){x,y+28,w,27},18,GLYPH_LEFT,
+                  "Remove the live media and boot this disk in UEFI mode.",0xffffff);
+    if (encrypted) {
+        y += 28;
+        glyph_ui_text(u,(glyph_rect_t){x,y+28,w,27},17,GLYPH_LEFT,
+                      "Unlock the disk with your original account password.",0xffe1bb);
+    }
+    snprintf(line,sizeof(line),"Sign in as %s",login);
+    glyph_ui_text(u,(glyph_rect_t){x,y+56,w,27},18,GLYPH_LEFT,line,0xffffff);
 }
 
 void scene_buttons(glyph_ui_t *u, int back, int next, int done)

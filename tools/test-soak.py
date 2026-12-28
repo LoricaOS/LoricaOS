@@ -110,24 +110,42 @@ def clock_sample(pixels):
     return hashlib.sha256(clock).hexdigest()
 
 
+def terminal_frame(data):
+    """Right edge and top of a centered Terminal on the 1280x800 desktop."""
+    geometry = re.match(rb" (\d+)x(\d+) cols=\d+ rows=\d+\b", data)
+    if not geometry:
+        raise RuntimeError("Missing Terminal client geometry")
+    width, height = map(int, geometry.groups())
+    if not (400 <= width <= 1278 and height >= 300):
+        raise RuntimeError(f"Unexpected Terminal geometry: {geometry.group()!r}")
+    # The frame adds a one-pixel border and a title bar. Tall clients
+    # start immediately below the panel, even if they exceed the work area.
+    return (1280+width+2)//2, 34 + max(0, (800-34-96-height-32)//2)
+
+
 def observe_client(ui, tag):
     """The VM owns the window. Use normal close actions, not signal rights."""
-    def sample():
-        pixels = ui.screen()
+    def sample(pixels):
         return b"".join(pixels[(y*1280+480)*3:(y*1280+800)*3:12]
                         for y in range(300, 500, 4))
 
+    ui.vm.expect(f"[{tag.decode()}] connected", 8)
     time.sleep(.75)
-    visible = sample()
     if tag == b"TERM":
-        # Terminal consumes Esc as PTY input. Use its title-bar close
-        # control on the standard 1280x800 soak desktop.
-        ui.click(990, 49)
+        ui.move(1190, 180)  # uncover the close button on subsequent launches
+    pixels = ui.screen()
+    visible = sample(pixels)
+    if tag == b"TERM":
+        # Esc goes to the PTY. Verify the actual title-bar control before
+        # clicking it, since the active font determines the client size.
+        right, top = terminal_frame(ui.vm.log.read_bytes()[ui.vm.offset:])
+        ui.check_close(pixels, right, top)
+        ui.click(right-17, top+15)
     else:
         ui.vm.keys("esc")
     ui.vm.expect(f"[{tag.decode()}] exit", 8)
     time.sleep(.2)
-    if sum(a != b for a, b in zip(visible, sample())) < 1000:
+    if sum(a != b for a, b in zip(visible, sample(ui.screen()))) < 1000:
         raise RuntimeError(f"{tag.decode()} did not visibly open and close")
 
 

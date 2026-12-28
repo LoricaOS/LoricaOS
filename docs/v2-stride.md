@@ -81,7 +81,8 @@ Each of the eight possible tabs has independent selection, scroll, search,
 undo history, saved state and draft. The document limit is 512 KiB per tab;
 history is bounded to 256 operations and 2 MiB of text per tab. `Ctrl+S`
 saves, `Ctrl+G` opens Save As and `Ctrl+D` explicitly keeps a draft.
-Drafts are not autosave. A failed save keeps the edits.
+Editor also checkpoints dirty tabs after three seconds of inactivity.
+Saving the original still takes an explicit save. A failed save keeps the edits.
 
 `Ctrl+W` closes only the current tab. `Ctrl+Q` or a window close reviews
 all modified tabs. A [background document](stride/review.jpg) cannot be
@@ -89,6 +90,9 @@ hidden by a clean foreground tab during sign-out. Enter cancels by default.
 Saves take effect immediately; discards wait until review is complete.
 
 ## Use the desktop from the keyboard
+
+See [the workbench shortcuts](v2-workbench.md) for the app command palette,
+Alt+Tab, Show Desktop and the latest Files, Editor and Terminal controls.
 
 ![A keyboard-driven move with live dimensions and instructions](stride/move-preview.jpg)
 
@@ -99,7 +103,9 @@ Saves take effect immediately; discards wait until review is complete.
 | `Alt+G` / `Alt+R` | Move / resize with arrows. Tab changes mode, Space toggles one-pixel steps, Enter applies, Esc cancels. |
 | `Alt+1` / `Alt+2` / `Alt+3` / `Alt+0` | Tile left / right, toggle maximize, restore or center. |
 | `Ctrl+Alt+R` | Open Run. Type `cal` and use the arrows to choose Calculator or Calendar. |
-| `Alt+Space` | Search applications and windows. |
+| `Alt+Space` | Search applications, windows, settings and home folders or calculate. |
+| `Alt+J` / `Alt+B` | Manage [desks and projects](v2-studio.md) or reopen a session. |
+| `Alt+S` / `Alt+V` | Capture the screen or search clipboard history. |
 
 In Settings search for `shortcuts` and press Enter twice to open the
 [keyboard guide](stride/settings-shortcuts.jpg). Search for `monitor`

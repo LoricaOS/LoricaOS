@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 static int play(void *context, int16_t *stereo, int frames)
@@ -28,8 +29,40 @@ static int play(void *context, int16_t *stereo, int frames)
     return 0;
 }
 
-int main(void)
+/* Desktop events run in their own short-lived player. Aegis has one
+ * output stream, so leave an active movie, Setup or boot chime alone. */
+static int play_event(const char *event)
 {
+    static const char *const names[] = {
+        "sign-in", "lock", "unlock", "sign-out", "screenshot", "error", NULL
+    };
+    int i = 0;
+    while (names[i] && strcmp(event, names[i])) ++i;
+    if (!names[i]) return 1;
+
+    FILE *hda = fopen("/proc/hda", "r");
+    if (!hda) return 0;
+    char line[256];
+    int idle = 0;
+    while (fgets(line, sizeof line, hda))
+        if (!strncmp(line, "idle played_ms=", 15)) { idle = 1; break; }
+    fclose(hda);
+    if (!idle) return 0;
+
+    char path[128];
+    snprintf(path, sizeof path, "/usr/share/loricaos/alpenglow/%s.mp3", event);
+    int fd = open("/dev/audio", O_WRONLY);
+    if (fd < 0) return 0;
+    int rc = audio_play_file(fd, path);
+    if (close(fd) || rc) return 1;
+    dprintf(2, "[LUMEN] %s sound queued\n", event);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2) return play_event(argv[1]);
+    if (argc != 1) return 1;
     int fd = -1;
     int rc = audio_stream_file("/usr/share/startup.mp3", play, &fd);
     if (fd < 0) return 0;

@@ -29,7 +29,8 @@ python3 ports/lantern/qa/run.py browser build/lantern/preview \
 
 Use **Ctrl+L**, type a hostname or HTTPS URL and press Enter. Click links,
 type in forms, scroll or use Back, Forward and Reload. Ctrl+R also reloads.
-Close the QEMU window to stop the preview. The guest disk runs in snapshot
+[Ctrl+S or Save](shell/README.md#downloads-and-projects) saves a loaded
+main document of up to 8 MiB to Downloads. Close the QEMU window to stop the preview. The guest disk runs in snapshot
 mode. To choose a different initial page, replace `--exercise` on the first
 command that builds media with `--url https://www.wikipedia.org/ --show`.
 The preview records diagnostics in `vm.log` and makes no automated pass claim.

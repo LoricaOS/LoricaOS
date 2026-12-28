@@ -139,3 +139,97 @@ The [six-client memory run](v2-desktop-pressure.md) checks that the desktop
 can still do work at lower RAM sizes. A physical ThinkPad run, continuous
 drag pacing, long sessions, and device-specific framebuffer bandwidth
 remain separate qualification work.
+
+## VirtIO display preview
+
+The [preview component patch](v2-desktop-polish.patch) includes Lumen,
+Glyph and System Monitor. See the [source build order](v2-boot-timing.md).
+Use a matching local Aegis build with CONFIG_VIRTIO_GPU enabled. Select
+`-vga none -device virtio-vga,xres=1280,yres=800` for this path. Standard
+VGA and a firmware framebuffer keep the software cursor and direct display.
+No VirGL, OpenGL or host GPU support is required. Glyph and Lumen still
+render the scene on the CPU.
+
+Lumen keeps a clean scene in RAM. The VirtIO driver takes cursor position
+changes on the cursor queue. When the shape changes, it uploads a new
+sprite and waits for a fence before using it. A failed device cursor
+operation switches the compositor to its software pointer. A guest
+screenshot includes the pointer in either mode. QEMU's own screendump
+can omit the device cursor, so the VirtIO tests inspect cursor commands.
+
+Full updates can use a second host resource backed by the same guest
+staging memory. Aegis uploads a complete frame before switching the
+scanout. Small updates transfer only their regions to the visible resource.
+An incomplete frame can never select the other buffer. The original
+single-resource path remains available. This is independent of vertical
+blanking, and the animation clock has a 60 Hz target. Input wakes the
+compositor without forcing an extra animation tick.
+
+### Observing a session
+
+Press **3** in System Monitor or choose **View → Display**. The rate counts
+completed presents, including changes made by the monitor itself. The
+driver's mean time includes queue waits. The upload figure counts requested
+pixel bytes, excluding commands and cursor images. Direct framebuffer
+writes have no transfer step, so the monitor leaves those fields blank.
+On older kernels the display view reports that the counters are unavailable.
+The source is a cumulative snapshot in `/proc/display`.
+
+The existing framebuffer map and full present calls remain unchanged for
+older clients. Call 524 takes a cursor operation, hotspot position and an
+optional sprite. Call 525 submits up to 16 in-bounds rectangles. Lumen
+retries via 515 on failure. All three operations use the existing display
+owner's framebuffer permission.
+
+### Reproducing the comparison
+
+Use two live autologin images of the same desktop profile. Run each
+measurement with no other emulator running. The tools start diskless
+two-CPU guests without a network adapter. Use a QEMU build with the
+VirtIO GPU trace events and timestamp logging available.
+
+```sh
+python3 tools/test-virtio-display.py after.iso display-verify
+python3 tools/bench-virtio-display.py before.iso before-1 --count 40
+python3 tools/bench-virtio-display.py after.iso after-1 --count 40
+python3 tools/test-desktop.py after.iso --launcher --windows --captures vga-verify
+```
+
+For a repeatable series use three boots per image, reversing the order
+in the second pair. Keep every trace and results.json. The benchmark
+alternates pointer motions over empty paper, a Files filter edit and its
+undo, and a short title bar drag in each direction. Each interval starts
+at monitor input submission and ends at the last QEMU timestamp for the
+relevant flush or device cursor command. An unrelated panel repaint can
+fall in a sample. Report median and 95th percentile across all actions
+of a given type and include any concurrent traffic in the totals.
+
+The startup sample uses full-screen flush timestamps 250–1450 ms after
+the first frame. Compute frame intervals within each boot, then pool them.
+Use the reciprocal of the mean interval for the average presentation rate.
+These figures include guest scheduling and emulator time. They cannot
+establish physical refresh rate, tearing or performance on Radeon hardware.
+
+### Preview measurements
+
+QEMU 11.0.2 ran three boots of each desktop preview on the same host with
+two emulated CPUs, 1536 MiB of RAM and a 1280 × 800 VirtIO display. The
+control used the preceding preview with full-screen transfers and a
+software pointer. Each row pools 120 inputs per image.
+
+| Action | Median bytes before → after | Median ms before → after | p95 ms before → after |
+| --- | ---: | ---: | ---: |
+| Move the pointer | 4,096,000 → 0 | 5.77 → 4.94 | 9.42 → 9.36 |
+| Edit the Files filter | 4,096,000 → 132,176 | 17.21 → 17.60 | 22.25 → 22.98 |
+| Drag the Files window | 4,096,000 → 1,642,200 | 17.31 → 17.56 | 22.54 → 23.96 |
+
+Across these actions, framebuffer traffic fell 85.56%. The only framebuffer
+transfer during the 120 pointer moves was a 352-byte panel update. During
+drags the device pointer moved in a median 4.23 ms, ahead of the window.
+Neither the filter nor the drag completed its repaint faster in this run.
+
+The startup animation submitted 48.81 frames/s before and 60.10 after.
+The standard deviation of frame intervals rose from 1.65 to 4.74 ms.
+The 60 Hz target falls between the 10 ms wakeups of the x86 timer.
+These results describe the preview images with SHA-256 prefixes
+`9a76a83c1ac6` and `b466f93afe3b`, respectively.

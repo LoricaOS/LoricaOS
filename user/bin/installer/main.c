@@ -201,19 +201,23 @@ int main(int argc, char **argv)
         !install_confirmed(&target, answer)) goto cancel;
     puts("\n  4 / 4    Installing LoricaOS\n  Keep the computer powered on.\n");
     int encrypted = a.encrypted;
+    char login[sizeof(a.username)];
+    snprintf(login, sizeof(login), "%s", a.username);
     install_progress_t progress = {
         .on_step = on_step, .on_progress = on_progress, .on_error = on_error
     };
     if (install_run_all(&target, answer, &a, &progress)) {
         printf("\n  Installation failed. %s\n", progress.writes_started ?
                "The disk may be incomplete. Do not boot it." : "No disk was changed.");
+        puts("  After resolving the error, run installer again from the live media.");
         return 1;
     }
     install_size(size, sizeof(size), progress.filesystem_bytes);
     printf("\n  Installation complete on %s. System filesystem: %s.\n"
            "  Remove the live media, then boot this disk in UEFI mode.\n",
            target.disk.name, size);
-    if (encrypted) puts("  Unlock the disk with the account password you just chose.");
+    if (encrypted) puts("  Unlock the disk with your original account password.");
+    printf("  Sign in as %s.\n", login);
     return 0;
 cancel:
     install_wipe(&a, sizeof(a));

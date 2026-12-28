@@ -23,6 +23,23 @@ Failure injection covers fork/pipe/dup2 failures, interrupted/short/zero writes,
 and pipeline cleanup. Repeated pipelines run under a 16-descriptor host limit.
 This is regression evidence, **not a replacement for kernel policy tests**.
 
+## Testing the printf builtin
+
+Use `printf [--] FORMAT [ARG ...]` in stsh scripts. The format repeats
+until it consumes all arguments. A format without conversions prints once.
+Missing arguments default to empty text or zero. Use `%s` for literal data,
+`%d` for a signed integer, `%b` for escape sequences and `%%` for a percent.
+For example, `printf '%s=%d%%\n' cpu 45 gpu 61` prints two lines.
+
+The format and `%b` decode octal bytes such as `\033` and common escapes
+including `\n`, `\t`, `\r`, `\e` and `\\`. In `%b`, `\c` stops all output.
+There is no automatic newline. Use `printf '\033[?1049h'` to switch to
+the alternate terminal screen and `printf '\033[?1049l'` to return.
+
+The suite compares the exact bytes, including NUL, checks pipelines and
+redirection with the host's command search path disabled, and checks exit
+status 2 for invalid formats and 1 for invalid integers or write errors.
+
 ## Rules under test
 
 - The authorized parent expands and prepares redirects in lexical order,

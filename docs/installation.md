@@ -27,8 +27,8 @@ not an ISO with only one of the installer binaries replaced.
 1. Boot the live desktop or server. Use the [live credentials](../README.md#live-session-credentials).
    Open **Install LoricaOS** with Ctrl+Alt+I. The full-screen wizard uses
    the fixed live administrator password automatically. The console
-   `installer` asks you to enter it. Both wait for confirmation in step 5
-   before writing to a disk.
+   `installer` asks you to enter it. Both wait for confirmation before
+   writing to a disk. Review is step 5 in the wizard and step 3 on the console.
 2. Choose a whole disk by **name and capacity**. Rescan after changes.
    In the GUI use the mouse or Up/Down. Tab moves between controls, Space
    changes switches, and Esc goes back or closes. The console accepts a
@@ -48,8 +48,11 @@ not an ISO with only one of the installer binaries replaced.
    **Erase and install**, or press Enter to focus it and Enter again to
    commit. On the console, submitting the matching name commits. Do not
    power off during setup. A failure after writing starts can leave an
-   incomplete disk. Start over from the live media; there is no rollback.
-6. Remove the ISO, boot the disk in UEFI mode and sign in. BIOS can boot
+   incomplete disk. Keep the live media attached and address the reported
+   error. Choose **Start over** or run `installer` again to rescan disks and
+   reenter your details. Setup cannot roll back a partial installation.
+6. After success, remove the ISO, boot the disk in UEFI mode and sign in
+   with the username shown on the completion screen. BIOS can boot
    the live ISO, but the installed disk requires UEFI. The desktop starts
    at the greeter and the server at text login.
 
@@ -132,6 +135,8 @@ does not carry replacements for the entire boot chain.
 **Standalone recovery is separate.** The experimental recovery menu entry
 boots a different root with its own disk policy. It has no installed-account
 authentication flow. Do not depend on it as an authenticated repair path.
+If several partitions appear, check the name and size, then enter the
+full number from the list. Press Enter on an empty line to cancel.
 For a 14.1D journaled installation, use the matching Recovery image. After
 unlock, explicitly confirm replay if prompted. The offline bitmap checker
 will not operate on a pending journal. If replay fails, keep the disk

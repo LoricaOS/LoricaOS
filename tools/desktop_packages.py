@@ -299,7 +299,8 @@ def main():
     commands.add_parser("list").add_argument("--extras", action="store_true")
     commands.add_parser("fingerprint").add_argument("hpkg", type=Path)
     commands.add_parser("fetch").add_argument("--candidate", type=Path)
-    commands.add_parser("rehearse").add_argument("packages", type=Path)
+    for name in ("rehearse", "creator"):
+        commands.add_parser(name).add_argument("packages", type=Path)
     check = commands.add_parser("check")
     check.add_argument("arch", choices=MACHINES)
     check.add_argument("packages", type=Path)
@@ -336,8 +337,9 @@ def main():
                 raise ValueError(f"catalog owner or data mismatch: {path}")
         print(f"Catalog parity: {len(arm)} paths, matching owners and non-executable contents")
         return
-    if args.command == "rehearse":
-        overlay = Path("build/desktop-rehearsal/desktop-overlay")
+    if args.command in ("rehearse", "creator"):
+        parent = "creator" if args.command == "creator" else "desktop-rehearsal"
+        overlay = Path("build") / parent / "desktop-overlay"
         packages, arch = rehearsal(args.packages), "x86_64"
     elif args.command == "fetch":
         parent = Path("build/desktop-candidate" if args.candidate else "build")

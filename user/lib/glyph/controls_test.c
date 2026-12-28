@@ -29,6 +29,12 @@ static void contrast(uint32_t a, uint32_t b)
     assert(ratio(a,b) >= 4.5);
 }
 
+static uint32_t adverse_backdrop(uint32_t fill, int light)
+{
+    unsigned t = glyph_transmission(fill);
+    return (fill & 0xffffff) + ((light ? 0 : 255)*t >> 8)*0x10101;
+}
+
 static void check_labels(void)
 {
     glyph_theme_t before = g_glyph_theme;
@@ -46,14 +52,74 @@ static void check_labels(void)
             glyph_colors_t p = ui.colors;
             uint32_t fills[] = {p.canvas, p.rail, p.raised, p.recessed};
             for (size_t i = 0; i < sizeof(fills)/sizeof(*fills); ++i) {
-                unsigned t = glyph_transmission(fills[i]);
-                uint32_t worst = (fills[i] & 0xffffff) + ((light ? 0 : 255)*t >> 8)*0x10101;
+                uint32_t worst = adverse_backdrop(fills[i],light);
                 contrast(p.ink,worst);
                 contrast(p.muted,worst);
             }
         }
     }
     g_glyph_theme = before;
+}
+
+static void check_buttons(void)
+{
+    glyph_theme_t before = g_glyph_theme;
+    uint32_t pixels[120*48] = {0};
+    surface_t s = {pixels,120,48,120};
+    glyph_ui_t ui = {0};
+    glyph_rect_t r = {4,4,112,40};
+    for (int light = 0; light <= 1; ++light) {
+        glyph_theme_set_light(light);
+        for (int mode = GLYPH_SOLID; mode <= GLYPH_CLEARER; ++mode) {
+            g_glyph_theme.glass = mode;
+            for (int accent = 0; accent < glyph_theme_accent_count(); ++accent) {
+                glyph_theme_set_accent(accent);
+                uint32_t bg[3];
+                for (int state = 0; state < 3; ++state) {
+                    glyph_ui_begin_glass(&ui,&s,120);
+                    ui.hover = state != 0;
+                    ui.pressed = state == 2;
+                    glyph_ui_button(&ui,1,r,GLYPH_TINTED,0,"Today",17,GLYPH_NONE);
+                    bg[state] = pixels[24*s.pitch+10];
+                    contrast(adverse_backdrop(bg[state],light),ui.colors.accent);
+                }
+                assert(bg[0] != bg[1] && bg[1] != bg[2] && bg[0] != bg[2]);
+            }
+            /* Disabling a pressed control cancels both activation paths. */
+            glyph_ui_begin_glass(&ui,&s,120);
+            ui.focus = ui.pressed = ui.hover = 1;
+            glyph_ui_button(&ui,1,r,GLYPH_PRIMARY,GLYPH_DISABLED,"",17,GLYPH_CLOSE);
+            assert(!ui.focus && !ui.hover && !ui.pressed && !ui.count);
+            contrast(adverse_backdrop(pixels[24*s.pitch+10],light),pixels[24*s.pitch+60]);
+            glyph_ui_begin_glass(&ui,&s,120);
+            glyph_ui_button(&ui,1,r,GLYPH_PRIMARY,0,"",17,GLYPH_CLOSE);
+            assert(!glyph_ui_pointer(&ui,60,24,LUMEN_MOUSE_UP,0));
+        }
+    }
+    g_glyph_theme = before;
+}
+
+static void check_clipping(void)
+{
+    uint32_t full[128*40] = {0}, visible[80*24] = {0};
+    surface_t a = {full,128,40,128}, b = {visible,80,24,80};
+    glyph_ui_t ui = {0};
+    glyph_ui_begin(&ui,&a,128);
+    glyph_ui_text(&ui,(glyph_rect_t){0,0,128,40},17,GLYPH_CENTER,"Applications",ui.colors.ink);
+    glyph_ui_begin(&ui,&b,80);
+    glyph_ui_text(&ui,(glyph_rect_t){-24,-8,128,40},17,GLYPH_CENTER,"Applications",ui.colors.ink);
+    for (int y = 0; y < b.h; ++y)
+        assert(!memcmp(visible+y*b.pitch,full+(y+8)*a.pitch+24,b.w*sizeof(*visible)));
+
+    memset(full,0,sizeof(full));
+    glyph_ui_begin(&ui,&a,128);
+    ui.focus = 1;
+    glyph_ui_button(&ui,1,(glyph_rect_t){8,4,35,30},GLYPH_SEGMENT,0,"",16,GLYPH_GRID);
+    glyph_ui_field(&ui,2,(glyph_rect_t){48,4,24,30},0,"","Filter",GLYPH_SEARCH);
+    assert(full[18*a.pitch+8] == ui.colors.accent);
+    for (int y = 0; y < a.h; ++y)
+        for (int x = 0; x < a.w; ++x)
+            if (x < 8 || (x >= 43 && x < 48) || x >= 72) assert(!full[y*a.pitch+x]);
 }
 
 static void check_glass(void)
@@ -221,6 +287,30 @@ static void check_glyph(font_t *face, int size, const char *text)
     assert(ink > 0);
 }
 
+static void check_field(void)
+{
+    uint32_t a[144*44], b[144*44];
+    surface_t s = {a,144,44,144};
+    glyph_ui_t u = {.focus = 1};
+    glyph_rect_t r = {4,4,136,36};
+    for (int flags = 0; flags <= GLYPH_SECRET; flags += GLYPH_SECRET) {
+        memset(a,0,sizeof(a));
+        memset(b,0,sizeof(b));
+        s.buf = a;
+        glyph_ui_begin(&u,&s,144);
+        glyph_ui_field(&u,1,r,flags,"Café — Åsa","",GLYPH_NONE);
+        s.buf = b;
+        glyph_ui_begin(&u,&s,144);
+        glyph_ui_field(&u,1,r,flags,"Cafe\u0301 — A\u030Asa","",GLYPH_NONE);
+        assert(!memcmp(a,b,sizeof(a)));
+    }
+    memset(b,0,sizeof(b));
+    glyph_ui_begin(&u,&s,144);
+    glyph_ui_field(&u,1,r,GLYPH_INVALID,"Café","",GLYPH_NONE);
+    assert(b[1*s.pitch+72] == u.colors.accent);
+    assert(b[4*s.pitch+72] == u.colors.error);
+}
+
 static void check_pair(void)
 {
     assert(font_text_width(g_font_ui, 20, "WW") > font_text_width(g_font_ui, 20, "ii"));
@@ -238,7 +328,10 @@ static void check_pair(void)
 
 int main(int argc, char **argv)
 {
+    check_field();
     check_labels();
+    check_buttons();
+    check_clipping();
     check_glass();
     for (int scale = 2; scale <= 4; ++scale) check_controls(scale);
     if (argc > 1 && *argv[1]) {
@@ -247,7 +340,10 @@ int main(int argc, char **argv)
             assert(g_font_mono);
         }
         check_text(argv[1]);
+        check_field();
         if (g_font_mono) check_pair();
+        check_buttons();
+        check_clipping();
         check_glass();
         for (int scale = 2; scale <= 4; ++scale) check_controls(scale);
     }

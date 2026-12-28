@@ -47,6 +47,31 @@ init_job_control(void)
     return 0;
 }
 
+static int pty_session;
+
+/* Opt-in graphical PTY hint. Only the local directory is published, never
+ * command text. Keep the escape outside the editable prompt's column count. */
+static void report_directory(const char *cwd)
+{
+    const char *enabled = env_get("LORICA_OSC7");
+    if (!pty_session || !enabled || strcmp(enabled,"1")) return;
+    static const char hex[] = "0123456789ABCDEF";
+    char seq[16 + 3*256] = "\033]7;file://";
+    size_t n = strlen(seq);
+    while (*cwd) {
+        unsigned char c = *cwd++;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || strchr("/-._~",c)) seq[n++] = c;
+        else {
+            seq[n++] = '%';
+            seq[n++] = hex[c>>4];
+            seq[n++] = hex[c&15];
+        }
+    }
+    seq[n++] = '\a';
+    write(STDOUT_FILENO,seq,n);
+}
+
 /*
  * build_prompt — format "user@loricaos:path$ " or "user@loricaos:path# ".
  * Replaces HOME prefix with ~.
@@ -60,6 +85,8 @@ build_prompt(char *prompt, int len)
     char cwd[256];
     if (!getcwd(cwd, sizeof(cwd)))
         strncpy(cwd, "?", sizeof(cwd));
+    else
+        report_directory(cwd);
 
     /* Replace HOME prefix with ~ */
     const char *home = env_get("HOME");
@@ -76,8 +103,6 @@ build_prompt(char *prompt, int len)
     char suffix = has_cap_delegate() ? '#' : '$';
     snprintf(prompt, len, "%s@loricaos:%s%c ", user, display_path, suffix);
 }
-
-static int pty_session;
 
 /* A graphical session shell has no authority to signal arbitrary jobs.
  * Report unfinished direct children to the PTY owner rather than hiding

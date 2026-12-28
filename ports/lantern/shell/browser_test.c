@@ -40,10 +40,29 @@ void lumen_window_present(lumen_window_t *w)
     assert(write(w->fd, &sample, sizeof(sample)) == sizeof(sample));
 }
 
+static void project(const char *location)
+{
+#ifdef LUMEN_OP_WORK
+    lumen_msg_hdr_t header;
+    lumen_work_t work;
+    assert(recv(desktop,&header,sizeof(header),MSG_WAITALL) == sizeof(header));
+    assert(header.op == LUMEN_OP_WORK && header.len == sizeof(work));
+    assert(recv(desktop,&work,sizeof(work),MSG_WAITALL) == sizeof(work));
+    assert(work.window_id == 83 && work.kind == LUMEN_WORK_WEB && !work.active);
+    assert(work.count == (location != NULL));
+    assert(!strcmp(work.paths[0],location ? location : ""));
+#else
+    (void)location;
+#endif
+}
+
 static uint32_t painted(void)
 {
     uint32_t sample;
     assert(recv(desktop, &sample, sizeof(sample), MSG_WAITALL) == sizeof(sample));
+#ifdef LUMEN_OP_WORK
+    assert(sample != LUMEN_OP_WORK); /* No extra publication on ordinary repaints. */
+#endif
     return sample;
 }
 
@@ -127,7 +146,7 @@ static pid_t start_browser(int fd, const char *font, size_t *padding, int scale)
         descriptor("LANTERN_PIXELS", fd);
         g_font_ui = font_load(font);
         assert(g_font_ui);
-        lumen_window_t win = { .fd=ui[1] };
+        lumen_window_t win = { .fd=ui[1], .id=83 };
         lumen_window_apply_resize(&win, L_WIDTH*scale, (L_HEIGHT+BAR)*scale);
         int rc = browser_run(&win, "https://example.org/");
         free(win.backbuf);
@@ -137,6 +156,7 @@ static pid_t start_browser(int fd, const char *font, size_t *padding, int scale)
     close(channel[1]);
     desktop = ui[0];
     view = channel[0];
+    project("https://example.org/");
     return child;
 }
 
@@ -257,6 +277,105 @@ static void check_resize(int fd, const char *font, uint32_t *shared)
     stop_browser(child);
 }
 
+static void check_projects(int fd, const char *font)
+{
+    pid_t child = start_browser(fd,font,NULL,1);
+    painted();
+    lantern_msg m = {.type=L_LOCATION,.x=1,.text="about:blank"};
+    assert(lantern_send(view,&m) == 1);
+    project(NULL);
+    painted();
+    strcpy(m.text,"https://example.net/");
+    memset(m.text+20,'x',235); /* Last fitting URL, then one byte too long. */
+    m.text[255] = 0;
+    assert(lantern_send(view,&m) == 1);
+    project(m.text);
+    painted();
+    strcat(m.text,"y");
+    assert(lantern_send(view,&m) == 1);
+    project(NULL);
+    painted();
+    press(12); painted();
+    type("news.test");
+    for (int i = 0; i < 9; ++i) painted();
+    press('\r');
+    assert(!strcmp(expect(L_GO).text,"https://news.test"));
+    project("https://news.test");
+    painted();
+    stop_browser(child);
+}
+
+#ifdef LUMEN_OP_ACTIVITY
+static void check_save(int fd, const char *font, uint32_t *shared)
+{
+    char home[] = "/tmp/lantern-save-XXXXXX", dir[128];
+    assert(mkdtemp(home) && !setenv("HOME",home,1));
+    snprintf(dir,sizeof(dir),"%s/Downloads",home);
+    pid_t child = start_browser(fd,font,NULL,1);
+    painted();
+    assert(lantern_send(view,&(lantern_msg){.type=L_LOCATION,.x=4,
+                .text="https://example.org/"}) == 1);
+    painted();
+    const uint32_t color = 0x12345678;
+    frame_edge(shared,L_WIDTH,L_HEIGHT,0,color);
+    assert(painted() == color);
+    for (int i = 0; i < 2; ++i) {
+        if (i == 0) {
+            click(608,26);
+            assert(painted() == color); /* Save button pressed. */
+        } else press(19);
+        assert(expect(L_SAVE_PAGE).x == 4);
+        assert(painted() == color);
+        assert(lantern_send(view,&(lantern_msg){.type=L_DOCUMENT,
+                    .value=i ? DOC_MISSING : DOC_TOO_LARGE}) == 1);
+        /* No activity on failure, no page loss and no ACK without bytes. */
+        assert(painted() == color && access(dir,F_OK) && errno == ENOENT);
+    }
+    char names[2][256];
+    unsigned char bytes[] = {0x41,0,0xff,0x02};
+    for (int i = 0; i < 3; ++i) {
+        if (i == 2) {
+            /* A regular file blocking the download directory is an error. */
+            for (int k = 0; k < 2; ++k) {
+                int in = open(names[k],O_RDONLY);
+                unsigned char saved[sizeof bytes+1];
+                assert(in >= 0 && read(in,saved,sizeof(saved)) == sizeof(bytes));
+                bytes[0] = 0x41+k;
+                assert(!memcmp(saved,bytes,sizeof bytes));
+                close(in);
+                assert(!unlink(names[k]));
+            }
+            assert(!rmdir(dir));
+            int file = open(dir,O_CREAT|O_EXCL|O_WRONLY,0600);
+            assert(file >= 0 && !close(file));
+        }
+        press(19);
+        assert(expect(L_SAVE_PAGE).x == 4);
+        assert(painted() == color);
+        bytes[0] = 0x41+i;
+        memcpy(shared,bytes,sizeof bytes);
+        assert(lantern_send(view,&(lantern_msg){.type=L_DOCUMENT,.x=DOC_HTML,.value=sizeof bytes}) == 1);
+        expect(L_ACK);
+        memset(shared,0,sizeof bytes);
+        if (i < 2) {
+            lumen_msg_hdr_t hdr;
+            lumen_activity_t a;
+            assert(recv(desktop,&hdr,sizeof(hdr),MSG_WAITALL) == sizeof(hdr));
+            assert(hdr.op == LUMEN_OP_ACTIVITY && hdr.len == sizeof(a));
+            assert(recv(desktop,&a,sizeof(a),MSG_WAITALL) == sizeof(a));
+            assert(a.window_id == 83 && a.kind == LUMEN_DOWNLOAD && a.items == 1);
+            assert(a.bytes == sizeof(bytes) && !strncmp(a.path,dir,strlen(dir)));
+            assert(strstr(a.path,"/page-") && !strcmp(a.path+strlen(a.path)-5,".html"));
+            strcpy(names[i],a.path);
+            if (i) assert(strcmp(names[0],names[1]));
+        }
+        assert(painted() == color);
+    }
+    stop_browser(child);
+    assert(!unlink(dir) && !rmdir(home));
+}
+#endif
+
 int main(int argc, char **argv)
 {
     assert(argc == 3);
@@ -266,9 +385,9 @@ int main(int argc, char **argv)
     close_under_pressure(fd, argv[2], 0);
     uint32_t *shared = mmap(NULL, L_CAPACITY, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
     assert(shared != MAP_FAILED);
+    check_projects(fd, argv[2]);
     check_resize(fd, argv[2], shared);
     pid_t child = start_browser(fd, argv[2], NULL, 1);
-    close(fd);
     painted();
     const lantern_msg frame = { .type=L_FRAME, .x=L_WIDTH, .y=L_HEIGHT };
     memset(shared, 0x11, L_BYTES);
@@ -289,6 +408,7 @@ int main(int argc, char **argv)
     /* Coalesced navigation with no observable L_LOADING transition. */
     assert(lantern_send(view, &(lantern_msg){ .type=L_LOCATION, .x=1,
                                              .text="https://example.com/" }) == 1);
+    project("https://example.com/");
     assert(painted() != 0x22222222);
     memset(shared, 0x33, L_BYTES);
     assert(lantern_send(view, &frame) == 1);
@@ -302,6 +422,7 @@ int main(int argc, char **argv)
     assert(painted() == failure);
     assert(lantern_send(view, &(lantern_msg){ .type=L_LOCATION, .x=2, .text="https://example.net/",
                                              .value=L_CAN_BACK|L_CAN_FORWARD }) == 1);
+    project("https://example.net/");
     painted();
     assert(lantern_send(view, &frame) == 1);
     expect(L_ACK);
@@ -361,6 +482,10 @@ int main(int argc, char **argv)
     assert(m.x == -1 && m.y == -1);
 
     stop_browser(child);
+#ifdef LUMEN_OP_ACTIVITY
+    check_save(fd,argv[2],shared);
+#endif
+    close(fd);
     munmap(shared, L_CAPACITY);
     puts("Lantern rendering, resize, error recovery, navigation, input and bounded close passed");
 }

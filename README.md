@@ -15,6 +15,10 @@ toolkit and 22 desktop components. This is not an installer, an update or
 a stable package set. [Distribution review is still on hold](docs/release-review.md).
 For published images see the [1.6.2 walkthrough](docs/getting-started.md).
 The [earlier preview guide](docs/v2-release.md) applies to Pass 10 only.
+The [Forge development preview](docs/v2-creator.md) adds a native C toolkit,
+project templates, split terminals, archives, USB controls and a live hardware check.
+See [Desks and projects](docs/v2-studio.md) for session restore, search,
+screenshots and clipboard history.
 
 See the [v2 preparation roadmap](docs/v2-roadmap.md) for cross-repository
 priorities, the desktop version inventory and the checks proposed for release.
@@ -63,6 +67,15 @@ Normal x86-64 images omit the test programs, their policies and Vigil
 services. Use `make selftest-iso` for the capability suite, `make soak-iso`
 for graphical stress, `make ffsmoke-test` for H.264/AAC, or
 `make diagnostics-iso` for the console probes (including the C++ fixture).
+Use `make compute-iso` to check the [CPU matrix library](docs/cpu-compute.md)
+with scalar, AVX2 and AVX-512 backends on the CPUs that support them.
+Use `make transformer-iso STORIES_GGUF=/path/to/stories15M-q4_0.gguf`
+for [native text generation](docs/transformer.md) with Stories15M, 42M or 110M.
+The same target accepts the official Qwen2.5-0.5B-Instruct Q4_0 GGUF
+for single-turn chat with `story --chat`.
+The optional `transformer-nvidia-iso` target tests the full decoder on an
+RTX 5070 with a matching local Aegis build and firmware. Use
+`transformer-capacity-iso` to check the 1 GiB weight arena without a GGUF.
 For example, run `python3 tools/migration-servertest.py build/loricaos-diagnostics.iso`.
 These images are for testing, not installation. Provide VirtIO entropy in QEMU.
 Run `python3 tools/test-soak.py build/loricaos-soak.iso build/soak-results`

@@ -95,6 +95,30 @@ endef
 $(foreach p,$(SIMPLE_USER_PROGS),$(eval $(call SIMPLE_USER_RULE,$(p))))
 
 user/bin/stsh/stsh.elf user/bin/login/login.elf: user/lib/libinstall/admin_targets.h
+user/lib/compute/libcompute.a: $(wildcard user/lib/compute/*.[ch]) user/lib/compute/Makefile $(MUSL_BUILT)
+	$(MAKE) -C user/lib/compute
+
+user/lib/transformer/libtransformer.a: $(wildcard user/lib/transformer/*.[ch]) user/lib/transformer/Makefile user/lib/compute/libcompute.a
+	$(MAKE) -C user/lib/transformer
+
+user/bin/story/story.elf user/bin/story/storyd.elf user/bin/story/storytest.elf user/bin/story/storytest-gpu.elf: $(wildcard user/bin/story/*.[ch]) user/bin/story/Makefile tools/transformer/boot.c user/lib/transformer/libtransformer.a user/lib/compute/libcompute.a
+	$(MAKE) -C user/bin/story $(@F)
+
+user/bin/story/storycontext.elf user/bin/story/storycontext-cpu.elf: tools/transformer/context.c $(wildcard user/bin/story/*.[ch]) user/bin/story/Makefile user/lib/transformer/libtransformer.a user/lib/compute/libcompute.a
+	$(MAKE) -C user/bin/story $(@F)
+
+user/bin/story/storylatency.elf: tools/transformer/latency.c $(wildcard user/bin/story/*.[ch]) user/bin/story/Makefile user/lib/transformer/libtransformer.a user/lib/compute/libcompute.a
+	$(MAKE) -C user/bin/story $(@F)
+
+user/bin/story/storychat.elf: tools/transformer/chat.c user/bin/story/wire.c user/bin/story/wire.h user/bin/story/Makefile $(MUSL_BUILT)
+	$(MAKE) -C user/bin/story $(@F)
+
+user/bin/story/storycapacity.elf: tools/transformer/capacity.c user/bin/story/Makefile $(MUSL_BUILT)
+	$(MAKE) -C user/bin/story $(@F)
+
+user/bin/computetest/computetest.elf: user/bin/computetest/main.c user/bin/computetest/Makefile tools/compute/q4_test.c tools/compute/q8_test.c tools/compute/qk_test.c tools/compute/fp32_test.c user/lib/compute/libcompute.a
+	$(MAKE) -C user/bin/computetest
+
 user/bin/stsh/stsh.elf user/bin/login/login.elf user/bin/shell/shell.elf user/bin/vigil/vigil: user/lib/console_session.h
 user/bin/ip/ip.elf: user/lib/netcfg.h
 
@@ -341,6 +365,7 @@ $(ESP_SERVER): $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BIN
 #   $(1) = ISO output   $(2) = staging dir   $(3) = gen-limine-conf.sh mode
 # $(1)=ISO output  $(2)=staging dir  $(3)=gen-limine live-mode
 # $(4)=rootfs image  $(5)=ESP image  $(6)=optional live test resolution
+# $(7)=optional fourth module for the local NVIDIA images
 define LIMINE_ISO_RULE
 	@rm -rf $(2)
 	@mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
@@ -348,10 +373,12 @@ define LIMINE_ISO_RULE
 	cp $(4) $(2)/boot/rootfs.img
 	$(if $(filter live server dev,$(3)),python3 tools/build-install-media.py $(4) $(5) $(2)/boot/esp.img,cp $(5) $(2)/boot/esp.img)
 	$(if $(IWL_FW),cp $(IWL_FW) $(2)/boot/iwlwifi.ucode,@true)
+	$(if $(7),cp "$(7)" $(2)/boot/nvidia.fw)
 	KERNEL_HASH=$$(tools/blake2b.sh $(2)/boot/aegis.elf) \
 	ROOTFS_HASH=$$(tools/blake2b.sh $(2)/boot/rootfs.img) \
 	ESP_HASH=$$(tools/blake2b.sh $(2)/boot/esp.img) \
 	FW_HASH=$(if $(IWL_FW),$$(tools/blake2b.sh $(2)/boot/iwlwifi.ucode)) \
+	WITH_NVIDIA_FW=$(if $(7),1,0) NVIDIA_FW_HASH=$(if $(7),$$(tools/blake2b.sh $(2)/boot/nvidia.fw)) \
 	$(if $(IWL_FW),WITH_FW=1 )sh tools/gen-limine-conf.sh $(3) $(6) > $(2)/boot/limine/limine.conf
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(2)/boot/limine/
 	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTX64.EFI $(2)/boot/limine/limine.conf $(2)/EFI/BOOT/BOOTX64.EFI
@@ -398,11 +425,76 @@ $(BUILD)/loricaos-desktop-dev.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DE
 
 desktop-dev-iso: $(BUILD)/loricaos-desktop-dev.iso
 
+# Local live desktop with a page-padded firmware bundle. A separate staging
+# directory keeps it out of the normal desktop, installer and recovery images.
+# Recheck on each build so switching to an older input cannot reuse an ISO.
+.PHONY: desktop-nvidia-iso check-nvidia-fw
+desktop-nvidia-iso: $(BUILD)/loricaos-desktop-nvidia.iso
+check-nvidia-fw:
+	@test -n "$(strip $(IWL_FW))" || { echo 'The NVIDIA desktop requires IWL_FW as module 3' >&2; exit 1; }
+	@case "$${NVIDIA_FW:-}" in /*) ;; *) echo 'Set NVIDIA_FW=/absolute/path/payload.fw' >&2; exit 1;; esac
+	@test -f "$$NVIDIA_FW" && test -s "$$NVIDIA_FW" && test $$(( $$(wc -c < "$$NVIDIA_FW") % 4096 )) -eq 0 || \
+	    { echo 'NVIDIA_FW must name a nonempty bundle padded to whole 4096-byte pages' >&2; exit 1; }
+
+$(BUILD)/loricaos-desktop-nvidia.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
+	@test -s "$(IWL_FW)" || { echo 'The third boot module must contain Wi-Fi firmware' >&2; exit 1; }
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/desktop-nvidia-isodir,live,$(ROOTFS_DESKTOP),$(ESP_DESKTOP),,$$NVIDIA_FW)
+
 # Test media have private roots. Never depend on a test payload for a normal
 # boot, or reuse an image whose contents depend on the previous make goal.
 $(BUILD)/loricaos-test.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-selftest.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/selftest-isodir,selftest,$(BUILD)/rootfs-selftest.img,$(ESP_SERVER))
 selftest-iso: $(BUILD)/loricaos-test.iso
+
+.PHONY: compute-iso
+compute-iso: $(BUILD)/loricaos-compute.iso
+$(BUILD)/loricaos-compute.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-compute.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/compute-isodir,compute,$(BUILD)/rootfs-compute.img,$(ESP_SERVER))
+
+# Private test media only. Keep input weights and generated scores out of git.
+.PHONY: transformer-iso transformer-nvidia-iso transformer-capacity-iso check-stories-model
+.PHONY: transformer-chat-iso transformer-context-iso transformer-context-cpu-iso transformer-latency-iso
+transformer-context-cpu-iso: $(BUILD)/loricaos-transformer-context-cpu.iso
+$(BUILD)/loricaos-transformer-context-cpu.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-context-cpu.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-context-cpu-isodir,transformer,$(BUILD)/rootfs-transformer-context-cpu.img,$(ESP_SERVER))
+
+transformer-context-iso: $(BUILD)/loricaos-transformer-context.iso
+$(BUILD)/loricaos-transformer-context.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-context.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-context-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-context.img,$(ESP_SERVER),,$$NVIDIA_FW)
+
+transformer-latency-iso: $(BUILD)/loricaos-transformer-latency.iso
+$(BUILD)/loricaos-transformer-latency.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-latency.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-latency-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-latency.img,$(ESP_SERVER),,$$NVIDIA_FW)
+
+transformer-chat-iso: $(BUILD)/loricaos-transformer-chat.iso
+$(BUILD)/loricaos-transformer-chat.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-chat.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-chat-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-chat.img,$(ESP_SERVER),,$$NVIDIA_FW)
+
+transformer-nvidia-iso: $(BUILD)/loricaos-transformer-nvidia.iso
+$(BUILD)/loricaos-transformer-nvidia.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-nvidia.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-nvidia-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-nvidia.img,$(ESP_SERVER),,$$NVIDIA_FW)
+
+# Reuse the GPU test boot command, but keep the capacity fixture and its
+# filesystem independent of the model, reference logits and generation test.
+transformer-capacity-iso: $(BUILD)/loricaos-transformer-capacity.iso
+$(BUILD)/loricaos-transformer-capacity.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-capacity.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-capacity-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-capacity.img,$(ESP_SERVER),,$$NVIDIA_FW)
+
+transformer-iso: $(BUILD)/loricaos-transformer.iso
+$(BUILD)/loricaos-transformer.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-isodir,transformer,$(BUILD)/rootfs-transformer.img,$(ESP_SERVER))
+
+check-stories-model:
+	@test -f "$(STORIES_GGUF)" || { echo 'Set STORIES_GGUF to a supported local Stories or Qwen2.5 GGUF file' >&2; exit 1; }
+
+$(BUILD)/transformer/model.gguf: check-stories-model
+	@mkdir -p $(@D)
+	@cmp -s "$(STORIES_GGUF)" $@ || cp "$(STORIES_GGUF)" $@
+
+$(BUILD)/transformer/first.f32 $(BUILD)/transformer/second.f32: $(BUILD)/transformer/model.gguf tools/transformer/reference.py tools/transformer/k_reference.py tools/transformer/qwen_reference.py
+	@set -e; tmp=$$(mktemp -d "$(@D)/ref.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
+	python3 tools/transformer/reference.py $< --fixture $(basename $(@F)) --steps 8 --logits "$$tmp/ref.f32"; \
+	mv "$$tmp/ref.f32" $@
 
 # Console for interactive stress, benchmark and migration tests.
 .PHONY: diagnostics-iso
@@ -457,7 +549,25 @@ define TEST_ROOT
 $(BUILD)/rootfs-$(1).img: $$(ROOTFS_INPUTS) $(call manifest_sources,$(1))
 	AEGIS_PROFILE=server bash tools/build-rootfs.sh $$@ --tests $(1)
 endef
-TEST_SUITES := selftest ffsmoke soak diagnostics
+$(BUILD)/rootfs-transformer-context-cpu.img: $(ROOTFS_INPUTS) $(call manifest_sources,transformer) user/bin/story/storycontext-cpu.elf
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@ --tests transformer-context-cpu
+
+$(BUILD)/rootfs-transformer-context.img: $(ROOTFS_INPUTS) $(call manifest_sources,transformer) user/bin/story/storycontext.elf tools/transformer/gpu.policy
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@ --tests transformer-context
+
+$(BUILD)/rootfs-transformer-latency.img: $(ROOTFS_INPUTS) $(call manifest_sources,transformer) user/bin/story/storylatency.elf tools/transformer/gpu.policy
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@ --tests transformer-latency
+
+$(BUILD)/rootfs-transformer-chat.img: $(ROOTFS_INPUTS) $(call manifest_sources,transformer) $(call manifest_sources,transformer-chat) user/bin/story/storychat.elf
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@ --tests transformer-chat
+
+$(BUILD)/rootfs-transformer-nvidia.img: $(ROOTFS_INPUTS) $(call manifest_sources,transformer) user/bin/story/storytest-gpu.elf tools/transformer/gpu.policy
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@ --tests transformer-nvidia
+
+$(BUILD)/rootfs-transformer-capacity.img: $(ROOTFS_INPUTS) user/bin/story/storycapacity.elf tools/transformer/gpu.policy
+	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@ --tests transformer-capacity
+
+TEST_SUITES := selftest compute transformer ffsmoke soak diagnostics
 $(foreach suite,$(TEST_SUITES),$(eval $(call TEST_ROOT,$(suite))))
 
 # The desktop rootfs is ASSEMBLED from fetched component packages (the released
@@ -626,6 +736,19 @@ desktop-rehearsal: check-rehearsal-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_F
 	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/desktop-rehearsal/rootfs.img --rehearsal
 	$(call LIMINE_ISO_RULE,build/desktop-rehearsal/desktop.iso,build/desktop-rehearsal/isodir,live,build/desktop-rehearsal/rootfs.img,$(ESP_DESKTOP))
 
+# Native development preview. Consume the SDK and applications from a single
+# image build and put both the overlay and the ISO under a private prefix.
+.PHONY: creator-iso
+CREATOR_PACKAGES ?= $(CURDIR)/build/creator/packages
+CREATOR_CC ?= $(CURDIR)/build/musl-dynamic/usr/bin/musl-gcc
+CREATOR_SYSROOT ?= $(CURDIR)/build/musl-dynamic/usr
+creator-iso: $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_TOOLS) build/lorica-release.db
+	python3 tools/desktop_packages.py creator "$(CREATOR_PACKAGES)"
+	cat build/lorica-release.db >> build/creator/desktop-overlay.db
+	CC="$(CREATOR_CC)" SYSROOT="$(CREATOR_SYSROOT)" MAKE="$(MAKE)" bash tools/assemble-creator.sh "$(CREATOR_PACKAGES)"
+	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/creator/rootfs.img --creator
+	$(call LIMINE_ISO_RULE,build/creator/desktop.iso,build/creator/isodir,live,build/creator/rootfs.img,$(ESP_DESKTOP))
+
 # Local comparison images never feed release targets. Keep the normal
 # server base, firmware, ESP and installer; substitute only selected packages.
 # Do not sign or record a distribution desktop meta-package for this set.
@@ -725,11 +848,24 @@ version:
 	@echo "LoricaOS $(AEGIS_OS_VERSION)$(if $(wildcard PRERELEASE),-$(file <PRERELEASE)) (kernel $(KERNEL_VERSION))"
 
 clean:
+	$(MAKE) -C user/lib/compute clean
+	$(MAKE) -C user/bin/computetest clean
+	$(MAKE) -C user/lib/transformer clean
+	$(MAKE) -C user/bin/story clean
+	rm -rf $(BUILD)/loricaos-transformer-capacity.iso $(BUILD)/transformer-capacity-isodir $(BUILD)/rootfs-transformer-capacity.img
+	rm -rf $(BUILD)/loricaos-transformer-context-cpu.iso $(BUILD)/transformer-context-cpu-isodir $(BUILD)/rootfs-transformer-context-cpu.img
+	rm -rf $(BUILD)/loricaos-transformer-context.iso $(BUILD)/transformer-context-isodir $(BUILD)/rootfs-transformer-context.img
+	rm -rf $(BUILD)/loricaos-transformer-latency.iso $(BUILD)/transformer-latency-isodir $(BUILD)/rootfs-transformer-latency.img
+	rm -rf $(BUILD)/loricaos-transformer-chat.iso $(BUILD)/transformer-chat-isodir $(BUILD)/rootfs-transformer-chat.img
+	rm -rf $(BUILD)/loricaos-transformer-nvidia.iso $(BUILD)/transformer-nvidia-isodir $(BUILD)/rootfs-transformer-nvidia.img
+	rm -rf $(BUILD)/loricaos-transformer.iso $(BUILD)/transformer-isodir $(BUILD)/transformer
+	rm -rf $(BUILD)/loricaos-compute.iso $(BUILD)/compute-isodir
 	rm -rf $(foreach suite,$(TEST_SUITES) soak-desktop,$(BUILD)/rootfs-$(suite).img) \
 	       $(BUILD)/loricaos-diagnostics.iso $(BUILD)/diagnostics-isodir \
 	       $(BUILD)/loricaos-ffsmoke.iso $(BUILD)/ffsmoke-isodir $(BUILD)/loricaos-soak.iso $(BUILD)/soak-isodir
 	rm -rf $(BUILD)/loricaos-desktop.iso $(BUILD)/loricaos-server.iso $(BUILD)/loricaos-test.iso \
 	       $(BUILD)/loricaos-desktop-dev.iso $(BUILD)/desktop-dev-isodir \
+	       $(BUILD)/loricaos-desktop-nvidia.iso $(BUILD)/desktop-nvidia-isodir \
 	       $(BUILD)/desktop-isodir $(BUILD)/server-isodir $(BUILD)/selftest-isodir \
 	       $(BUILD)/rootfs-desktop.img $(BUILD)/rootfs-server.img \
 	       $(RECOVERY_ROOTFS) \

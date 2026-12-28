@@ -9,9 +9,9 @@ LIBINSTALL = ../../lib/libinstall/libinstall.a
 BEARSSL    = ../../../build/bearssl-install
 
 AUDIO = ../../lib/glyph/audio
-SRCS = main.c scene.c music.c $(AUDIO)/audio.c
+SRCS = main.c scene.c music.c hardware.c $(AUDIO)/audio.c
 
-$(TARGET): $(SRCS) scene.h music.h $(wildcard $(AUDIO)/*.h) $(GLYPH) $(LIBINSTALL) Makefile
+$(TARGET): $(SRCS) scene.h music.h hardware.h ../../lib/netcfg.h $(wildcard $(AUDIO)/*.h) $(GLYPH) $(LIBINSTALL) Makefile
 	$(CC) $(CFLAGS) -o $@ $(SRCS) \
 	    -L../../lib/libinstall -linstall \
 	    -L../../lib/glyph -lglyph \

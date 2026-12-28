@@ -4,6 +4,7 @@
 #include "admin_targets.h"
 #include "install_elevate.h"
 #include "layout.h"
+#include <usb_events.h>
 #include <controls.h>
 #include <font.h>
 #include <lumen_client.h>
@@ -48,7 +49,7 @@ static struct {
     unsigned owner;
     int page, pending;
     health_t health;
-    char verify[16];
+    char verify[16], request[32];
     char password[127], message[160];
     row_t rows[MAX_DISKS];
 } ui;
@@ -155,13 +156,29 @@ static int destructive(int action)
     return action==CREATE || action==FORMAT || action==DELETE_PART;
 }
 
+static int mounted_children(const device_t *d)
+{
+    int count=0;
+    for (int i=0;i<ui.count;++i) {
+        const row_t *r=&ui.rows[i];
+        if (strcmp(r->device.drive,d->name)) continue;
+        if (r->device.flags & (SYSTEM|OFFLINE)) return -1;
+        if (r->target[0]) count++;
+    }
+    return count;
+}
+
 static int allowed(const row_t *r, int action)
 {
     unsigned flags=r->device.flags;
     if (action==DETACH) return !!r->target[0];
+    if (action==REMOVE) {
+        if (!(flags&REMOVABLE) || flags&(OFFLINE|SYSTEM|PART)) return 0;
+        int count=mounted_children(&r->device);
+        return count>=0 && (!(flags&BUSY) || count>0);
+    }
     if (flags & (OFFLINE|BUSY) || r->target[0]) return 0;
     if (action==SCAN) return !(flags & PART);
-    if (action==REMOVE) return !(flags & PART) && (flags & REMOVABLE);
     if (destructive(action)) {
         const device_t *d=&r->device, *drive=physical(d);
         if (!drive || (drive->flags&(OFFLINE|BUSY|SYSTEM)) ||
@@ -235,6 +252,36 @@ static const char *edit_layout(const device_t *selected, int action)
     return error;
 }
 
+static void report_busy(const device_t *d)
+{
+    char name[32];
+    snprintf(name,sizeof(name),"usb-busy:%s",d->name);
+    lumen_invoke(ui.window->fd,name);
+}
+
+/* Confirmation covers only the selected drive's displayed generations.
+ * A new mount racing the final operation is still rejected by the kernel. */
+static int eject(const device_t *drive)
+{
+    int detached=0;
+    for (int i=0;i<ui.count;++i) {
+        const row_t *r=&ui.rows[i];
+        if (!r->target[0] || strcmp(r->device.drive,drive->name)) continue;
+        if (syscall(SYS_umount2,r->target,r->device.generation<<8)) {
+            int err=errno;
+            if (err==EBUSY) report_busy(&r->device);
+            char msg[100];
+            snprintf(msg,sizeof(msg),"%.15s %s. %d unmounted. Do not unplug.",r->device.name,
+                     err==EBUSY?"busy":"failed",detached);
+            refresh();
+            note(msg,1);
+            return -1;
+        }
+        detached++;
+    }
+    return 0;
+}
+
 static void perform(int action)
 {
     row_t *r=&ui.rows[ui.selected];
@@ -277,14 +324,19 @@ static void perform(int action)
         return;
     } else if (action==DETACH)
         rc=syscall(SYS_umount2,r->target,(d.generation<<8) | (offline ? 128 : 0));
-    else if (action==SCAN || action==REMOVE)
+    else if (action==SCAN || action==REMOVE) {
+        if (action==REMOVE && eject(&d)) return;
         rc=syscall(MEDIA,action==SCAN ? RESCAN : EJECT,d.name,d.generation);
+    }
     else rc=attach(&d,action==WRITE);
     int err=errno;
     dprintf(2,"[DISKS] action=%d device=%s result=%ld error=%d\n",action,d.name,rc,rc<0?err:0);
     refresh();
     if (rc<0) {
-        if (err==EBUSY) note("Disk busy or changed. Close files, then refresh.",1);
+        if (err==EBUSY) {
+            note("In use. Close open files and players, then retry.",1);
+            if (action==DETACH) report_busy(&d);
+        }
         else if (err==EUCLEAN) note("Pending journal. Open Tools to check and recover.",1);
         else if (err==EIO) note("I/O or filesystem error. Do not unplug. Check offline.",1);
         else if (err==EROFS) note("Writes unavailable. Try a read-only mount.",1);
@@ -306,8 +358,8 @@ static void activate(int id)
         int fd=ui.window->fd;
         lumen_window_destroy(ui.window);
         close(fd);
-        char *args[]={"disk-utility",NULL}, **av=args;
-        int argc=1;
+        char *args[]={"disk-utility",ui.request[0]?ui.request:NULL,NULL}, **av=args;
+        int argc=ui.request[0]?2:1;
         install_admin_enter(ADMIN_DISKS_TARGET,&argc,&av,ui.password);
         wipe();
         _exit(1);
@@ -445,6 +497,11 @@ static void confirmation(const device_t *d)
         text(X,251,BODY,17,line,p.ink);
         glyph_ui_field(u,VERIFY,(glyph_rect_t){X,286,BODY,44},0,ui.verify,
                        "Device name",GLYPH_DISK);
+    } else if (a==REMOVE && mounted_children(d)>0) {
+        int count=mounted_children(d);
+        snprintf(line,sizeof(line),"Disk Utility will unmount %d volume%s on %s.",count,count==1?"":"s",d->name);
+        text(X,208,BODY,16,line,p.ink);
+        text(X,244,BODY,16,"If a volume is busy, stop and leave the drive connected.",p.muted);
     } else if (a==WRITE || a==RECOVER)
         text(X,208,BODY,16,a==WRITE?"Mounting can replay a pending ext3 or ext4 journal.":
              "Back up the disk first. The volume will stay unmounted.",p.muted);
@@ -559,10 +616,55 @@ static void render(void)
     lumen_window_present(ui.window);
 }
 
+/* An incoming request selects a drive and a default. It never authorizes
+ * an operation or bypasses the normal confirmation controls. */
+static int parse_request(const char *arg)
+{
+    if (strncmp(arg,"usb-eject:usb",13) && strncmp(arg,"usb-mount:usb",13)) return 0;
+    if (arg[13]<'0'||arg[13]>'7'||arg[14]!=':'||!arg[15] ||
+        strlen(arg)>=sizeof(ui.request)) return 0;
+    char *end;
+    unsigned long token=strtoul(arg+15,&end,10);
+    if (*end || token>UINT32_MAX || !(token&1)) return 0;
+    snprintf(ui.request,sizeof(ui.request),"%.14s:%lu",arg,token);
+    return !strcmp(ui.request,arg);
+}
+
+static void select_usb(void)
+{
+    if (!ui.request[0]) return;
+    unsigned slots[8], slot=ui.request[13]-'0';
+    int remove=!strncmp(ui.request,"usb-eject:",10);
+    int selected=-1;
+    if (!glyph_usb_events(slots) && slots[slot]==strtoul(ui.request+15,NULL,10)) {
+        for (int i=0;i<ui.count;i++) {
+            const device_t *d=&ui.rows[i].device;
+            if (!(d->flags&REMOVABLE) || (d->flags&(OFFLINE|SYSTEM)) ||
+                    strlen(d->drive)!=4 || strncmp(d->drive,ui.request+10,4)) continue;
+            if (!(d->flags&PART)) selected=i;
+            else if (!remove && allowed(&ui.rows[i],READ_ONLY)) { selected=i; break; }
+        }
+    }
+    if (selected<0) { note("USB drive changed. Select it again.",1); return; }
+    activate(ROW+selected);
+    row_t *r=&ui.rows[selected];
+    if (remove) {
+        if (allowed(r,REMOVE)) activate(REMOVE);
+        else note("Drive in use. Close files, then refresh.",1);
+    } else if (allowed(r,READ_ONLY)) {
+        ui.form.focus=READ_ONLY;
+        note("Choose a mount mode. Scan for partitions if needed.",0);
+    } else note("Select a data volume or refresh devices.",0);
+    dprintf(2,"[DISKS] USB request %s selected %s\n",remove?"eject":"mount",r->device.name);
+}
+
 int main(int argc, char **argv)
 {
     int ready=install_admin_ready(ADMIN_DISKS_TARGET);
-    if (ready<0 || argc>2 || (argc==2 && (strcmp(argv[1],ADMIN_READY_MARKER) || !ready))) return 1;
+    int marked=argc>1 && !strcmp(argv[1],ADMIN_READY_MARKER);
+    int first=1+marked;
+    if (ready<0 || (marked && !ready) || argc>first+1 ||
+        (argc==first+1 && !parse_request(argv[first]))) return 1;
     if (ready) {
         char *s=getenv("VOLUME_OWNER"), *end;
         unsigned long id=s ? strtoul(s,&end,10) : 65536;
@@ -578,7 +680,7 @@ int main(int argc, char **argv)
     font_init();
     ui.authorized=ready;
     ui.form.focus=PASSWORD;
-    if (ready) { lumen_window_set_admin(ui.window,1); refresh(); }
+    if (ready) { lumen_window_set_admin(ui.window,1); refresh(); select_usb(); }
     render();
     dprintf(2,"[DISKS] ready=%d\n",ready);
     for (;;) {

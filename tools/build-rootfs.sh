@@ -9,10 +9,19 @@ set -euo pipefail
 
 ROOTFS_IMG="${1:?Usage: build-rootfs.sh <output.img> [--tests SUITE | wallpaper.raw logo.raw]}"
 suite=
+gpu_test=
+context_cpu=
 if [[ ${2:-} == --tests ]]; then
-    [[ $# == 3 && $3 =~ ^(diagnostics|selftest|soak|ffsmoke)$ ]] ||
-        { echo 'Expected a test suite: diagnostics, selftest, soak or ffsmoke' >&2; exit 2; }
+    [[ $# == 3 && $3 =~ ^(diagnostics|selftest|compute|transformer|transformer-nvidia|transformer-context|transformer-context-cpu|transformer-latency|transformer-chat|transformer-capacity|soak|ffsmoke)$ ]] ||
+        { echo 'Expected a test suite: diagnostics, selftest, compute, transformer, transformer-nvidia, transformer-context, transformer-context-cpu, transformer-latency, transformer-chat, transformer-capacity, soak or ffsmoke' >&2; exit 2; }
     suite=$3
+    case "$suite" in
+        transformer-context-cpu) suite=transformer; context_cpu=1 ;;
+        transformer-context) suite=transformer; gpu_test=user/bin/story/storycontext.elf ;;
+        transformer-latency) suite=transformer; gpu_test=user/bin/story/storylatency.elf ;;
+        transformer-nvidia) suite=transformer; gpu_test=user/bin/story/storytest-gpu.elf ;;
+        transformer-capacity) gpu_test=user/bin/story/storycapacity.elf ;;
+    esac
     set -- "$ROOTFS_IMG"
 fi
 WALLPAPER_RAW="${2:-}"
@@ -40,9 +49,16 @@ for manifest in "${MANIFESTS[@]}"; do
     while read -r src dest group rest; do
         [[ -n $src && $src != \#* ]] || continue
         [[ $group != \#* ]] || group=
+        if [[ $suite == transformer-chat && $group == transformer ]]; then
+            continue
+        fi
+        # Capacity uses only the existing test service, without model files.
+        if [[ $suite == transformer-capacity && $group == transformer && $dest == /bin/storytest ]]; then
+            continue
+        fi
         case "$group" in
             ''|"$suite") ;;
-            diagnostics|selftest|soak|ffsmoke) omitted["$dest"]=1 ;;
+            diagnostics|selftest|compute|transformer|transformer-chat|soak|ffsmoke) omitted["$dest"]=1 ;;
             *) echo "Unknown test profile: $group ($manifest)" >&2; exit 1 ;;
         esac
     done < "$manifest"
@@ -89,12 +105,20 @@ done
 # group (cap 128 MiB) -> no tail backups -> trailing bytes are all zero.
 # P1_SECTORS (LOGICAL size) must stay in lockstep with the Makefile.
 P1_SECTORS=90112
+# Disposable model media never enter the installer. Leave 40 MiB for
+# userland, reference scores, ext2 metadata and free space on larger images.
+if [[ $suite == transformer || $suite == transformer-chat ]]; then
+    model_bytes=$(wc -c < build/transformer/model.gguf)
+    mib=$(( (model_bytes + 1048575) / 1048576 + 40 ))
+    if (( mib < 112 )); then mib=112; fi
+    P1_SECTORS=$(( mib * 2048 ))
+fi
 DEBUGFS="${DEBUGFS:-/sbin/debugfs}"
 MKE2FS="${MKE2FS:-/sbin/mke2fs}"
 
 # ── Create empty ext2 image ──────────────────────────────────────────────────
 rm -f "$ROOTFS_IMG"
-dd if=/dev/zero of="$ROOTFS_IMG" bs=512 count=$P1_SECTORS 2>/dev/null
+dd if=/dev/zero of="$ROOTFS_IMG" bs=1048576 count=$((P1_SECTORS / 2048)) 2>/dev/null
 # Keep inode tables proportional to an OS image, not mke2fs's tiny-filesystem
 # default (which spent roughly a quarter of every added group on inodes). 32 KiB
 # per inode leaves >1400 inodes in this one-group live image. Reserve the
@@ -184,6 +208,9 @@ for SK in "${SKELETONS[@]}"; do
     while IFS= read -r -d '' file; do
         rel="${file#$SK}"
         skip_fixture "$file" && continue
+        if [[ -n $gpu_test && ( $rel == /etc/aegis/caps.d/story || $rel == /etc/aegis/caps.d/storytest ) ]]; then
+            file=tools/transformer/gpu.policy
+        fi
         if [[ "$rel" == "/etc/motd" || "$rel" == "/etc/lorica-version" ]]; then
             SUBST_TMP="$(mktemp)"
             sed "s/__LORICA_VERSION__/${LORICA_VERSION:-untracked}/g" "$file" > "$SUBST_TMP"
@@ -215,6 +242,13 @@ while IFS= read -r line; do
     read -r src dest group <<< "$line"
     [[ -n $src && -z ${omitted[$dest]:-} ]] || continue
 
+    if [[ -n $context_cpu && $dest == /bin/storytest ]]; then
+        src=user/bin/story/storycontext-cpu.elf
+    elif [[ $suite == transformer-chat && $dest == /bin/storytest ]]; then
+        src=user/bin/story/storychat.elf
+    elif [[ -n $gpu_test && $dest == /bin/storytest ]]; then
+        src=$gpu_test
+    fi
     if [[ ! -s "$src" ]]; then
         # The signed example is optional on builders without a private key.
         case "$src" in build/herald-sample.hpkg|build/herald-sample.hpkg.sig) continue ;; esac
@@ -322,6 +356,11 @@ validate_grant_anchors
 python3 - "$ROOTFS_IMG" <<'PYEOF'
 import os, sys
 path = sys.argv[1]
+# The kernel restores a truncated ext2 tail up to 256 MiB. Ship the
+# complete larger test image so the device always covers every block.
+if os.path.getsize(path) > 256 * 1024 * 1024:
+    print("[rootfs] keeping complete large test filesystem")
+    sys.exit(0)
 data = open(path, 'rb').read()
 i = len(data.rstrip(b'\0'))
 size = max(4096, ((i + 4095) // 4096) * 4096)   # block-align, keep >= 1 block

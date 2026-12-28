@@ -118,6 +118,13 @@ user/bin/sockreftest/sockreftest.elf /bin/sockreftest diagnostics
 user/bin/fdpasstest/fdpasstest.elf /bin/fdpasstest diagnostics
 user/bin/captest/captest.elf    /bin/captest selftest
 user/bin/selftest/selftest.elf  /bin/selftest selftest
+user/bin/computetest/computetest.elf /bin/computetest compute
+user/bin/story/story.elf        /bin/story transformer
+user/bin/story/storyd.elf       /bin/storyd transformer-chat
+user/bin/story/storytest.elf    /bin/storytest transformer
+build/transformer/model.gguf     /usr/share/story/model.gguf transformer
+build/transformer/first.f32      /usr/share/story/first.f32 transformer
+build/transformer/second.f32     /usr/share/story/second.f32 transformer
 user/bin/ffsmoke/ffsmoke.elf    /bin/ffsmoke ffsmoke
 build/ffsmoke-media/clip.mp4    /usr/share/ffsmoke/clip.mp4 ffsmoke
 user/bin/cowtest/cowtest.elf    /bin/cowtest diagnostics

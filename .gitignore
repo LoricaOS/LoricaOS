@@ -1,7 +1,7 @@
 /build/
 /vendor/
 /references/
-/tools/__pycache__/
+__pycache__/
 *.o
 *.a
 *.elf

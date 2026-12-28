@@ -151,6 +151,66 @@ static gint64 next_snapshot;
 static unsigned frames;
 static void refresh(void);
 
+/* Save the current main resource without reissuing the page request.
+ * The view's private profile is not the desktop user's home. The shell
+ * receives only bytes and a file type, never a destination supplied by a site. */
+static struct {
+    GCancellable *request;
+    guchar *bytes;
+    gsize size;
+    int kind;
+    bool ready;
+} document;
+
+static int document_kind(const char *mime)
+{
+    if (!g_strcmp0(mime,"text/html")) return DOC_HTML;
+    if (!g_strcmp0(mime,"text/plain")) return DOC_TEXT;
+    if (!g_strcmp0(mime,"image/png")) return DOC_PNG;
+    if (!g_strcmp0(mime,"image/jpeg")) return DOC_JPEG;
+    if (!g_strcmp0(mime,"application/pdf")) return DOC_PDF;
+    if (!g_strcmp0(mime,"application/json")) return DOC_JSON;
+    return DOC_BINARY;
+}
+
+static void document_ready(GObject *source, GAsyncResult *result, gpointer unused)
+{
+    (void)unused;
+    GError *error = NULL;
+    gsize size = 0;
+    guchar *data = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(source),result,
+                                                       &size,&error);
+    g_clear_object(&document.request);
+    if (!page || error) { g_free(data); data = NULL; }
+    g_clear_error(&error);
+    if (page) {
+        document.bytes = data;
+        document.size = data ? size : 0;
+        document.ready = true;
+    }
+}
+
+static void save_page(unsigned id)
+{
+    if (document.request || document.ready) return;
+    document.ready = true; /* Missing and failed loads never report success. */
+    if (!committed || failed || id != navigation || webkit_web_view_is_loading(page)) return;
+    WebKitWebResource *resource = webkit_web_view_get_main_resource(page);
+    WebKitURIResponse *response = resource ? webkit_web_resource_get_response(resource) : NULL;
+    if (!response || !https_url(webkit_uri_response_get_uri(response))) return;
+    unsigned status = webkit_uri_response_get_status_code(response);
+    if (status < 200 || status >= 300) return;
+    guint64 size = webkit_uri_response_get_content_length(response);
+    if (size != G_MAXUINT64 && size > L_CAPACITY) {
+        document.size = L_CAPACITY+1;
+        return;
+    }
+    document.kind = document_kind(webkit_uri_response_get_mime_type(response));
+    document.request = g_cancellable_new();
+    document.ready = false;
+    webkit_web_resource_get_data(resource,document.request,document_ready,NULL);
+}
+
 static void load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer unused)
 {
     (void)unused;
@@ -346,6 +406,7 @@ static int pump(void)
         switch (m.type) {
         case L_MOVE: case L_BUTTON: case L_SCROLL: case L_KEY: input(&m); break;
         case L_GO: navigate(m.text); break;
+        case L_SAVE_PAGE: save_page(m.x); break;
         case L_BACK:
             if (webkit_web_view_can_go_back(page)) webkit_web_view_go_back(page);
             break;
@@ -366,6 +427,13 @@ static int pump(void)
         }
     }
     if (resizing && resize()) return -1;
+    if (document.ready && stream.state == WRITABLE) {
+        int rc = stream_document(&stream,channel,document.kind,document.bytes,document.size);
+        if (rc <= 0) return rc;
+        g_clear_pointer(&document.bytes,g_free);
+        document.size = document.kind = 0;
+        document.ready = false;
+    }
     refresh();
     if (location.type) {
         int rc = lantern_send(channel, &location);
@@ -425,5 +493,8 @@ int run_browser(WebKitWebView *view, GMainLoop *loop, const char *url, int fd, u
     g_signal_handlers_disconnect_by_data(platform, loop);
     g_clear_object(&latest);
     page = NULL;
+    if (document.request) g_cancellable_cancel(document.request);
+    g_clear_object(&document.request);
+    g_clear_pointer(&document.bytes,g_free);
     return outcome;
 }

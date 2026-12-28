@@ -21,7 +21,7 @@ Aegis paints the first sky when the framebuffer becomes available. The root unlo
 
 Bastion and Lumen use the cached desktop artwork for a 1.6-second wave of light. Disabling desktop animations skips that effect. Signing in during the reveal works immediately. Bastion still covers the previous session before loading any lock-screen artwork.
 
-On the first graphical launch Bastion starts `/bin/startup-chime`. The player decodes the first block in advance and waits for a cue from the first greeter frame, or Lumen's first presentation on automatic sign-in. It plays `/usr/share/startup.mp3` once. A missing audio device leaves the UI usable. Lock, resume and manual sign-in after logout stay silent. When Setup opens immediately, its audio worker lets the startup cue drain before starting The Far Shore.
+On the first graphical launch Bastion starts `/bin/startup-chime`. The player decodes the first block in advance and waits for a cue from the first greeter frame, or Lumen's first presentation on automatic sign-in. It plays `/usr/share/startup.mp3` once. A missing audio device leaves the UI usable. The desktop polish preview uses separate Alpenglow cues for manual sign-in, lock, unlock, confirmed sign-out, a saved screenshot and opening the Error Viewer. These cues skip playback when HDA is busy. When Setup opens immediately, its audio worker lets the startup cue drain before starting The Far Shore.
 
 Use a fresh disposable installation for the audiovisual check. The following command saves the actual guest framebuffer samples and separates the chime from Setup's music in the QEMU HDA recording.
 
@@ -36,3 +36,64 @@ Repeat with `--encrypted` and a separate capture directory to include the unlock
 ## Building the preview
 
 Use a locally built Aegis kernel with the filesystem read cache, sunrise framebuffer and updated HDA driver. The published kernel and component pins are unchanged. For source builds, `tools/build-desktop-packages.sh` applies [the boot changes for Glyph, Lumen and Bastion](v2-boot-components.patch) to temporary copies of the Stride sibling sources. Prebuilt component packages from earlier releases lack these changes. To run the component tests, apply the same patch from the parent of fresh `glyph`, `lumen` and `bastion` source trees at the revisions in `tools/alpha-sources.list`. Run Glyph's `test-brand` and the Lumen and Bastion host tests using the updated Glyph sources.
+
+## Desktop polish preview
+
+The source build also applies [the desktop updates](v2-desktop-polish.patch)
+after the boot changes. For a manual build start with the eight pinned sibling
+trees in one directory. Apply both patches there in order, including the tests.
+Rebuild Glyph before building Lumen, Bastion, lumen-terminal, lumen-filemanager,
+lumen-tunes, lumen-video and lumen-sysmon. Rebuild the remaining desktop apps with the
+same SDK so the shared controls, text rendering and protocol header match.
+Current source builds then apply the [workbench changes](v2-workbench.md),
+which also use the Editor, Settings and Shell sibling trees. The image recipe stages
+changes on temporary copies. Existing binary packages keep the behavior of
+their original build.
+
+In QEMU use the graphical profile with two CPUs, 1536 MiB RAM, standard VGA
+and Intel HDA. Boot once with the greeter and once with live autologin.
+Compare against the same kernel and component revisions with just the boot
+patch applied.
+
+1. Open Files with Alt+Space, type 'file' and press Enter. Try Alt+3 twice,
+   Alt+1, Alt+2, Alt+0 and Alt+M. Use the window switcher to restore it.
+   Windows travel towards the dock center because the compositor has no
+   per-icon position information. Turning animations off skips this motion.
+2. Hover over the edges and corners, then open Pictures and press Y for
+   Trash. Close it with Escape. Ctrl+T opens Terminal at the current folder.
+3. Run 'ls /bin' and scroll both ways. Check the text cursor over the grid,
+   drag the scrollbar and reverse direction during a wheel burst.
+4. Press Print Screen after the boot cue ends. Verify a saved image, one
+   short cue, a 100 ms flash and a preview that clears after about two
+   seconds. With animations off only the flash is suppressed. The preview
+   should remain visible without continuous repaints.
+
+5. With Files closed, press Alt+Space and type 'files'. Ctrl+P pins the app
+   to the desktop. Escape dismisses search. Click the icon to open Files.
+   Up to six apps can be pinned. Close Files and repeat the same search
+   and shortcut to unpin it. The list lives in ~/.config/aegis/desktop-pins.
+6. Drag a folder over another in Files. Check that the highlight and footer
+   agree on the destination. Release, then open the destination. Also try
+   Copy, select a different folder, and choose Paste Into Folder.
+7. Open /usr/share/startup.mp3 in Tunes. Press Print Screen during playback.
+   Listen for both sounds. Video supports the same one-shot cue. Only one
+   active player receives it, with no general cross-app mixing.
+
+Run these checks against the live autologin image with fresh capture folders.
+The last two commands require OVMF. Override --code and --vars to select
+firmware paths if needed. Both create disposable virtual disks.
+
+```sh
+python3 tools/test-desktop-bundles.py desktop.iso --captures qa/apps
+python3 tools/test-desktop-files.py desktop.iso --captures qa/files
+python3 tools/test-desktop-audio.py desktop.iso --captures qa/audio
+python3 tools/test-workspace.py desktop.iso --transfers --captures qa/workspace
+python3 tools/test-installer.py desktop.iso --desktop --lifecycle --audio \
+  --startup-chime --boot-sunrise --captures qa/install
+python3 tools/test-recovery-menu.py desktop.iso --captures qa/recovery
+```
+
+The separate soak image must be built with the same SOAK_SECONDS value
+passed to tools/test-soak.py via --seconds. The ordinary live image has no
+stress workers. The soak checks painted windows, matching child exits,
+clock advances, heartbeats and final worker results.

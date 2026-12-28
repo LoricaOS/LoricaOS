@@ -94,6 +94,63 @@ class ShellTests(unittest.TestCase):
     def read(self, path):
         return (self.cwd / path).read_text()
 
+    def test_printf_builtin_and_format_reuse(self):
+        # An empty command search path rules out the host's printf utility.
+        result = self.run_sh(r"""
+type printf
+command -v printf
+printf '%s=%d%%\n' alpha -12 beta 0x2a gamma
+printf '<%s:%s:%d>\n' '' 'two words'
+printf 'once:%%' ignored operands
+printf '' unused
+printf -- '--%s' end
+""", env={"PATH": "/no-programs"})
+        self.assertEqual(result.stdout, "printf is a shell builtin\nprintf\n"
+                         "alpha=-12%\nbeta=42%\ngamma=0%\n<:two words:0>\nonce:%--end")
+        self.assertEqual(result.stderr, "")
+
+    def test_printf_terminal_bytes_and_escapes(self):
+        self.run_sh(r"""
+printf '\033[?1049h%s\n\033[?1049l' 'ready' >screen
+printf '%s|%b' 'a\n%s' 'b\t%c\0\0101' >>screen
+printf '\000after\\%b' 'x\ry\ez' >>screen
+""", env={"PATH": "/no-programs"})
+        self.assertEqual((self.cwd / "screen").read_bytes(),
+                         b"\x1b[?1049hready\n\x1b[?1049la\\n%s|b\t%c\x00A\x00after\\x\ry\x1bz")
+        result = self.run_sh(r"printf '%b.' 'one' 'two\cstop' 'three'; printf done")
+        self.assertEqual(result.stdout, "one.twodone")
+        replies = self.editor_session([br"printf '\033[?1049h%s\033[?1049l\n' visible"])
+        self.assertIn(b"\x1b[?1049hvisible\x1b[?1049l", replies[1])
+
+    def test_printf_pipeline_capture_and_redirection(self):
+        result = self.run_sh(r"""
+printf '%s\n' 'a b' '$HOME' '100%' | /bin/cat >lines
+x=$(printf '%s\n' 'first' 'second')
+printf '[%s]' "$x"
+printf bad >missing/file || printf ':restored'
+""", env={"PATH": "/no-programs"})
+        self.assertEqual(self.read("lines"), "a b\n$HOME\n100%\n")
+        self.assertEqual(result.stdout, "[first\nsecond]:restored")
+        # Reusing the format can produce much more than the input line size.
+        fmt = "x" * 400 + "%s"
+        result = self.run_sh("printf " + fmt + " a" * 40 + " | /bin/cat")
+        self.assertEqual(result.stdout, ("x" * 400 + "a") * 40)
+
+    def test_printf_reports_bad_formats_numbers_and_output(self):
+        for command in ("printf", "printf --", "printf '%'", "printf '%f' 1", "printf '%03d' 2"):
+            with self.subTest(command=command):
+                result = self.run_sh(command, status=2)
+                self.assertIn("printf", result.stderr)
+                self.assertEqual(result.stdout, "")
+        for value in ["12x", "word", "99999999999999999999999999"]:
+            result = self.run_sh("printf '%d' " + value, status=1)
+            self.assertIn("invalid integer", result.stderr)
+        result = self.run_sh("printf hello", status=1, closed=(1,))
+        self.assertIn("write failed", result.stderr)
+        result = self.run_sh("printf '%q' >bad 2>err || printf '%d' $?")
+        self.assertEqual((self.read("bad"), result.stderr, result.stdout), ("", "", "2"))
+        self.assertIn("printf", self.read("err"))
+
     def test_directory_changes_and_environment(self):
         root = self.cwd.resolve()
         home = root / "My Home"
@@ -298,6 +355,22 @@ echo background >wrapped &
         self.assertEqual(self.read("three"), "<<not-a-redirection\n")
         self.assertFalse((self.cwd / "never").exists())
         self.run_sh("cat <<unfinished\n", status=2)
+
+    def test_pty_directory_hint(self):
+        (self.cwd / "work 20%").mkdir()
+        for opt_in, pty_mode in ((True, True), (False, True), (True, False)):
+            env = {"PATH": "/bin:/usr/bin"}
+            if opt_in:
+                env["LORICA_OSC7"] = "1"
+            args = [str(self.shell)] + (["--pty-session"] if pty_mode else [])
+            run = subprocess.run(args, cwd=self.cwd, env=env, capture_output=True,
+                                 input=b"cd 'work 20%'\nexit\n", timeout=5)
+            self.assertEqual(run.returncode, 0, run)
+            if opt_in and pty_mode:
+                self.assertIn(b"\x1b]7;file:///", run.stdout)
+                self.assertIn(b"/work%2020%25\x07", run.stdout)
+            else:
+                self.assertNotIn(b"\x1b]7;", run.stdout)
 
     def test_pty_exit_reports_unfinished_children(self):
         for end in ("", "exit 0\n"):

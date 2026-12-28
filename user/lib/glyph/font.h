@@ -13,6 +13,7 @@
 
 #include "draw.h"
 #include <stdint.h>
+#include <stddef.h>
 
 /* Font handle (opaque) */
 typedef struct font font_t;
@@ -31,10 +32,24 @@ void font_bake(font_t *f, int size_px);
 /* Consume one UTF-8 scalar, or one malformed byte as U+FFFD. */
 uint32_t font_next(const char **text);
 
-/* Get metrics without rasterizing. No shaping, kerning or bidi. */
+/* As font_next, folding decomposed accents supported by Lorica Sans.
+ * Input bytes and offsets always refer to the original UTF-8. */
+uint32_t font_next_display(const char **text);
+
+/* Boundary for fitting and masking common combining and joined sequences. */
+const char *font_cluster_end(const char *text);
+
+/* Measure without rasterizing. An isolated advance is rounded to pixels.
+ * Runs use fractional advances and pair kerning, except in terminal cells. */
 int font_height(font_t *f, int size_px);
 int font_advance(font_t *f, int size_px, uint32_t scalar);
 int font_text_width(font_t *f, int size_px, const char *text);
+
+/* Return the end of a fitting prefix or the start of a fitting suffix.
+ * Include an optional ellipsis in the pixel budget, excluding its bytes.
+ * A NULL font uses the bitmap cell width. */
+const char *font_fit(font_t *f, int size, const char *text, int max_w,
+                     size_t bytes, int keep_end, int ellipsis);
 
 /* Draw a string with anti-aliased TTF font. Alpha-blends text over
  * the existing surface content (transparent background). */

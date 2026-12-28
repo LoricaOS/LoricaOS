@@ -798,9 +798,9 @@ eviction or power-loss guarantee.
 
 **Wave 3 · E3/E4.** In [Editor and Calendar](v2-session-clients.patch)
 choose **Keep Draft** (Ctrl+D) to checkpoint the unsaved work, or **Keep
-and Close** (Ctrl+K) to close after a successful checkpoint. No automatic
-writes while typing. Saving or explicitly discarding removes the reviewed
-generation and fallback; an unsuccessful save leaves recovery available.
+and Close** (Ctrl+K) to close after a successful checkpoint. Saving or
+explicitly discarding removes the reviewed generation and fallback.
+An unsuccessful save leaves recovery available.
 Recovery is per account. **Later** is the default and reoffers next launch.
 **Restore** opens unsaved content. **Discard** removes only that record.
 Concurrent cooperating windows skip an exclusive, empty claim in volatile
@@ -813,13 +813,31 @@ changes to its notes file require an extra replacement review, and even
 confirmation cannot bypass the ordinary whole-file check. A successful
 replacement keeps other dates. Neither client grants additional authority.
 
-**E5 · Installed workflow.** [Installed test](../tools/test-draft-recovery.py):
-keep two Editor versions and one Calendar note, type uncheckpointed
-suffixes, edit originals independently, sync, stop both dirty clients by
-ending QEMU and cold boot. Check that the other user has no offer, then
-test Later, Restore, a failed Save As, conflict cancellation and review,
-discard and clean reopen. Compare exact bytes on stopped disk copies.
-This is not an interruption inside a write, rename or directory sync.
+### Editor idle recovery
+
+The [current desktop](v2-studio.md) also checkpoints each modified
+Editor tab three seconds after its last edit. This includes unnamed and
+background tabs. A checkpoint leaves the document unsaved and never
+changes its original file. A failed checkpoint shows a warning. Retry
+with Ctrl+D or continue editing to schedule another attempt. Undo back
+to the saved bytes removes an automatic draft. If you explicitly kept
+a draft, its latest checkpoint survives the undo. Calendar continues to
+use explicit checkpoints.
+
+The [live test](../tools/test-project-resume.py) with `--checkpoint`
+keeps a short draft, adds more text and waits for the idle checkpoint.
+It then undoes the edits, closes and relaunches Editor, restores the
+updated draft and compares the saved bytes with the full text.
+
+**E5 · Installed workflow.** The [installed test](../tools/test-draft-recovery.py)
+keeps two explicit Editor versions, waits for a third automatic version
+and keeps one Calendar note. It leaves a Calendar suffix uncheckpointed,
+edits the originals independently, syncs and ends QEMU with both clients
+open. Use `--explicit-only` for older Editor builds without idle recovery.
+After a cold boot it checks that the other user has no offer, then tests
+Later, Restore, a failed Save As, conflict cancellation and review, discard
+and clean reopen. It compares exact bytes on stopped disk copies. The test
+stops after synchronization, outside a write, rename or directory sync.
 
 **Publication boundaries.** The [second installed test](../tools/test-draft-publication.py)
 starts with a private two-account installation. It requires byte-identical
@@ -849,7 +867,6 @@ completed syscall boundaries, not a torn filesystem operation.
    an explicit save destination or reviewed replacement. Later reoffers;
    discard removes only that draft. Failed save keeps it. Verify source
    bytes after each choice, including changes to another Calendar date.
-4. Review quota and retention UI before enabling automatic checkpoints.
-   Do not silently evict the only recoverable copy.
-   A parser test, a normal save and a successful restart are three different
-   checks.
+4. Editor reuses the same two slots for each draft. It warns on a failed
+   checkpoint and keeps unsaved edits in memory. It has no quota controls
+   or automatic eviction. Retention controls remain future work.

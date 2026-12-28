@@ -5,6 +5,7 @@
 #include "admin_targets.h"
 #include "libinstall.h"
 #include "music.h"
+#include "hardware.h"
 #include "scene.h"
 #include <controls.h>
 #include <font.h>
@@ -28,7 +29,7 @@ static struct {
     int fd;
     lumen_window_t *window;
     surface_t screen, surface;
-    int left, top, music, music_pressed;
+    int left, top, music, music_pressed, hardware;
     glyph_ui_t form;
     enum page page;
     int dirty;
@@ -37,6 +38,7 @@ static struct {
     install_target_t disks[INSTALL_MAX_DEVICES];
     int selected, first, ndisks;
     install_account_t account;
+    char login[sizeof(((install_account_t *)0)->username)]; /* Display name only after account wipe. */
     int separate, encrypted;
     install_progress_t progress;
     int percent;
@@ -186,7 +188,7 @@ static void storage(void)
 {
     glyph_ui_t *u = &ui.form;
     glyph_colors_t p = u->colors;
-    heading("Choose a disk", "Setup uses the entire disk. Nothing is written until you confirm.");
+    heading("Choose a disk", "Setup erases the entire disk only after you confirm.");
     for (int i = ui.first; i < ui.ndisks && i < ui.first + VISIBLE_DISKS; ++i) {
         int y = 104 + 60 * (i - ui.first);
         const install_target_t *t = &ui.disks[i];
@@ -207,8 +209,8 @@ static void storage(void)
     }
     if (ui.ndisks <= 0) {
         glyph_ui_symbol(u, (glyph_rect_t){X,140,48,48}, GLYPH_DISK, p.muted);
-        text(X+64, 139, BODY-64, 21, "No disk available", p.ink);
-        text(X+64, 169, BODY-64, GLYPH_BODY, "Check the connection and rescan.", p.muted);
+        text(X+64, 139, BODY-64, 21, ui.ndisks < 0 ? "Disk scan failed" : "No supported disks", p.ink);
+        text(X, 201, BODY, GLYPH_BODY, ui.message, p.muted);
     }
     glyph_ui_button(u, RESCAN, (glyph_rect_t){X,291,100,36}, GLYPH_NEUTRAL, 0,
                     "Rescan", GLYPH_BODY, GLYPH_NONE);
@@ -218,6 +220,8 @@ static void storage(void)
         snprintf(range, sizeof(range), "%d–%d of %d   /   Scroll for more", ui.first+1,
                  last > ui.ndisks ? ui.ndisks : last, ui.ndisks);
         text(X+120, 299, BODY-120, GLYPH_SMALL, range, p.muted);
+    } else if (ui.ndisks > 0 && ui.selected < 0) {
+        text(X+120, 299, BODY-120, GLYPH_SMALL, "No eligible disk. Check the reason above.", p.muted);
     }
 }
 
@@ -234,18 +238,47 @@ static void review(void)
     install_size(size, sizeof(size), t->disk.block_count * t->disk.block_size);
     snprintf(disk, sizeof(disk), "%s  /  %s%s", t->disk.name, size,
              t->existing ? "  /  Existing LoricaOS" : "");
-    heading("Review installation", "Check the destination carefully. Installed systems require UEFI.");
+    heading("Review installation", "Check the disk name and size. Booting requires UEFI.");
     row(94, "Erase entire disk", disk);
     row(118, "Partition layout", ui.account.journaled ?
         "GPT   /   8 MiB EFI   /   ext3 up to 2 TiB" :
         "GPT   /   8 MiB EFI   /   ext2 up to 2 TiB");
-    row(142, "Extra space", "Space beyond the filesystem limit is unused.");
+    row(142, "Extra space", "Space beyond 2 TiB stays unused.");
     row(166, "Account", ui.account.username);
     row(190, "Admin password", ui.separate ? "Separate password" : "Same as initial login");
-    row(214, "Disk unlock", ui.account.encrypted ? "Keep the original account password." : "Off   /   Not encrypted");
+    row(214, "Disk unlock", ui.account.encrypted ? "Original account password" : "Off   /   Not encrypted");
     text(X, 245, BODY, GLYPH_BODY, "All data on this disk will be lost. This cannot be undone.", ui.form.colors.error);
     snprintf(label, sizeof(label), "Type %s to confirm erasure", t->disk.name);
     field(ERASE, X, 274, BODY, label, "");
+    if (!ui.message[0] && install_confirmed(t, ui.erase))
+        text(X, 343, BODY, GLYPH_SMALL, ui.form.focus == NEXT ?
+             "Press Enter to erase this disk and install LoricaOS." :
+             "Name matches. Click Erase and install or press Enter to focus it.", ui.form.colors.muted);
+}
+
+static void failure(void)
+{
+    glyph_colors_t p = ui.form.colors;
+    heading("Installation stopped", ui.progress.writes_started ?
+            "The disk may be incomplete. Do not boot from it." : "No disk was changed.");
+    row(110, "Disk", ui.disks[ui.selected].disk.name);
+    text(X, 138, BODY, GLYPH_BODY, ui.phase, p.muted);
+    /* Keep the full error and its remedy visible, even on small displays. */
+    const char *s = ui.message[0] ? ui.message : "Setup could not finish.";
+    for (int y = 190; *s && y < 290; y += 25) {
+        char line[sizeof(ui.message)];
+        const char *end = font_fit(g_font_ui, glyph_px(&ui.form, GLYPH_BODY), s,
+                                   glyph_px(&ui.form, BODY), sizeof(line)-1, 0, 0);
+        if (*end) {
+            const char *word = end;
+            while (word > s && *word != ' ') --word;
+            if (word > s) end = word;
+        }
+        snprintf(line, sizeof(line), "%.*s", (int)(end-s), s);
+        text(X, y, BODY, GLYPH_BODY, line, p.error);
+        s = end + (*end == ' ');
+    }
+    text(X, 312, BODY, GLYPH_BODY, "Start over to rescan disks and reenter your details.", p.muted);
 }
 
 static void render(void)
@@ -256,7 +289,15 @@ static void render(void)
     ui.music = installer_music_state();
     int light = ui.page == SUCCESS ? 100 :
                (ui.page == PROGRESS || ui.page == FAILURE) ? ui.percent : 0;
-    scene_paint(&ui.screen, light, ui.music);
+    scene_paint(&ui.screen,light,ui.hardware && ui.music==0 ? -2 : ui.music);
+    if (ui.hardware) {
+        ui.left=(ui.screen.w-ui.surface.w)/2;
+        ui.top=(ui.screen.h-ui.surface.h)/2;
+        glyph_ui_begin(u,&ui.surface,WIDTH);
+        hardware_view(u);
+        lumen_window_present(ui.window);
+        return;
+    }
     if (ui.page == WELCOME || ui.page == PROGRESS || ui.page == SUCCESS) {
         ui.left = ui.top = 0;
         glyph_ui_begin(u, &ui.screen, ui.screen.w * 800 / ui.screen.h);
@@ -267,9 +308,12 @@ static void render(void)
             else {
                 char size[32];
                 install_size(size, sizeof(size), ui.progress.filesystem_bytes);
-                scene_complete(u, ui.disks[ui.selected].disk.name, size, ui.encrypted);
+                scene_complete(u, ui.disks[ui.selected].disk.name, size, ui.encrypted, ui.login);
             }
             scene_buttons(u, BACK, NEXT, ui.page == SUCCESS);
+            if (ui.page==WELCOME)
+                glyph_ui_button(u,HW_OPEN,(glyph_rect_t){u->width/12,u->height/2+160,302,43},
+                                GLYPH_NEUTRAL,0,"Hardware check    H",18,GLYPH_DISPLAY);
             if (ui.message[0]) text(u->width/12, 648, u->width/2, GLYPH_BODY,
                                     ui.message, 0xffdbb4);
         }
@@ -295,15 +339,15 @@ static void render(void)
         break;
     case ACCOUNT:
         heading("Create your account", "Use this account to sign in after installation.");
-        field(USERNAME, X, 102, BODY, "Username", "Lowercase letters, numbers, _ or -");
-        field(PASSWORD, X, 185, BODY, "Account password", "Choose a password");
+        field(USERNAME, X, 102, BODY, "Username", "Start with a lowercase letter or _");
+        field(PASSWORD, X, 185, BODY, "Account password", "1 to 63 printable ASCII characters");
         field(CONFIRM, X, 268, BODY, "Confirm password", "Enter it again");
         break;
     case SECURITY:
-        heading("Protect your system", "Choose how to unlock the disk and approve admin actions.");
+        heading("Protect your system", "Press Space to change a switch or Enter to review.");
         glyph_ui_switch(u, ENCRYPT, (glyph_rect_t){X,90,BODY,36},
                         "Encrypt the system partition", ui.account.encrypted);
-        text(X, 129, BODY, 16, ui.account.encrypted ? "Keep your original login password to unlock at boot." :
+        text(X, 129, BODY, 16, ui.account.encrypted ? "Boot always uses your original account password." :
              "Files on this disk will not be encrypted.", ui.account.encrypted ? p.muted : THEME_WARN);
         glyph_ui_switch(u, JOURNAL, (glyph_rect_t){X,157,BODY,36},
                         "Use an ext3 journal (experimental)",ui.account.journaled);
@@ -315,7 +359,7 @@ static void render(void)
         if (ui.separate) {
             field(ADMIN, X, 267, BODY/2-8, "Admin password", "");
             field(ADMIN_CONFIRM, X+BODY/2+8, 267, BODY/2-8, "Confirm admin password", "");
-        } else text(X, 266, BODY, GLYPH_BODY, "Your account password will also authorize admin actions.", p.muted);
+        } else text(X, 266, BODY, GLYPH_BODY, "Admin actions use your initial account password.", p.muted);
         next = "Review";
         break;
     case REVIEW:
@@ -324,15 +368,12 @@ static void render(void)
         next = "Erase and install";
         break;
     case FAILURE:
-        heading("Installation stopped", ui.progress.writes_started ?
-                "The disk may be incomplete. Do not boot from it." : "No disk was changed.");
-        text(X, 142, BODY, GLYPH_LABEL, ui.phase, p.ink);
-        text(X, 195, BODY, GLYPH_BODY, "Check the disk and media, then start over to retry.", p.muted);
+        failure();
         previous = "Close";
         next = "Start over";
         break;
     }
-    if (ui.message[0]) {
+    if (ui.message[0] && ui.page != FAILURE && ui.page != DISK) {
         glyph_ui_symbol(u, (glyph_rect_t){X,343,17,20}, GLYPH_WARNING, p.error);
         text(X+24, 343, BODY-24, GLYPH_SMALL, ui.message, p.error);
     }
@@ -432,6 +473,8 @@ static void commit(void)
         return;
     }
     ui.encrypted = ui.account.encrypted;
+    snprintf(ui.login, sizeof(ui.login), "%s", ui.account.username);
+    ui.phase[0] = 0;
     ui.progress = (install_progress_t){ .on_step = on_step, .on_progress = on_progress,
                                         .on_error = on_error };
     ui.page = PROGRESS;
@@ -484,6 +527,7 @@ static void advance(void)
         break;
     case REVIEW: commit(); break;
     case FAILURE:
+        ui.login[0] = 0;
         ui.account.encrypted = 1;
         ui.separate = 0;
         scan();
@@ -499,6 +543,22 @@ static void advance(void)
 static void activate(int id)
 {
     if (!id) return;
+    if (ui.hardware) {
+        if (hardware_action(id)) {
+            hardware_leave();
+            ui.hardware=0;
+            page(WELCOME,NEXT);
+        }
+        ui.dirty=1;
+        return;
+    }
+    if (id==HW_OPEN && ui.page==WELCOME) {
+        ui.hardware=ui.dirty=1;
+        ui.form.focus=HW_CLOSE;
+        ui.form.pressed=ui.form.hover=0;
+        hardware_enter();
+        return;
+    }
     if (ui.overflow && id != BACK && id != ui.overflow) {
         invalid(ui.overflow, "Input too long. Press Backspace to shorten the highlighted field.");
         return;
@@ -516,7 +576,7 @@ static void activate(int id)
         install_wipe(ui.account.admin_confirm, sizeof(ui.account.admin_confirm));
         message(NULL);
         if (ui.separate) ui.form.focus = ADMIN;
-    } else if (id >= DISK_ROW) {
+    } else if (ui.page==DISK && id>=DISK_ROW && id<DISK_ROW+ui.ndisks) {
         ui.selected = id - DISK_ROW;
         if (ui.selected < ui.first) ui.first = ui.selected;
         if (ui.selected >= ui.first + VISIBLE_DISKS) ui.first = ui.selected - VISIBLE_DISKS + 1;
@@ -526,7 +586,7 @@ static void activate(int id)
 static void cycle(int direction)
 {
     int id = glyph_ui_cycle(&ui.form, direction);
-    if (id >= DISK_ROW) ui.selected = id - DISK_ROW;
+    if (ui.page==DISK && id>=DISK_ROW && id<DISK_ROW+ui.ndisks) ui.selected=id-DISK_ROW;
     ui.dirty = 1;
 }
 
@@ -538,6 +598,17 @@ static void select_disk(int direction)
 
 static void key(unsigned char c)
 {
+    if (ui.hardware) {
+        if (c==27) activate(HW_CLOSE);
+        else if (c==UP || c==DOWN || c=='\t') cycle(c==UP?-1:1);
+        else if (c=='\n' || c=='\r') activate(ui.form.focus);
+        else if (c=='f' || c=='F') activate(HW_REFRESH);
+        else if (c=='s' || c=='S') activate(HW_EXPORT);
+        else if (c=='l' || c=='L') activate(HW_LEFT);
+        else if (c=='r' || c=='R') activate(HW_RIGHT);
+        return;
+    }
+    if (ui.page==WELCOME && (c=='h' || c=='H')) { activate(HW_OPEN); return; }
     if (c == 27 || c == LEFT) { back(); return; }
     if (ui.overflow && c != 8 && c != 127) return;
     if (c == RIGHT) {
@@ -556,7 +627,7 @@ static void key(unsigned char c)
     char *value = field_value(id, &cap);
     if (c == '\n' || c == '\r') {
         if (id == USERNAME || id == PASSWORD || id == ADMIN) cycle(1);
-        else if (id == ENCRYPT || id == JOURNAL || id == SEPARATE || id >= DISK_ROW ||
+        else if (id == ENCRYPT || id == JOURNAL || id == SEPARATE || (ui.page == DISK && id >= DISK_ROW) ||
                  id == CONFIRM || id == ADMIN_CONFIRM)
             advance();
         else if (id == ERASE) {
@@ -643,7 +714,12 @@ int main(int argc, char **argv)
         int rc = lumen_wait_event(ui.fd, &ev, 250);
         if (rc < 0) break;
         if (ui.music != installer_music_state()) ui.dirty = 1;
-        if (!rc || music_event(&ev)) { render(); continue; }
+        if (ui.hardware && hardware_tick()) ui.dirty=1;
+        if (!rc || (!ui.hardware && music_event(&ev))) { render(); continue; }
+        if (ui.hardware && (ev.type==LUMEN_EV_MOUSE || (ev.type==LUMEN_EV_KEY && ev.key.pressed))) {
+            hardware_input(&ui.form,&ev,ui.left,ui.top);
+            ui.dirty=1;
+        }
         if (ev.type == LUMEN_EV_CLOSE_REQUEST) break;
         if (ev.type == LUMEN_EV_THEME) {
             glyph_theme_load();

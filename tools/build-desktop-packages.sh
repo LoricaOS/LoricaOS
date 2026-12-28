@@ -52,8 +52,6 @@ cd "$REPO"
 ids=$(python3 tools/desktop_packages.py list "${opts[@]}")
 sdk=$(cat GLYPH_VERSION)
 [[ $(cat "$glyph/VERSION") == "$sdk" ]] || { echo "Expected Glyph $sdk" >&2; exit 1; }
-cmp user/lib/glyph/lumen_proto.h "$glyph/lib/glyph/lumen_proto.h" ||
-    { echo 'Setup and Glyph protocol headers differ' >&2; exit 1; }
 for id in $ids; do
     [[ -f $sources/$id/Makefile && -f $sources/$id/tools/pack.sh && -s $sources/$id/VERSION ]] ||
         { echo "Required source missing: $sources/$id" >&2; exit 1; }
@@ -66,18 +64,45 @@ trap 'rm -rf "$tmp"' EXIT
 # The Stride preview pins sibling sources that predate the compact
 # greeter artwork. Replay the handoff in the disposable build only.
 # A sibling may already include its part of the handoff.
-stage_boot_component() {
+stage_desktop_component() {
     [[ -f $REPO/PRERELEASE && $sdk == 2.0.0 ]] || return 0
-    local patch="$REPO/docs/v2-boot-components.patch"
-    local paths=(--exclude="$1/tests/*" --exclude="$1/README.md" --include="$1/*")
-    if ! git -C "$tmp" apply --check --reverse "${paths[@]}" "$patch" 2>/dev/null; then
-        git -C "$tmp" apply "${paths[@]}" "$patch"
+    # TMPDIR may itself sit inside a checkout. Keep git apply relative to
+    # this disposable tree even if a parent has its own .git directory.
+    local -x GIT_CEILING_DIRECTORIES
+    GIT_CEILING_DIRECTORIES=$(cd "$tmp/.." && pwd -P)
+    local boot="$REPO/docs/v2-boot-components.patch"
+    local desktop="$REPO/docs/v2-desktop-polish.patch"
+    local paths=(--exclude="$1/tests/*" --exclude="$1/test/*" --exclude="$1/README.md" --include="$1/*")
+    # The handoffs can overlap. An updated sibling may already have
+    # one or all of them, so look for the newest applicable state first.
+    local workbench="$REPO/docs/v2-workbench.patch"
+    case "$1" in
+        glyph|lumen|lumen-editor|lumen-filemanager|lumen-settings|lumen-shell|lumen-terminal|lumen-tunes|lumen-video)
+            if git -C "$tmp" apply --check --reverse "${paths[@]}" "$workbench" 2>/dev/null; then
+                return 0
+            fi ;;
+        *) workbench= ;;
+    esac
+    if [[ $1 != lumen-editor && $1 != lumen-settings && $1 != lumen-shell ]] &&
+        ! git -C "$tmp" apply --check --reverse "${paths[@]}" "$desktop" 2>/dev/null; then
+        case "$1" in
+            glyph|lumen|bastion)
+                if ! git -C "$tmp" apply --check --reverse "${paths[@]}" "$boot" 2>/dev/null; then
+                    git -C "$tmp" apply "${paths[@]}" "$boot"
+                fi ;;
+        esac
+        git -C "$tmp" apply "${paths[@]}" "$desktop"
+    fi
+    if [[ -n $workbench ]]; then
+        git -C "$tmp" apply "${paths[@]}" "$workbench"
     fi
 }
 
 mkdir "$tmp/glyph" "$tmp/packages"
 cp -R "$glyph"/{lib,tools,Makefile,VERSION} "$tmp/glyph/"
-stage_boot_component glyph
+stage_desktop_component glyph
+cmp user/lib/glyph/lumen_proto.h "$tmp/glyph/lib/glyph/lumen_proto.h" ||
+    { echo 'Setup and Glyph protocol headers differ' >&2; exit 1; }
 "$make" -s -C "$tmp/glyph" clean
 "$make" -s -C "$tmp/glyph" artifact MUSL_CC="$cc" AR="$ar"
 echo "Glyph $sdk SDK: $(sha256sum "$tmp/glyph/dist/glyph-$sdk.tar.gz")"
@@ -90,7 +115,7 @@ for id in $ids; do
     for tree in assets pkg; do
         if [[ -d $sources/$id/$tree ]]; then cp -R "$sources/$id/$tree" "$dest/"; fi
     done
-    case "$id" in lumen|bastion) stage_boot_component "$id" ;; esac
+    case "$id" in lumen|bastion|lumen-editor|lumen-terminal|lumen-filemanager|lumen-settings|lumen-shell|lumen-tunes|lumen-video|lumen-sysmon) stage_desktop_component "$id" ;; esac
     cp -R "$tmp/glyph/dist/glyph-$sdk" "$dest/toolkit"
     flags=()
     if [[ $id == lumen-netman ]]; then

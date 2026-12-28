@@ -2,7 +2,8 @@
 #define LANTERN_INTERACTIVE_H
 
 /* One shared viewport and a small bidirectional sequenced control socket.
- * L_FRAME transfers ownership to the shell. L_ACK gives it back to WebKit. */
+ * L_FRAME and successful L_DOCUMENT replies transfer ownership to the
+ * shell. L_ACK gives the viewport back to WebKit. */
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -15,7 +16,13 @@
 #include <unistd.h>
 
 enum { L_MOVE = 1, L_BUTTON, L_SCROLL, L_KEY, L_GO, L_BACK, L_FORWARD,
-       L_RELOAD, L_ACK, L_CLOSE, L_FRAME, L_LOCATION, L_ERROR, L_RESIZE };
+       L_RELOAD, L_ACK, L_CLOSE, L_FRAME, L_LOCATION, L_ERROR, L_RESIZE,
+       L_SAVE_PAGE, L_DOCUMENT };
+/* L_SAVE_PAGE.x is the navigation seen by the user. L_DOCUMENT.value
+ * is a positive byte count or a negative error (no ACK on errors).
+ * The shell selects an extension from .x and owns the destination. */
+enum { DOC_BINARY, DOC_HTML, DOC_TEXT, DOC_PNG, DOC_JPEG, DOC_PDF, DOC_JSON };
+enum { DOC_MISSING = -1, DOC_TOO_LARGE = -2 };
 enum { L_SHIFT = 1, L_CTRL = 2, L_ALT = 4 };
 enum { L_CAN_BACK = 1, L_CAN_FORWARD = 2, L_LOADING = 4 };
 enum { L_WIDTH = 640, L_HEIGHT = 400, L_BYTES = L_WIDTH * L_HEIGHT * 4 };

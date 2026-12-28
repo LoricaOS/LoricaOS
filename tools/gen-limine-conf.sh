@@ -24,6 +24,18 @@
 set -eu
 
 mode="${1:?usage: gen-limine-conf.sh <live|test|installer-test|installed>}"
+if [ "$mode" = qwen4 ] && [ "${WITH_NVIDIA_FW:-0}" = 1 ]; then
+    : "${NVIDIA_FW_HASH:?missing NVIDIA firmware digest}"
+elif [ "${WITH_NVIDIA_FW:-0}" = 1 ]; then
+    if { [ "$mode" != live ] && [ "$mode" != transformer-nvidia ]; } || [ "${WITH_FW:-0}" != 1 ] ||
+       [ -z "${FW_HASH:-}" ] || [ -z "${NVIDIA_FW_HASH:-}" ]; then
+        echo 'NVIDIA firmware requires a desktop or transformer NVIDIA image and both firmware hashes' >&2
+        exit 2
+    fi
+elif [ "$mode" = transformer-nvidia ]; then
+    echo 'Missing NVIDIA firmware for GPU test' >&2
+    exit 2
+fi
 resolution=${2:-}
 if [ -n "$resolution" ]; then
     case "$mode:$resolution" in
@@ -68,6 +80,12 @@ case "$mode" in
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
         ;;
+    qwen4)
+        # The large weights live on the guest's ext2 disk alongside userland.
+        WITH_MODULES=0
+        TIMEOUT=0
+        LIVE_ARG=""
+        ;;
     server-installed)
         # Installed server: text console only, boots ext2 root from disk.
         WITH_MODULES=0
@@ -84,7 +102,7 @@ case "$mode" in
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
         ;;
-    test|installer-test|desktop-probe|session-probe|dltest|perfbench|selftest|infer|soak|ffsmoke|videoplay)
+    test|installer-test|desktop-probe|session-probe|dltest|perfbench|selftest|compute|transformer|transformer-nvidia|infer|soak|ffsmoke|videoplay)
         WITH_MODULES=1
         TIMEOUT=0
         LIVE_ARG=" aegis_live=1"
@@ -107,6 +125,12 @@ emit_entry() {  # $1 = title, $2 = cmdline
         # kernel reads it via arch_get_module3/ramdisk_get_fw_blob for the AX200.
         [ "${WITH_FW:-0}" = 1 ] && printf '    module_path: %s\n' \
             "$(hashed_path 'boot():/boot/iwlwifi.ucode' "${FW_HASH:-}")"
+        if [ "${WITH_NVIDIA_FW:-0}" = 1 ]; then
+            printf '    module_path: %s\n' "$(hashed_path 'boot():/boot/nvidia.fw' "$NVIDIA_FW_HASH")"
+        fi
+    elif [ "$mode" = qwen4 ] && [ "${WITH_NVIDIA_FW:-0}" = 1 ]; then
+        printf '    module_path: %s\n' "$(hashed_path 'boot():/boot/nvidia.fw' "$NVIDIA_FW_HASH")"
+        printf '    module_cmdline: aegis-nvidia\n'
     fi
     printf '    cmdline: %s\n\n' "$2"
 }
@@ -203,6 +227,15 @@ case "$mode" in
         ;;
     perfbench)
         emit_entry "LoricaOS (perfbench)" "boot=text quiet perfbench_ipc perfbench_fs$LIVE_ARG"
+        ;;
+    transformer|transformer-nvidia)
+        emit_entry "LoricaOS (transformer test)" "boot=text quiet storytest$LIVE_ARG"
+        ;;
+    qwen4)
+        emit_entry "LoricaOS (Qwen4)" "boot=text qwen4"
+        ;;
+    compute)
+        emit_entry "LoricaOS (CPU compute)" "boot=text quiet computetest$LIVE_ARG"
         ;;
     selftest)
         emit_entry "LoricaOS (selftest)" "boot=text quiet selftest$LIVE_ARG"

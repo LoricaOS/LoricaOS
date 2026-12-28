@@ -16,6 +16,33 @@ import time
 from qemu_guest import qemu
 
 
+def pointer(pixels):
+    # White runs with a black outline, relative to the hotspot. A drag
+    # changes the sprite halfway through a gesture. Check two more rows
+    # to reject icons and text. Use the central shaft near a snap edge.
+    shapes = (
+        ((1, 10, 10), (1, 9, 9), (1, 8, 8)),       # arrow
+        ((-3, 10, 12), (-2, 11, 11), (0, 3, 2)),  # hand
+        ((-3, -6, 5), (0, 0, 1), (-3, 6, 5)),     # text
+        ((-3, -4, 7), (-2, -5, 5), (-3, 4, 7)),     # resize N/S
+        ((-6, 0, 14), (-5, -1, 3), (-5, 1, 3)),   # resize E/W
+        ((-5, -5, 5), (0, 0, 1), (1, 5, 5)),      # diagonal
+        ((1, -5, 5), (0, 0, 1), (-5, 5, 5)),
+        ((-2, -4, 5), (0, -3, 1), (-2, 4, 5)),    # move
+        ((-6, 0, 5), (0, -3, 1), (0, 3, 1)),      # selection
+    )
+    for shape in shapes:
+        runs = [(dx, dy, bytes(3) + b"\xff"*(3*n) + bytes(3)) for dx, dy, n in shape]
+        dx, dy, needle = runs[0]
+        for match in re.finditer(needle, pixels):
+            if match.start() % 3:
+                continue
+            pos = match.start()//3 + 1 - dx - 1280*dy
+            if all(pixels.startswith(run, 3*(pos+x-1+1280*y)) for x,y,run in runs[1:]):
+                return pos % 1280, pos // 1280
+    return None
+
+
 class Desktop:
     def __init__(self, vm, captures):
         self.vm = vm
@@ -59,23 +86,28 @@ class Desktop:
 
     def move(self, x, y):
         # Relative PS/2 input is accelerated and coalesced by the desktop.
-        # Find the Glyph pointer by its black and white arrow, then correct
+        # Find the Glyph pointer by its black and white sprite, then correct
         # any drift before clicking. Do not mistake a missed click for a freeze.
-        for _ in range(10):
-            pixels = self.screen()
-            for match in re.finditer(b"\0\0\0" + b"\xff"*27 + b"\0\0\0", pixels):
-                pos = match.start()
-                if pos % 3 or pos < 10*1280*3:
-                    continue
-                if pixels[pos-1280*3:pos-1280*3+30] != bytes(3) + b"\xff"*24 + bytes(3):
-                    continue
-                cx, cy = pos//3 % 1280, pos//3//1280 - 10
+        previous = None
+        for _ in range(16):
+            location = pointer(self.screen())
+            if location:
+                cx, cy = location
                 dx, dy = x - cx, y - cy
                 if abs(dx) <= 2 and abs(dy) <= 2:
                     return
-                self.vm.command(f"mouse_move {round(dx/1.5)} {round(dy/1.5)}")
-                break
+                # A busy guest can show the same frame twice. Repeating
+                # a long relative move then leaves only a sliver of the
+                # sprite on screen, with no way to measure the overshoot.
+                if previous != location:
+                    divisor = max(1.5, abs(dx)/210, abs(dy)/210)
+                    self.vm.command(f"mouse_move {round(dx/divisor)} {round(dy/divisor)}")
+                    previous = location
+                else:
+                    previous = None
             time.sleep(.13)
+        if self.captures:
+            self.screen("pointer-failure")
         raise RuntimeError(f"Cannot position Glyph pointer at {x},{y}")
 
     def click(self, x, y):
@@ -141,16 +173,17 @@ class Desktop:
         self.move(x, y)
         self.vm.command("mouse_button 1")
         time.sleep(.15)
-        # The pointer detector needs 11 visible columns. Finish a right
-        # snap with one clamped motion and pull back after releasing.
-        self.move(min(edge, 1230), 202)
-        if edge > 1230:
-            self.vm.command("mouse_move 80 0")
+        # Both the move sprite and the resize cursor after release can
+        # be clipped by a snap edge. Only measure them away from it.
+        step = -80 if edge < 50 else 80 if edge > 1230 else 0
+        self.move(max(50, min(edge, 1230)), 202)
+        if step:
+            self.vm.command(f"mouse_move {step} 0")
             time.sleep(.2)
         self.vm.command("mouse_button 0")
         time.sleep(.65)
-        if edge > 1230:
-            self.vm.command("mouse_move -80 0")
+        if step:
+            self.vm.command(f"mouse_move {-step} 0")
             time.sleep(.25)
 
     def session(self):

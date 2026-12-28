@@ -31,6 +31,14 @@ consecutive resizes and updates WPE before dispatching input in the new
 coordinates. Each `L_FRAME` carries the dimensions and generation of its
 tightly packed BGRA pixels in the shared 8 MiB mapping.
 
+The shell can request the current document with `L_SAVE_PAGE`. The view checks
+the navigation number and asks WebKit for the main resource asynchronously.
+It only transfers a nonempty, successful HTTPS response within the 8 MiB
+limit. The shell receives the file type and byte count in `L_DOCUMENT`, takes
+ownership of the viewport bytes and returns `L_ACK` after writing them.
+A negative byte count indicates an unavailable or oversized response and
+does not transfer the viewport. The next paint refreshes the shared pixels.
+
 Until the shell returns `L_ACK`, even for a superseded frame, the view
 leaves the shared pixels untouched and keeps only the newest pending
 render. When WPE supplies no compatible shared-memory buffer, the view

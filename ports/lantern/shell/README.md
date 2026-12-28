@@ -20,6 +20,7 @@ sets `LANTERN_INTERACTIVE=1` and launches `/bin/lantern`, which starts
 | Leave the address unchanged | Escape or Tab |
 | Navigate history | Back and Forward buttons |
 | Reload | Refresh button or Ctrl+R |
+| Save the main document | Save button or Ctrl+S |
 | Interact with a page | Click, drag, turn the wheel or type into the focused control |
 | Resize | Drag the lower-right corner |
 | Maximize or restore | Double-click the title bar or click the maximize button |
@@ -30,6 +31,22 @@ The address bar adds `https://` to a bare hostname. The URL must fit in
 and arrow keys to this client. The shell maps US keyboard characters to
 WebKit key events and pairs each press with a release. This interface
 cannot represent held keys or independent modifier transitions.
+
+## Downloads and Projects
+
+**Save** copies the loaded HTTPS page's main response to a unique file in
+`~/Downloads`. WebKit reads its existing resource, so saving never repeats a
+form submission. HTML files can still refer to online images and style
+sheets. A page must finish loading before it can be saved. The transfer is
+limited to the 8 MiB shared viewport. Empty responses, failed loads and
+larger documents show a message. The desktop bell receives a completion
+only when the file has been written, synced and closed.
+
+When built with the Studio desktop protocol, Lantern reports the interactive
+window's HTTPS location to Projects. A saved page reopens in a new window.
+Only URLs of at most 255 bytes fit the desktop record. Longer URLs and other
+schemes clear the previous entry. Typing into the address field alone never
+changes it. The one-shot frame viewer has no project or download controls.
 
 ## Presentation
 

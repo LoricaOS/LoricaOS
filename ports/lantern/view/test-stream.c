@@ -108,6 +108,30 @@ int main(void)
     assert(lantern_recv(pair[1], &msg) == 1 && msg.type == L_FRAME);
     assert(msg.x == large.x && msg.y == large.y && msg.value == 3);
     assert(stream_ack(&stream) == 0);
+    /* Saving is a second producer on the same viewport. Never steal a
+     * frame, permit writes before ACK or report a partial response. */
+    const uint8_t document[] = {'A',0,255,'Z'};
+    assert(stream_document(&stream,pair[0],DOC_HTML,NULL,0) == 1);
+    assert(lantern_recv(pair[1],&msg) == 1 && msg.type == L_DOCUMENT);
+    assert(msg.value == DOC_MISSING && stream.state == WRITABLE);
+    assert(stream_document(&stream,pair[0],DOC_BINARY,document,L_CAPACITY+1) == 1);
+    assert(lantern_recv(pair[1],&msg) == 1 && msg.value == DOC_TOO_LARGE);
+    assert(!memcmp(shared,source,sizeof source));
+    stream_reset(&stream);
+    assert(!stream_copy(&stream,data,sizeof source,large.x*4));
+    assert(!stream_document(&stream,pair[0],DOC_PNG,document,sizeof document));
+    assert(stream_send(&stream,pair[0]) == 1);
+    assert(lantern_recv(pair[1],&msg) == 1 && msg.type == L_FRAME);
+    assert(!stream_document(&stream,pair[0],DOC_PNG,document,sizeof document));
+    assert(!memcmp(shared,source,sizeof source) && !stream_ack(&stream));
+    assert(stream_document(&stream,pair[0],DOC_PNG,document,sizeof document) == 1);
+    assert(lantern_recv(pair[1],&msg) == 1 && msg.type == L_DOCUMENT &&
+           msg.value == sizeof document && msg.x == DOC_PNG);
+    assert(stream_copy(&stream,data,sizeof source,large.x*4) < 0);
+    assert(!memcmp(shared,document,sizeof document));
+    assert(!stream_ack(&stream) && stream.first);
+    assert(!stream_copy(&stream,data,sizeof source,large.x*4));
+    assert(!memcmp(shared,source,sizeof source) && stream.state == QUEUED);
     close(pair[0]);
     close(pair[1]);
     puts("Lantern interactive frame ownership passed");

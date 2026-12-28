@@ -65,6 +65,10 @@ jobs:
           python3 -B tools/test-boot-timings.py
       - name: Glyph text bounds regression
         run: make -C user/lib/glyph test
+      - name: CPU matrix kernels and thread pool
+        run: sh tools/compute/test.sh
+      - name: Transformer session and KV cache
+        run: sh tools/transformer/test.sh
       - name: Setup, login changes and filesystem checks
         run: |
           python3 user/tests/auth-migration/run.py

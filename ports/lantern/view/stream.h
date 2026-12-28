@@ -53,6 +53,23 @@ static inline int stream_send(struct frame_stream *s, int fd)
     return rc;
 }
 
+/* Reuse the viewport only when all previous pixels are acknowledged.
+ * Force a fresh paint after the save even on a visually static page. */
+static inline int stream_document(struct frame_stream *s, int fd, int kind,
+                                  const uint8_t *bytes, size_t size)
+{
+    int n = size > L_CAPACITY ? DOC_TOO_LARGE :
+            !bytes || !size ? DOC_MISSING : (int)size;
+    if (n > 0) {
+        if (s->state != WRITABLE) return 0;
+        memcpy(s->pixels,bytes,size);
+        s->first = 1;
+    }
+    int rc = lantern_send(fd,&(lantern_msg){.type=L_DOCUMENT,.x=kind,.value=n});
+    if (rc == 1 && n > 0) s->state = IN_SHELL;
+    return rc;
+}
+
 static inline int stream_ack(struct frame_stream *s)
 {
     if (s->state != IN_SHELL) return -1;

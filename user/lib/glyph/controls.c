@@ -3,7 +3,6 @@
 #include "layout.h"
 #include "lumen_proto.h"
 #include <math.h>
-#include <string.h>
 
 /* Interpolate both the foreground contribution and backdrop coverage. */
 static uint32_t mix(uint32_t a, uint32_t b, unsigned t)
@@ -56,7 +55,8 @@ void glyph_ui_begin_glass(glyph_ui_t *u, surface_t *s, int width)
 
 int glyph_px(const glyph_ui_t *u, int n)
 {
-    return (n * u->surface->w + u->width / 2) / u->width;
+    int half = u->width / 2;
+    return ((int64_t)n * u->surface->w + (n < 0 ? -half : half)) / u->width;
 }
 
 glyph_rect_t glyph_pixels(const glyph_ui_t *u, glyph_rect_t r)
@@ -81,14 +81,16 @@ static void label(glyph_ui_t *u, glyph_rect_t r, int size, enum glyph_align alig
     if (!text || !*text) return;
     r = glyph_pixels(u, r);
     surface_t s = *u->surface;
-    if (r.x < 0 || r.y < 0 || r.x >= s.w || r.y >= s.h) return;
-    if (r.w > s.w - r.x) r.w = s.w - r.x;
-    if (r.h > s.h - r.y) r.h = s.h - r.y;
-    if (r.w <= 0 || r.h <= 0) return;
-    /* Clip actual ink too: advances don't account for italic overhang. */
-    s.buf += r.y * s.pitch + r.x;
-    s.w = r.w;
-    s.h = r.h;
+    if (r.w <= 0 || r.h <= 0 || r.x >= s.w || r.y >= s.h ||
+        r.x <= -r.w || r.y <= -r.h) return;
+    /* Fit and align in the original row, even when scrolling clips it.
+     * Restrict the drawing surface to the visible part of that row. */
+    int left = r.x > 0 ? r.x : 0, top = r.y > 0 ? r.y : 0;
+    s.buf += top * s.pitch + left;
+    if (s.w > r.x + r.w) s.w = r.x + r.w;
+    if (s.h > r.y + r.h) s.h = r.y + r.h;
+    s.w -= left;
+    s.h -= top;
     int px = glyph_px(u, size);
     char fitted[256];
     int w = glyph_label_width(text, px);
@@ -98,7 +100,8 @@ static void label(glyph_ui_t *u, glyph_rect_t r, int size, enum glyph_align alig
     }
     int x = align == GLYPH_RIGHT ? r.w - w : align == GLYPH_CENTER ? (r.w - w) / 2 : 0;
     int h = g_font_ui ? font_height(g_font_ui, px) : FONT_H;
-    int y = (r.h - h) / 2;
+    x += r.x - left;
+    int y = (r.h - h) / 2 + r.y - top;
     if (!g_font_ui) draw_text_ui(&s, x, y, text, ink);
     else if (emphasis) font_draw_emphasis(&s, g_font_ui, px, x, y, text, ink);
     else font_draw_text(&s, g_font_ui, px, x, y, text, ink);
@@ -307,8 +310,13 @@ void glyph_ui_symbol(glyph_ui_t *u, glyph_rect_t r, enum glyph_symbol symbol, ui
 
 glyph_widget_state_t glyph_ui_add(glyph_ui_t *u, int id, glyph_rect_t r, int flags)
 {
-    if (!id || (flags & GLYPH_DISABLED) || u->count == GLYPH_MAX_CONTROLS)
+    if (!id || (flags & GLYPH_DISABLED) || r.w <= 0 || r.h <= 0 ||
+        u->count == GLYPH_MAX_CONTROLS) {
+        if (id == u->focus) u->focus = 0;
+        if (id == u->pressed) u->pressed = 0;
+        if (id == u->hover) u->hover = 0;
         return GLYPH_WS_DISABLED;
+    }
     u->order[u->count].id = id;
     u->order[u->count++].pixels = glyph_pixels(u, r);
     if (u->hover == id) return u->pressed == id ? GLYPH_WS_PRESSED : GLYPH_WS_HOVER;
@@ -352,10 +360,17 @@ static void focus(glyph_ui_t *u, glyph_rect_t r, int radius)
     glyph_ui_outline(u, glyph_inset(r, -3), radius + 3, FOCUS_RING_W, u->colors.accent);
 }
 
+/* Keep disabled captions readable over a dark wallpaper through light glass. */
+static uint32_t disabled_ink(glyph_colors_t p)
+{
+    return glyph_theme_light() ? mix(p.faint,p.ink,48) : p.faint;
+}
+
 void glyph_ui_button(glyph_ui_t *u, int id, glyph_rect_t r, enum glyph_role role,
                      int flags, const char *label, int size, enum glyph_symbol symbol)
 {
     glyph_widget_state_t state = glyph_ui_add(u, id, r, flags);
+    if (r.w <= 0 || r.h <= 0) return;
     glyph_colors_t p = u->colors;
     int selected = flags & GLYPH_SELECTED;
     int radius = role == GLYPH_SEGMENT || r.h < 36 ? 8 : 11;
@@ -373,9 +388,12 @@ void glyph_ui_button(glyph_ui_t *u, int id, glyph_rect_t r, enum glyph_role role
     int pressed = state == GLYPH_WS_PRESSED;
     int hovered = state == GLYPH_WS_HOVER;
     int disabled = state == GLYPH_WS_DISABLED;
-    if (disabled) { bg = p.recessed; fg = p.faint; }
-    else if (pressed) bg = mix(bg, fg, 22);
-    else if (hovered) bg = mix(bg, fg, 12);
+    if (disabled) { bg = p.recessed; fg = disabled_ink(p); }
+    else if (pressed || hovered) {
+        /* Preserve the contrast of accent text on translucent selection fills. */
+        int amount = role == GLYPH_TINTED ? (pressed ? 14 : 7) : (pressed ? 22 : 12);
+        bg = mix(bg, fg, amount);
+    }
     /* No displaced geometry on hover or press. A shallow contact shadow,
      * fine lip and separate keyboard ring distinguish depth from focus. */
     int raised = !disabled && role != GLYPH_SUBTLE && (role != GLYPH_SEGMENT || selected);
@@ -386,26 +404,45 @@ void glyph_ui_button(glyph_ui_t *u, int id, glyph_rect_t r, enum glyph_role role
     }
     glyph_ui_box(u, r, radius, bg);
     if (raised || hovered || pressed) {
-        uint32_t rim = mix(bg,p.ink,hovered ? 52 : 24);
-        if (role == GLYPH_SEGMENT && selected) rim = mix(bg,p.accent,166);
+        uint32_t rim = mix(bg,p.ink,24);
+        if (role == GLYPH_SEGMENT && selected) rim = p.accent;
+        else if (hovered || pressed) {
+            uint32_t edge = role == GLYPH_PRIMARY || role == GLYPH_DANGER ? fg : p.accent;
+            rim = mix(bg,edge,pressed ? 140 : 92);
+        }
         glyph_ui_outline(u,r,radius,1,rim);
         if (raised && !pressed && r.w > 2*radius)
             glyph_ui_box(u,(glyph_rect_t){r.x+radius,r.y,r.w-2*radius,1},0,
                          mix(rim,0xffffff,glyph_theme_light() ? 20 : 25));
     }
-    if (u->focus == id && !disabled) focus(u, r, radius);
-    if (symbol != GLYPH_NONE) {
-        int icon = label && *label ? 18 : 22;
-        int x = r.x + (r.w - icon) / 2;
-        if (label && *label) {
-            x -= (glyph_ui_width(u, size, label) + SP_2) / 2;
-            if (x < r.x + SP_1) x = r.x + SP_1;
-            r.x += icon + SP_2;
-            r.w -= icon + SP_2;
-        }
-        glyph_ui_symbol(u, (glyph_rect_t){x,r.y,icon,r.h}, symbol, fg);
+    if (u->focus == id && !disabled) {
+        /* Segments can touch, and compact toolbar actions have 2px gaps. */
+        if (role == GLYPH_SEGMENT)
+            glyph_ui_outline(u,r,radius,FOCUS_RING_W,p.accent);
+        else if (r.h <= 36) {
+            if (role == GLYPH_PRIMARY)
+                glyph_ui_outline(u,r,radius,1,p.on_accent);
+            glyph_ui_outline(u,glyph_inset(r,-2),radius+2,FOCUS_RING_W,p.accent);
+        } else focus(u, r, radius);
     }
-    glyph_rect_t content = glyph_inset4(r,0,4,0,4);
+    glyph_rect_t content = glyph_inset4(r,0,SP_1,0,SP_1);
+    if (symbol != GLYPH_NONE) {
+        int width = label && *label ? glyph_ui_width(u,size,label) : 0;
+        /* Preserve the whole action name before spending space on an icon. */
+        if (!width) {
+            if (content.w > 22) {
+                content.x += (content.w - 22) / 2;
+                content.w = 22;
+            }
+            glyph_ui_symbol(u,content,symbol,fg);
+            return;
+        }
+        if (width + 18 + SP_2 <= content.w) {
+            int x = content.x + (content.w - width - 18 - SP_2) / 2;
+            glyph_ui_symbol(u,(glyph_rect_t){x,r.y,18,r.h},symbol,fg);
+            glyph_cut_left(&content,18,SP_2);
+        }
+    }
     if (selected || role == GLYPH_PRIMARY || role == GLYPH_DANGER)
         glyph_ui_heading(u,content,size,GLYPH_CENTER,label,fg);
     else glyph_ui_text(u,content,size,GLYPH_CENTER,label,fg);
@@ -419,31 +456,31 @@ void glyph_ui_field(glyph_ui_t *u, int id, glyph_rect_t r, int flags,
     int active = u->focus == id && !disabled;
     uint32_t edge = flags & GLYPH_INVALID ? p.error : active ? p.accent :
                     !disabled && u->hover == id ? p.muted : p.line;
-    if (disabled) p.ink = p.muted = p.faint;
-    glyph_ui_box(u, r, R_MD, glyph_theme_light() ? p.raised : p.recessed);
+    if (disabled) p.ink = p.muted = disabled_ink(p);
+    glyph_ui_box(u, r, R_MD, glyph_theme_light() && !disabled ? p.raised : p.recessed);
     glyph_ui_outline(u, r, R_MD, active || (flags & GLYPH_INVALID) ? 2 : 1, edge);
+    /* Preserve the error outline when keyboard focus moves onto the field. */
+    if (active && (flags & GLYPH_INVALID)) focus(u,r,R_MD);
     r = glyph_inset4(r, 0, SP_3, 0, SP_3);
-    if (icon) glyph_ui_symbol(u, glyph_cut_left(&r, 19, SP_2), icon, active ? edge : p.muted);
+    if (icon && r.w >= 19 + SP_2 + 2*FONT_W)
+        glyph_ui_symbol(u, glyph_cut_left(&r, 19, SP_2), icon, active ? edge : p.muted);
     if (r.w < 5 || r.h < 1) return;
     int caret = r.x;
     if (!*value) {
         glyph_ui_text(u, glyph_inset4(r,0,0,0,4), GLYPH_BODY, GLYPH_LEFT, hint, p.muted);
     } else if (flags & GLYPH_SECRET) {
-        int n = (int)strlen(value);
-        if (n > (r.w - 4) / 10) n = (r.w - 4) / 10;
-        for (int i = 0; i < n; ++i, caret += 10)
+        while (*value && caret + 10 <= r.x + r.w - 4 && r.h >= 6) {
+            value = font_cluster_end(value);
             glyph_ui_box(u, (glyph_rect_t){caret+2,r.y+r.h/2-3,6,6}, 3, p.ink);
-    } else {
-        /* A long path scrolls to its tail. Measure once, subtracting each
-         * skipped advance in physical pixels before rounding the suffix. */
-        int size = glyph_px(u,GLYPH_BODY);
-        int width = glyph_label_width(value,size);
-        while (*value && logical_width(u,width) > r.w - 4) {
-            unsigned c = font_next(&value);
-            width -= g_font_ui ? font_advance(g_font_ui,size,c) : FONT_W;
+            caret += 10;
         }
+    } else {
+        /* Keep the caret on the same rounded boundary as the visible run. */
+        int size = glyph_px(u,GLYPH_BODY);
+        int limit = (int)((int64_t)(r.w - 4) * u->surface->w / u->width);
+        value = font_fit(g_font_ui, size, value, limit, SIZE_MAX, 1, 0);
         glyph_ui_text(u, r, GLYPH_BODY, GLYPH_LEFT, value, p.ink);
-        caret += logical_width(u,width);
+        caret += logical_width(u, glyph_label_width(value, size));
     }
     if (active) {
         int h = r.h > 24 ? 19 : r.h - 4;

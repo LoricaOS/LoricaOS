@@ -643,7 +643,7 @@ find_in_path(const char *name, char *out, int outcap)
 }
 
 const char *const sh_builtins[] = {
-        "cd","exit","export","unset","set","read","shift",
+        "cd","exit","export","unset","set","read","shift","printf",
         "return","break","continue",":","true","false",".","source","exec","env",
         "command","umask","type","caps","sandbox","grant","admin","deadmin","help",0 };
 
@@ -685,6 +685,87 @@ large:
     return -1;
 }
 
+/* Decode one byte without building a second string. Octal escapes can
+ * emit NUL. In %b, \0 introduces up to three further octal digits. */
+static int
+printf_byte(const char **text, int in_arg)
+{
+    static const char codes[] = "abefnrtv\\";
+    static const char bytes[] = "\a\b\033\f\n\r\t\v\\";
+    const char *p = *text;
+    int c = (unsigned char)*p++;
+    if (c=='\\' && *p) {
+        const char *key = strchr(codes,*p);
+        if (key) { c = bytes[key-codes]; p++; }
+        else if (*p>='0' && *p<='7') {
+            if (in_arg && *p=='0') p++;
+            c = 0;
+            for (int i=0; i<3 && *p>='0' && *p<='7'; i++)
+                c = 8*c + (*p++-'0');
+            c &= 255;
+        } else if (in_arg && *p=='c') return -1; /* Stop all output. */
+        /* Unknown escapes keep the backslash and leave the next byte. */
+    }
+    *text = p;
+    return c;
+}
+
+/* The format is shell data. Only fixed, typed conversions reach libc. */
+static int
+printf_builtin(char **argv, int argc)
+{
+    int next = 1, start, status = 0;
+    if (next<argc && !strcmp(argv[next],"--")) next++;
+    if (next==argc) {
+        fputs("usage: printf FORMAT [ARG ...]\n",stderr);
+        return 2;
+    }
+    const char *format = argv[next++];
+    do {
+        start = next;
+        const char *p = format;
+        while (*p) {
+            if (*p!='%') { putchar(printf_byte(&p,0)); continue; }
+            char spec = *++p;
+            if (spec!='s' && spec!='b' && spec!='d' && spec!='%') {
+                fputs("printf: expected %s, %d, %b or %%\n",stderr);
+                status = 2;
+                goto finish;
+            }
+            p++;
+            if (spec=='%') { putchar('%'); continue; }
+            const char *arg = next<argc ? argv[next++] : "";
+            if (spec=='s') fputs(arg,stdout);
+            else if (spec=='b') {
+                while (*arg) {
+                    int c = printf_byte(&arg,1);
+                    if (c<0) goto finish;
+                    putchar(c);
+                }
+            } else {
+                char *end;
+                errno = 0;
+                long n = strtol(*arg ? arg : "0",&end,0);
+                if (errno==ERANGE || *end) {
+                    fprintf(stderr,"printf: invalid integer: %s\n",arg);
+                    status = 1;
+                    goto finish;
+                }
+                printf("%ld",n);
+            }
+        }
+    } while (next<argc && next!=start);
+finish:
+    /* No implicit newline. Flush now, before a redirect is restored or
+     * the interactive prompt is redrawn. */
+    if (fflush(stdout)==EOF || ferror(stdout)) {
+        clearerr(stdout);
+        fputs("printf: write failed\n",stderr);
+        return 1;
+    }
+    return status;
+}
+
 /* Returns 1 if handled as a shell-process builtin. */
 static int
 shell_builtin(char **argv, int argc)
@@ -692,6 +773,7 @@ shell_builtin(char **argv, int argc)
     const char *c = argv[0];
     if (!c) return 0;
 
+    if (!strcmp(c,"printf")) { g_last_exit=printf_builtin(argv,argc); return 1; }
     if (!strcmp(c,"command")) {
         if (argc>=3 && (!strcmp(argv[1],"-v")||!strcmp(argv[1],"-V"))) {
             const char *nm=argv[2]; char rp[512];
@@ -839,6 +921,7 @@ shell_builtin(char **argv, int argc)
     if (!strcmp(c,"help")) {
         puts("stsh: POSIX-ish shell (if/for/while/case, functions, globbing)");
         puts("cd [directory] goes home by default. cd - swaps directories.");
+        puts("printf FORMAT [ARG ...] supports %s, %d, %b, %% and escapes like \\n and \\033.");
         puts("Tab completes names. Ctrl-R searches history. Ctrl-G cancels search.");
         puts("Ctrl-A/E move to start/end. Alt-B/F move by word. Ctrl-W erases a word.");
         puts("admin command [args...]: authenticate one allowlisted /bin command");

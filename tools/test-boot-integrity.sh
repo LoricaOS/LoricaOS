@@ -47,6 +47,38 @@ for mode in live dev installed server server-installed; do
     fi
 done
 unset SOAK_SECONDS
+# Supplying a fourth module changes only that line in each live entry.
+WITH_FW=1 FW_HASH="$rh" tools/gen-limine-conf.sh live > "$TMP/wifi.conf"
+WITH_FW=1 FW_HASH="$rh" WITH_NVIDIA_FW=1 NVIDIA_FW_HASH="$kh" \
+    tools/gen-limine-conf.sh live > "$TMP/nvidia.conf"
+awk -v wifi="boot():/boot/iwlwifi.ucode#$rh" -v nv="boot():/boot/nvidia.fw#$kh" '
+    $1 == "module_path:" {
+        ++slot
+        if ((slot == 3 && $2 != wifi) || (slot == 4 && $2 != nv)) exit 1
+    }
+    $1 == "cmdline:" { if (slot != 4) exit 1; slot = 0; entries++ }
+    END { if (entries != 4) exit 1 }
+' "$TMP/nvidia.conf"
+grep -v '/nvidia\.fw#' "$TMP/nvidia.conf" | cmp - "$TMP/wifi.conf"
+# Only the explicit GPU test carries the firmware, in the same slot as live.
+WITH_FW=1 FW_HASH="$rh" tools/gen-limine-conf.sh transformer > "$TMP/story.conf"
+WITH_FW=1 FW_HASH="$rh" WITH_NVIDIA_FW=1 NVIDIA_FW_HASH="$kh" \
+    tools/gen-limine-conf.sh transformer-nvidia > "$TMP/story-gpu.conf"
+sed '1s/transformer-nvidia/transformer/; /nvidia\.fw#/d' "$TMP/story-gpu.conf" | cmp - "$TMP/story.conf"
+awk -v nv="boot():/boot/nvidia.fw#$kh" '
+    $1 == "module_path:" { ++slot; if (slot == 4 && $2 != nv) exit 1 }
+    END { if (slot != 4) exit 1 }
+' "$TMP/story-gpu.conf"
+grep -q '^    cmdline: boot=text quiet storytest aegis_live=1$' "$TMP/story-gpu.conf"
+if tools/gen-limine-conf.sh transformer-nvidia >/dev/null 2>&1; then exit 1; fi
+if WITH_FW=1 FW_HASH="$rh" WITH_NVIDIA_FW=1 NVIDIA_FW_HASH="$kh" \
+    tools/gen-limine-conf.sh transformer >/dev/null 2>&1; then exit 1; fi
+if WITH_FW=0 WITH_NVIDIA_FW=1 NVIDIA_FW_HASH="$kh" \
+    tools/gen-limine-conf.sh live >/dev/null 2>&1; then exit 1; fi
+if WITH_FW=1 FW_HASH="$rh" WITH_NVIDIA_FW=1 NVIDIA_FW_HASH= \
+    tools/gen-limine-conf.sh live >/dev/null 2>&1; then exit 1; fi
+if WITH_FW=1 FW_HASH="$rh" WITH_NVIDIA_FW=1 NVIDIA_FW_HASH="$kh" \
+    tools/gen-limine-conf.sh installed >/dev/null 2>&1; then exit 1; fi
 awk -v RS='' '
     index($0, "/LoricaOS (previous kernel)") == 1 && index($0, "path: boot():/boot/aegis.old") && /cmdline: boot=text$/ { previous = 1 }
     /^\/LoricaOS Recovery / && index($0, "path: boot():/boot/aegis.old") && index($0, "module_path: boot():/boot/recovery.img") && /cmdline: recovery$/ { recovery = 1 }

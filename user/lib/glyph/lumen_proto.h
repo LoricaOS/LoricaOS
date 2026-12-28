@@ -70,14 +70,43 @@ typedef struct {
 /* Optional v2 requests, leaving existing v1 payload sizes unchanged.
  * Only the focused window may copy or request a paste. The compositor
  * stores data, not commands, for the lifetime of the graphical session. */
+/* Additive Studio messages. Paths describe already-open documents or
+ * directories, never executables, shell arguments or command lines. */
+#define LUMEN_OP_WORK       19u
+#define LUMEN_OP_ACTIVITY   20u
+#define LUMEN_EV_ACTIVITY   0x1fu
+#define LUMEN_OP_REVEAL     21u
+#define LUMEN_EV_MEDIA_KEY  0x20u
+enum { LUMEN_WORK_FILES = 1, LUMEN_WORK_EDITOR, LUMEN_WORK_TERM, LUMEN_WORK_WEB };
+enum { LUMEN_TRANSFER = 1, LUMEN_FINISHED, LUMEN_STOPPED, LUMEN_SHOT, LUMEN_DOWNLOAD };
+typedef struct {
+    uint32_t window_id, kind, count, active;
+    char paths[8][256];
+} lumen_work_t;
+typedef struct {
+    uint32_t window_id, kind, items;
+    uint32_t id; /* assigned by Lumen and used to reveal this item */
+    uint64_t bytes;
+    char path[256];
+} lumen_activity_t;
+
 #define LUMEN_OP_COPY 14u
 #define LUMEN_OP_PASTE 15u
 #define LUMEN_OP_MODIFIED 16u
 #define LUMEN_OP_MEDIA_VOLUME 17u /* top panel → session, uint32_t percent */
+/* A playing client opts into a payload-free screenshot sound. No audio
+ * data, file paths or window state travel over the display connection. */
+#define LUMEN_OP_MEDIA_MIX 18u /* uint32_t: 1 writing PCM, 2 media keys only, 0 stopped */
+#define LUMEN_EV_SHUTTER 0x1Eu
 #define LUMEN_EV_PASTE 0x1Bu
 #define LUMEN_CLIP_TEXT 0u
 #define LUMEN_CLIP_FILE 1u
 #define LUMEN_CLIP_CUT  2u
+/* Absolute folder followed by basenames, delimited by LF. */
+#define LUMEN_CLIP_BATCH_COPY 3u
+#define LUMEN_CLIP_BATCH_CUT  4u
+#define LUMEN_MOD_CTRL 1u
+#define LUMEN_MOD_SHIFT 2u
 typedef struct {
     uint32_t window_id, kind;
     char data[1024];
@@ -99,6 +128,7 @@ static inline int lumen_terminal_line(const char *text)
  * or move). */
 #define LUMEN_DND_MOVE 1u
 #define LUMEN_DND_COPY 2u
+#define LUMEN_DND_EXTRACT 3u /* archive path, LF, member → Files */
 
 /* CREATE_WINDOW flags */
 #define LUMEN_WIN_FLAG_FULLSCREEN 0x0001u  /* chromeless, framebuffer-sized,
@@ -226,6 +256,11 @@ typedef struct {
  * compositor may not free promptly, and both ends end up stuck mid-frame —
  * that was the top-bar freeze. At 6x12 the worst case is 2504 bytes; the
  * richest menu actually shipped is 4 columns of 5 items. */
+/* A focused app may opt a menu command into the desktop's ESC+control
+ * shortcuts. Ctrl+Shift and Ctrl+Alt share this input encoding. Use
+ * uppercase ASCII letters. System shortcuts take priority. */
+#define LUMEN_CTRL_SHIFT(letter) (0x4c530000u | ((letter) & 31u))
+
 #define LUMEN_MENU_MAX_COLS   6   /* titles: File, Edit, View, … */
 #define LUMEN_MENU_MAX_ITEMS  12  /* items per title */
 #define LUMEN_MENU_LABEL_LEN  28
@@ -326,7 +361,7 @@ typedef struct {
     uint8_t  buttons;    /* bitmask: bit0=left, bit1=right, bit2=middle */
     uint8_t  evtype;     /* LUMEN_MOUSE_* */
     int8_t   scroll;     /* wheel delta (+up/−down), only for WHEEL evtype */
-    uint8_t  _pad;
+    uint8_t  modifiers;   /* LUMEN_MOD_*, reserved zero on older servers */
 } lumen_mouse_event_t;
 
 typedef struct {
