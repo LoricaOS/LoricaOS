@@ -425,17 +425,19 @@ static int resize(void)
     return 0;
 }
 
-/* A static page need never repaint. Ask its main thread for a cheap
- * asynchronous reply in an isolated world, independently of the view
- * heartbeat. Never queue a backlog of probes behind a busy script. */
+/* A static page need never repaint. An unhandled user message still
+ * gets a reply from the page thread. This avoids evaluating scripts and
+ * constructing JavaScriptCore values in the view on every probe. */
 static void probe_done(GObject *object, GAsyncResult *result, gpointer id)
 {
     GError *cause = NULL;
-    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+    WebKitUserMessage *reply = webkit_web_view_send_message_to_page_finish(
         WEBKIT_WEB_VIEW(object), result, &cause);
-    g_clear_object(&value);
+    if (page && GPOINTER_TO_UINT(id) == navigation &&
+        (reply || g_error_matches(cause, WEBKIT_USER_MESSAGE_ERROR, WEBKIT_USER_MESSAGE_UNHANDLED_MESSAGE)))
+        probe_started = 0;
+    g_clear_object(&reply);
     g_clear_error(&cause);
-    if (page && GPOINTER_TO_UINT(id) == navigation) probe_started = 0;
 }
 
 static int watchdog(void)
@@ -455,8 +457,9 @@ static int watchdog(void)
     } else if (!probe_started && now >= next_probe) {
         probe_started = now;
         next_probe = now + 5 * G_USEC_PER_SEC;
-        webkit_web_view_evaluate_javascript(page, "0", 1, "LanternWatchdog", NULL,
-                                             NULL, probe_done, GUINT_TO_POINTER(navigation));
+        WebKitUserMessage *ping = webkit_user_message_new("LanternWatchdog", NULL);
+        webkit_web_view_send_message_to_page(page, ping, NULL, probe_done,
+                                             GUINT_TO_POINTER(navigation));
     }
     return 0;
 }

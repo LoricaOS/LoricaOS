@@ -111,7 +111,7 @@ collection so an older view can still provide comparison data.
 The broker reads guest MemFree before spawning, once per guest second,
 and through 12 seconds after each launcher exit. The runner derives live
 process counts and browser PIDs from Aegis spawn, exec and exit records.
-It also tracks the launcher's lock keeper and excludes thread forks.
+Thread forks are excluded.
 Missing samples, crashes, timeouts or leftover processes, locks or profiles
 fail the test. After a site change the runner waits four more guest samples
 and requires exactly one web process. Compare `web_before`, `web_settled`
@@ -144,8 +144,10 @@ of the view heartbeat for 45 seconds. The view checks for an unanswered
 web thread probe or fallback snapshot after 30 seconds. Static content
 does not have to repaint. Reload retries a failed page. If the view died,
 Reload starts a fresh window at the last address. The launcher waits up
-to ten seconds for the view after the interactive shell closes. A separate
-child cleans up when the launcher closes its socket or dies. Neither
+to ten seconds for the view after the interactive shell closes. The launcher
+owns the lock and cleans up on normal exit. If it dies while the interactive
+shell is connected, the shell can release that run's lock on supervisor EOF.
+A populated profile may survive abrupt termination. Neither
 Lantern nor the test broker forces a hung process to exit. A permanent
 stall can outlive the window.
 

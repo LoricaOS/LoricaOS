@@ -315,15 +315,13 @@ int main(int argc, char **argv)
     if (use_site)
         webkit_web_context_register_uri_scheme(webkit_web_context_get_default(),
                                                "lantern", serve_site, NULL, NULL);
-    /* Own the interactive process pool so cached content helpers can
-     * shut down when the last view goes away. The fixture scheme lives
-     * on the default context and stays isolated from normal navigation. */
-    WebKitWebContext *context = interactive ? webkit_web_context_new() :
-        g_object_ref(webkit_web_context_get_default());
-    /* Configure the pool before creating its first page or helper. Keep
-     * process swaps, but don't retain idle site processes for reuse. */
+    /* In WPE 2.54 the cache model is global, but process cache capacity
+     * is fixed when the pool is constructed. Set it via the default context
+     * BEFORE creating the interactive pool. Keep cross-site swaps enabled. */
+    WebKitWebContext *defaults = webkit_web_context_get_default();
     if (interactive)
-        webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+        webkit_web_context_set_cache_model(defaults, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+    WebKitWebContext *context = interactive ? webkit_web_context_new() : g_object_ref(defaults);
 #ifdef LANTERN_FAULT_TEST
     webkit_web_context_set_web_process_extensions_directory(context, "/lib/lantern/qa");
 #endif

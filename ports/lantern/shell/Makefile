@@ -23,7 +23,8 @@ test:
 	  -fno-omit-frame-pointer frame_test.c read_frame.c ../view/frame.c -o "$$dir/frame-test"; \
 	"$$dir/frame-test" "$$dir"; \
 	$(HOST_CC) -std=gnu11 -O1 -g $(WARN) -fsanitize=address,undefined \
-	  -fno-omit-frame-pointer -I$(GLYPH) browser_test.c browser.c $(GLYPH)/controls.c \
+	  -fno-omit-frame-pointer -DLANTERN_RUNTIME="\"$$dir\"" \
+	  -I$(GLYPH) browser_test.c browser.c $(GLYPH)/controls.c \
 	  $(GLYPH)/layout.c $(GLYPH)/draw.c $(GLYPH)/font.c $(GLYPH)/theme.c \
 	  -lm -o "$$dir/browser-test"; \
 	"$$dir/browser-test" "$$dir/pixels" "$(OS)/assets/LoricaSans-Regular.ttf"

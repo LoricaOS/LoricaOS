@@ -3,6 +3,7 @@
  * again as soon as it sees an ACK and may immediately reuse the storage. */
 #define _GNU_SOURCE
 #include "browser.h"
+#include "launch.h"
 #include "../interactive.h"
 #include <assert.h>
 #include <font.h>
@@ -191,6 +192,33 @@ static void close_under_pressure(int fd, const char *font, int drain)
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
     assert(WEXITSTATUS(status) == (drain ? 0 : 1));
+    close(desktop);
+    close(view);
+}
+
+static void launcher_exit(int fd, const char *font, int replaced)
+{
+    int control[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+    assert(!mkdir(LOCK_PATH, 0700));
+    char owner[] = SLOT_PREFIX "XXXXXX";
+    int marker = mkstemp(owner);
+    assert(marker >= 0 && !close(marker));
+    descriptor("LANTERN_SUPERVISOR", control[1]);
+    assert(!setenv("LANTERN_SLOT", owner, 1));
+    size_t padding;
+    pid_t child = start_browser(fd, font, &padding, 1);
+    unsetenv("LANTERN_SUPERVISOR");
+    unsetenv("LANTERN_SLOT");
+    close(control[1]);
+    painted();
+    if (replaced) assert(!unlink(owner));
+    assert(!shutdown(control[0], SHUT_WR));
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    if (replaced) assert(!rmdir(LOCK_PATH)); /* New owner still holds the slot. */
+    else assert(access(LOCK_PATH, F_OK) < 0 && errno == ENOENT);
+    close(control[0]);
     close(desktop);
     close(view);
 }
@@ -415,6 +443,8 @@ int main(int argc, char **argv)
     assert(fd >= 0 && !ftruncate(fd, L_CAPACITY));
     close_under_pressure(fd, argv[2], 1);
     close_under_pressure(fd, argv[2], 0);
+    launcher_exit(fd, argv[2], 0);
+    launcher_exit(fd, argv[2], 1);
     view_exit(fd, argv[2], 0);
     view_exit(fd, argv[2], 1);
     uint32_t *shared = mmap(NULL, L_CAPACITY, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);

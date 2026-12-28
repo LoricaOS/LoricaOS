@@ -78,7 +78,9 @@ with tempfile.TemporaryDirectory() as directory:
     lock.mkdir()
     stale = root / "lantern.frame"
     stale.write_text("in use")
-    assert run("view").returncode == 1 and stale.read_text() == "in use"
+    busy = run("view")
+    assert busy.returncode == 1 and stale.read_text() == "in use"
+    assert "Cannot reserve Lantern slot" in busy.stderr and str(lock) in busy.stderr
     lock.rmdir()
     for case, result in [("view", "displayed"), ("error", "Network failed"),
                          ("silent", "Renderer exited with status 13"),

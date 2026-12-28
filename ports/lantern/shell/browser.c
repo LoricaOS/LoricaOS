@@ -3,6 +3,7 @@
  * pairs of key events. */
 #define _GNU_SOURCE
 #include "browser.h"
+#include "launch.h"
 #include "../interactive.h"
 #include <controls.h>
 #include <font.h>
@@ -638,7 +639,17 @@ int browser_run(lumen_window_t *win, const char *url)
         };
         int n = poll(fds, 3, 1000);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 || fds[2].revents) break;
+        if (n < 0) break;
+        if (fds[2].revents) {
+            /* The launcher normally waits for us before closing this socket.
+             * Only remove the slot if we can claim this run's marker. */
+            const char *owner = getenv("LANTERN_SLOT");
+            if (owner && !strncmp(owner, SLOT_PREFIX, sizeof(SLOT_PREFIX) - 1) &&
+                strlen(owner) == sizeof(SLOT_PREFIX) - 1 + 6 &&
+                !strchr(owner + sizeof(SLOT_PREFIX) - 1, '/') && !unlink(owner))
+                rmdir(LOCK_PATH);
+            break;
+        }
         if (fds[1].revents & (POLLERR|POLLHUP|POLLNVAL)) disconnected(b, &channel);
         if (fds[0].revents) {
             lumen_event_t e;

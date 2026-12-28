@@ -16,7 +16,20 @@
 #ifndef LANTERN_BIN
 #define LANTERN_BIN "/bin"
 #endif
-#define LOCK_PATH LANTERN_RUNTIME "/lantern.running"
+static char profile_path[] = LANTERN_RUNTIME "/lantern.XXXXXX";
+static char owner_path[] = SLOT_PREFIX "XXXXXX";
+static pid_t launcher;
+
+/* Only async-signal-safe operations here. A populated profile may survive
+ * termination, but it is private and never reused. */
+static void interrupted(int sig)
+{
+    if (getpid() == launcher) {
+        rmdir(profile_path);
+        if (!unlink(owner_path)) rmdir(LOCK_PATH);
+    }
+    _exit(128 + sig);
+}
 
 static int reset_outputs(void)
 {
@@ -95,8 +108,6 @@ static void run_view(const char *url, const char *profile)
         { "GIO_USE_PROXY_RESOLVER", "dummy" }, { "NO_AT_BRIDGE", "1" },
         { "EGL_PLATFORM", "surfaceless" }, { "LIBGL_ALWAYS_SOFTWARE", "1" },
         { "GALLIUM_DRIVER", "softpipe" },
-        /* Bound glibc arena reservations across the many helper threads. */
-        { "MALLOC_ARENA_MAX", "2" },
         { "LC_ALL", "C.UTF-8" }, { "HOME", profile }, { "XDG_RUNTIME_DIR", profile },
         { "XDG_CONFIG_HOME", profile }, { "XDG_DATA_HOME", profile },
         { "XDG_CACHE_HOME", profile },
@@ -179,7 +190,8 @@ static int supervise(const char *url, const char *profile, lantern_msg *retry)
             char fd[20];
             close(control[0]);
             snprintf(fd, sizeof fd, "%d", control[1]);
-            if (setenv("LANTERN_SUPERVISOR", fd, 1)) _exit(127);
+            if (setenv("LANTERN_SUPERVISOR", fd, 1) ||
+                setenv("LANTERN_SLOT", owner_path, 1)) _exit(127);
             select_endpoint(pair[0], pair[1], pixels);
         }
         execl(LANTERN_BIN "/lantern-shell", "lantern-shell", url, (char *)NULL);
@@ -249,40 +261,23 @@ static int supervise(const char *url, const char *profile, lantern_msg *retry)
     return restart && view < 0 ? L_RELAUNCH : failed;
 }
 
-/* On Aegis fcntl record locks are no-ops and probing another PID is
- * privileged. Give an independent child ownership of the reservation.
- * EOF releases it even on abrupt launcher death. Neither front end
- * inherits the lease across exec. */
-static int reserve(const char *profile, pid_t *keeper)
+/* A fork-only child has no VFS write capability on Aegis. Reserve in
+ * the launcher, with a per-run marker for the interactive shell's EOF
+ * fallback. Never remove another launcher's reservation. */
+static int reserve(void)
 {
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) return -1;
-    *keeper = fork();
-    if (*keeper < 0) { close(pair[0]); close(pair[1]); return -1; }
-    char byte;
-    if (!*keeper) {
-        close(pair[0]);
-        if (mkdir(LOCK_PATH, 0700)) {
-            perror("Cannot reserve the Lantern preview slot");
-            _exit(1);
-        }
-        if (send(pair[1], "1", 1, MSG_NOSIGNAL) == 1)
-            while (recv(pair[1], &byte, 1, 0) < 0 && errno == EINTR) {}
-        int failed = reset_outputs();
-        if (remove_profile(profile) && errno != ENOENT) {
-            perror("Lantern profile cleanup");
-            failed = 1;
-        }
-        if (rmdir(LOCK_PATH)) { perror("Lantern slot cleanup"); failed = 1; }
-        _exit(failed != 0);
+    if (mkdir(LOCK_PATH, 0700)) {
+        perror("Cannot reserve Lantern slot " LOCK_PATH);
+        return -1;
     }
-    close(pair[1]);
-    ssize_t n;
-    do n = recv(pair[0], &byte, 1, 0); while (n < 0 && errno == EINTR);
-    if (n == 1 && !fcntl(pair[0], F_SETFD, FD_CLOEXEC)) return pair[0];
-    close(pair[0]);
-    while (waitpid(*keeper, NULL, 0) < 0 && errno == EINTR) {}
-    return -1;
+    int fd = mkstemp(owner_path);
+    if (fd < 0 || close(fd)) {
+        perror("Cannot create Lantern slot marker");
+        if (fd >= 0) unlink(owner_path);
+        rmdir(LOCK_PATH);
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -296,27 +291,27 @@ int main(int argc, char **argv)
         perror("Lantern setup");
         return 1;
     }
-    char profile[] = LANTERN_RUNTIME "/lantern.XXXXXX";
-    if (!mkdtemp(profile)) { perror("Lantern profile"); return 1; }
-    pid_t keeper;
-    int lease = reserve(profile, &keeper);
-    if (lease < 0) { rmdir(profile); return 1; }
-    fprintf(stderr, "[lantern] slot keeper pid=%d\n", (int)keeper);
+    if (!mkdtemp(profile_path)) { perror("Lantern profile"); return 1; }
+    if (reserve()) { rmdir(profile_path); return 1; }
+    launcher = getpid();
+    struct sigaction stop = { .sa_handler = interrupted };
+    sigemptyset(&stop.sa_mask);
     int rc = 1;
-    if (!reset_outputs()) {
+    if (sigaction(SIGTERM, &stop, NULL) || sigaction(SIGINT, &stop, NULL) ||
+        sigaction(SIGHUP, &stop, NULL)) {
+        perror("Lantern signal setup");
+    } else if (!reset_outputs()) {
         lantern_msg retry;
         char url[sizeof retry.text];
         const char *next = argv[1];
-        while ((rc = supervise(next, profile, &retry)) == L_RELAUNCH) {
+        while ((rc = supervise(next, profile_path, &retry)) == L_RELAUNCH) {
             strcpy(url, retry.text);
             next = url;
             fprintf(stderr, "[lantern] Relaunching at %s\n", next);
         }
     }
-    close(lease);
-    int status;
-    pid_t done;
-    do done = waitpid(keeper, &status, 0); while (done < 0 && errno == EINTR);
-    if (done < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) rc = 1;
+    if (reset_outputs()) rc = 1;
+    if (remove_profile(profile_path)) { perror("Lantern profile cleanup"); rc = 1; }
+    if (unlink(owner_path) || rmdir(LOCK_PATH)) { perror("Lantern slot cleanup"); rc = 1; }
     return rc;
 }

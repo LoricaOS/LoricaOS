@@ -73,9 +73,6 @@ static int launch(void)
 #ifdef LANTERN_FAULT_TEST
         "LANTERN_FAULT_TEST=1",
 #endif
-#ifdef LANTERN_SOAK
-        "WEBKIT_DEBUG=ProcessSwapping,ProcessPrewarming",
-#endif
         /* Attribute GIO connections to WebKit's helper in the serial log. */
         "G_MESSAGES_DEBUG=GLib-GIO",
 #else
