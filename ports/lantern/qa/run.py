@@ -49,6 +49,11 @@ def overlay(a, work):
                 QA_FAULT_EXTENSION=str(work/"fault.so")))
         run(sys.executable, PORT/"engine/stage.py", "--mesa", "--check-view", view, a.runtime)
         shutil.copytree(a.runtime/"bundle", root)
+        # Reused runtime bundles may carry an older font configuration.
+        # Use the current one in this disposable image; leave the runtime intact.
+        fonts = root/"lib/lantern/etc/fonts.conf"
+        if fonts.exists():
+            shutil.copyfile(PORT/"engine/fonts.conf", fonts)
         if a.fault_recovery:
             extensions = root/"lib/lantern/qa"
             extensions.mkdir()
