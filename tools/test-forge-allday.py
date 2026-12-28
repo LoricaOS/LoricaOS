@@ -188,7 +188,32 @@ def crash_editor(browser):
 
 def power_action(browser, power, action):
     vm = browser.vm
-    power.arm()
+    if action == "shutdown":
+        # BIOS can emit a second guest reset while rebooting. Drain only that
+        # already completed restart's event before arming the shutdown check.
+        receive = power.receive
+        extra = []
+
+        def drain(deadline):
+            while True:
+                message = receive(deadline)
+                data = message.get("data", {})
+                if (message.get("event") == "RESET" and data.get("guest") is True
+                        and data.get("reason") == "guest-reset" and not extra
+                        and browser.results.get("restart") and browser.results.get("restored")):
+                    extra.append(message)
+                    print("QMP: additional RESET from previous restart", flush=True)
+                    continue
+                return message
+
+        power.receive = drain
+        try:
+            power.arm()
+        finally:
+            del power.receive
+        browser.results["additional_restart_resets"] = len(extra)
+    else:
+        power.arm()
     vm.offset = vm.log.stat().st_size
     browser.ui.click(30, 17)
     browser.ui.click(100, 334 if action == "restart" else 366)
