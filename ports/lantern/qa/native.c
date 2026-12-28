@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/wait.h>
+#ifdef LANTERN_ALLDAY
+#include <time.h>
+#endif
 #include <unistd.h>
 
 #ifdef NATIVE_LIVE
@@ -40,7 +43,15 @@ static void sample(const char *phase)
         _exit(1);
     }
     fclose(file);
+#ifdef LANTERN_ALLDAY
+    /* Host input can take several seconds between serial reads. */
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) _exit(1);
+    fprintf(stderr, "[guest-ms=%ld] [LANTERN-QA] sample %u %s %u KiB\n",
+            now.tv_sec * 1000 + now.tv_nsec / 1000000, ++sequence, phase, free_kib);
+#else
     fprintf(stderr, "[LANTERN-QA] sample %u %s %u KiB\n", ++sequence, phase, free_kib);
+#endif
 }
 #endif
 
@@ -118,13 +129,20 @@ static int launch(void)
 int main(void)
 {
 #ifdef LANTERN_SOAK
-    sleep(3); /* Let the desktop and startup chime settle. */
-    sample("baseline");
-#ifdef LANTERN_FAULT_TEST
+#ifdef LANTERN_ALLDAY
+    /* One continuous browser session. Leave the restored desktop alone
+     * on subsequent boots of this disposable writable root. */
+    FILE *first = fopen("/var/lantern-allday", "wx");
+    if (!first) return errno == EEXIST ? 0 : 1;
+    if (fclose(first)) return 1;
+    int launches = 1;
+#elif defined(LANTERN_FAULT_TEST)
     int launches = 10;
 #else
     int launches = 2;
 #endif
+    sleep(3); /* Let the desktop and startup chime settle. */
+    sample("baseline");
     for (int i = 0; i < launches; ++i) {
         if (launch()) return 1;
         /* Helpers can outlive the launcher. The host checks their exits
