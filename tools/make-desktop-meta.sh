@@ -3,6 +3,7 @@
 # --package ARCH DIR: just emit the archive. Source builds sign the
 # entire catalog together after checking all of its members.
 set -euo pipefail
+source "$(dirname "$0")/build-env.sh"
 cd "$(dirname "$0")/.."
 version=$(cat VERSION)
 arch=x86_64
@@ -24,10 +25,11 @@ hpkg="$out/desktop_${version}_${arch}.hpkg"
 # The ISO DB and the separately signed catalog must refer to identical
 # bytes, independent of the builder's uid, umask, tar implementation or time.
 python3 - "$stage/manifest" "$hpkg" <<'PY'
-import io, pathlib, sys, tarfile
+import io, os, pathlib, sys, tarfile
 data = pathlib.Path(sys.argv[1]).read_bytes()
 with tarfile.open(sys.argv[2], "w", format=tarfile.USTAR_FORMAT) as tar:
     info = tarfile.TarInfo("manifest")
+    info.mtime = int(os.environ["SOURCE_DATE_EPOCH"])
     info.size = len(data)
     tar.addfile(info, io.BytesIO(data))
 PY

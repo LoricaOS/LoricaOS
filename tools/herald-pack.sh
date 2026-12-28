@@ -16,6 +16,7 @@
 # Usage: herald-pack.sh <staging-dir> <out.hpkg>
 #   HERALD_KEY=<path>   override the signing key (default build/herald-keys/herald-dev.key)
 set -e
+source "$(dirname "$0")/build-env.sh"
 
 SRC="$1"
 OUT="$2"
@@ -44,7 +45,7 @@ fi
 # a shared-library closure under a manifest-declared paths= prefix, like the
 # Lantern browser bundling the Ladybird engine under /lib/ladybird).
 extra=$(cd "$SRC" && ls -A | grep -vE '^(manifest|apps)$' | tr '\n' ' ')
-tar --format=ustar -C "$SRC" -cf "$OUT" manifest apps $extra
+TAR_OPTIONS="$archive_options" tar --format=ustar -C "$SRC" -cf "$OUT" manifest apps $extra
 
 openssl dgst -sha256 -sign "$PRIV" -out "$OUT.sig" "$OUT"
 

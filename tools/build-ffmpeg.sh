@@ -8,6 +8,7 @@
 # (CC=<aarch64 musl gcc> ARCH=aarch64 SUFFIX=-arm64). x86 asm needs nasm.
 # Install lands in build/ffmpeg-install${SUFFIX}/{lib,include}.
 set -euo pipefail
+source "$(dirname "$0")/build-env.sh"
 
 REPO="${REPO:-$(git rev-parse --show-toplevel)}"
 CC="${CC:-musl-gcc}"
@@ -59,6 +60,19 @@ fi
   --enable-parser=h264,hevc,vp9,mpegvideo,mpeg4video,aac,mpegaudio,ac3,opus,vorbis,flac \
   --enable-demuxer=mov,matroska,avi,mpegts \
   --enable-protocol=file
+
+# Each static library embeds the configure command in version.o. Remap
+# only its diagnostic string, leaving real compiler and install paths intact.
+python3 - "$REPO" <<'PYCONFIG'
+from pathlib import Path
+import sys
+header = Path("config.h")
+lines = header.read_text().splitlines(keepends=True)
+header.write_text("".join(
+    line.replace(sys.argv[1] + "/", "/usr/src/loricaos/")
+    if line.startswith("#define FFMPEG_CONFIGURATION ") else line
+    for line in lines))
+PYCONFIG
 
 make -j"${JOBS:-$(nproc)}"
 make install >/dev/null

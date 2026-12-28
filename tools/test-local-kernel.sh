@@ -7,7 +7,7 @@ trap 'rm -rf "$TMP"' EXIT
 trap 'echo "local-kernel: failed at line $LINENO" >&2' ERR
 unset LOCAL_KERNEL LOCAL_KERNEL_SHA256
 mkdir -p "$TMP/repo/tools" "$TMP/repo/vendor" "$TMP/bin" "$TMP/inputs"
-cp "$ROOT/tools/fetch-kernel.sh" "$TMP/repo/tools/"
+cp "$ROOT/tools/"{build-env,fetch-kernel}.sh "$TMP/repo/tools/"
 cp "$ROOT/Makefile" "$ROOT/VERSION" "$TMP/repo/"
 printf 'test-release\n' > "$TMP/repo/KERNEL_VERSION"
 

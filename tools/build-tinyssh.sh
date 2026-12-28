@@ -6,6 +6,7 @@
 # Aegis cross/dynamic toolchain. The resulting fully-static binary is self-contained
 # and runs on Aegis (kernel provides /dev/urandom, getrandom, /dev/ptmx, sockets).
 set -e
+source "$(dirname "$0")/build-env.sh"
 
 REPO="${REPO:-$(git rev-parse --show-toplevel)}"
 OUT="$REPO/build/tinyssh"
@@ -77,7 +78,8 @@ cd "$SRC"
 make clean >/dev/null 2>&1 || true
 
 # -Icryptoint: crypto_uint*.h are generated there. -static: self-contained binary.
-make CC=musl-gcc \
+# A checkout's target wrapper may also be named musl-gcc on PATH.
+make CC="${HOST_MUSL_CC:-/usr/bin/musl-gcc}" \
      CPPFLAGS="-Icryptoint -I." \
      CFLAGS="-Os -D_GNU_SOURCE" \
      LDFLAGS="-static" \

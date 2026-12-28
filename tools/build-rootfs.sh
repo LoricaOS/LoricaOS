@@ -6,6 +6,8 @@
 # Single source of truth: add a binary to rootfs.manifest, done.
 #
 set -euo pipefail
+source "$(dirname "$0")/build-env.sh"
+ext2_build_env
 
 ROOTFS_IMG="${1:?Usage: build-rootfs.sh <output.img> [--tests SUITE | wallpaper.raw logo.raw]}"
 suite=
@@ -123,7 +125,11 @@ dd if=/dev/zero of="$ROOTFS_IMG" bs=1048576 count=$((P1_SECTORS / 2048)) 2>/dev/
 # default (which spent roughly a quarter of every added group on inodes). 32 KiB
 # per inode leaves >1400 inodes in this one-group live image. Reserve the
 # group table for 2 TiB (536870912 4 KiB blocks) before populating it.
-"$MKE2FS" -t ext2 -F -b 4096 -i 32768 -E resize=536870912 -L aegis-root "$ROOTFS_IMG" >/dev/null 2>&1
+# debugfs write/mkdir use the libext2fs clock for all inode times, including
+# ctime and crtime. No need to touch source files or copy host metadata.
+"$MKE2FS" -q -t ext2 -F -b 4096 -i 32768 -L aegis-root \
+    -U a3ad67a6-3618-4a80-b67f-5dd625bd5b55 \
+    -E resize=536870912,hash_seed=b251dd2c-c7d1-4751-82c0-7dfe52d69c4c "$ROOTFS_IMG"
 
 # ── Helper: batch debugfs commands ───────────────────────────────────────────
 debugfs_run() {

@@ -12,6 +12,8 @@
 # block count, so we grow the fs to a fixed logical size and let trailing zeros
 # be truncated for the ISO.
 set -eu
+source "$(dirname "$0")/build-env.sh"
+ext2_build_env
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 
 OUT="${1:?usage: assemble-desktop-rootfs.sh <out.img> [--candidate|--candidate-light|--rehearsal|--creator|--soak]}"
@@ -86,7 +88,7 @@ while IFS= read -r f; do
     esac
     write_file "$f" "$dest" "$mode"
     n=$((n+1))
-done < <(find "$OVERLAY" -type f)
+done < <(find "$OVERLAY" -type f | sort)
 echo "[assemble] wrote $n overlay files"
 
 if [[ ${2:-} == --candidate-light ]]; then

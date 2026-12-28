@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run from the OS source root, after the package cohort has been verified.
 set -euo pipefail
+source "$(dirname "$0")/build-env.sh"
 packages=${1:?directory from build-desktop-packages.sh x86_64 image}
 export STRIP=${STRIP_TOOL:-${STRIP:-strip}}
 dest="$PWD/build/creator"

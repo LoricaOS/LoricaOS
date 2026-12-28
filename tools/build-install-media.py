@@ -43,11 +43,20 @@ def build(root, esp, output):
         image = Path(tmp) / "install.img"
         live_blocks = expand(root, image)
         debugfs = os.environ.get("DEBUGFS", "debugfs")
+        # Unlinks record deletion times even in the freed inode slots that
+        # e2image copies. Use the live filesystem's creation time for every
+        # edit, including when this script is invoked independently of make.
+        with image.open("rb") as src:
+            src.seek(1024 + 264)  # ext2 s_mkfs_time
+            epoch, = struct.unpack("<I", src.read(4))
+        env = dict(os.environ, LC_ALL="C", TZ="UTC", DEBUGFS_PAGER="cat",
+                   SOURCE_DATE_EPOCH=str(epoch or 1), E2FSPROGS_FAKE_TIME=str(epoch or 1),
+                   E2FSCK_TIME=str(epoch or 1))
 
         def fs(command):
             return subprocess.check_output(
                 [debugfs, "-w", "-R", command, image], stderr=subprocess.STDOUT,
-                env={**os.environ, "LC_ALL": "C", "DEBUGFS_PAGER": "cat"}, text=True)
+                env=env, text=True)
 
         def exists(path):
             result = fs("stat " + path)
@@ -77,8 +86,8 @@ def build(root, esp, output):
         mib = 1024 * 1024
         blocks = min(live_blocks, ((root.stat().st_size + mib - 1) // mib + 1) * (mib // BLOCK))
         if blocks < live_blocks:
-            subprocess.run(["e2fsck", "-fn", image], check=True, stdout=subprocess.DEVNULL)
-            subprocess.run(["resize2fs", image, str(blocks)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["e2fsck", "-fn", image], env=env, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["resize2fs", image, str(blocks)], env=env, check=True, stdout=subprocess.DEVNULL)
             if image.stat().st_size != blocks * BLOCK:
                 raise ValueError("unexpected factory filesystem size")
 
@@ -108,8 +117,8 @@ def build(root, esp, output):
         # Unlinking leaves live-only binaries and music in free blocks. Copy
         # only allocated blocks at their original offsets into a fresh image.
         factory = Path(tmp) / "factory.img"
-        subprocess.run(["e2image", "-ra", image, factory], check=True)
-        subprocess.run(["e2fsck", "-fn", factory], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["e2image", "-ra", image, factory], env=env, check=True)
+        subprocess.run(["e2fsck", "-fn", factory], env=env, check=True, stdout=subprocess.DEVNULL)
         data = factory.read_bytes()
         if len(data) != blocks * BLOCK or struct.unpack_from("<I", data, 1028)[0] != blocks:
             raise ValueError("factory block count differs from descriptor")

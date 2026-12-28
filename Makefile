@@ -3,6 +3,15 @@
 # NOT built here: it is fetched as a versioned artifact (see KERNEL_VERSION /
 # tools/fetch-kernel.sh). OS and kernel versions are independent.
 
+# Match standalone build scripts and propagate the OS revision to sub-makes.
+ifndef SOURCE_DATE_EPOCH
+SOURCE_DATE_EPOCH := $(shell bash -c 'source tools/build-env.sh && echo "$$SOURCE_DATE_EPOCH"')
+endif
+export SOURCE_DATE_EPOCH
+override export TZ := UTC
+override export LC_ALL := C
+export PATH := $(PATH):/usr/sbin:/sbin
+
 # ── Versions ────────────────────────────────────────────────────────────────
 # This OS release. Stamped into the rootfs (motd, About) via build-rootfs.sh.
 AEGIS_OS_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0)
@@ -151,7 +160,7 @@ user/bin/chronos/chronos: user/bin/chronos/main.c user/lib/netcfg.h $(MUSL_BUILT
 # TinySSH (tinysshd) — built static with the HOST musl toolchain via its own
 # build (compile-and-run feature detection needs host-native binaries). The
 # makekey/printkey outputs are real copies (rootfs copies files, not symlinks).
-build/tinyssh/tinysshd build/tinyssh/tinysshd-makekey &: tools/build-tinyssh.sh
+build/tinyssh/tinysshd build/tinyssh/tinysshd-makekey &: tools/build-tinyssh.sh tools/build-env.sh
 	bash tools/build-tinyssh.sh
 
 # herald — package manager. Links BearSSL (already built for curl) and embeds
@@ -183,7 +192,7 @@ user/bin/lorica-recover/lorica-recover.elf: user/bin/lorica-recover/main.c user/
 # and a dev-signed copy wouldn't verify against the embedded prod anchor — so
 # rather than ship a broken fixture, the keyless diagnostics build omits it.
 # The fixture is only needed by herald_test, which runs where the key lives.
-build/herald-sample.hpkg: tools/herald-pack.sh tools/herald-keygen.sh build/herald-keys/trusted_key.h
+build/herald-sample.hpkg: tools/herald-pack.sh tools/build-env.sh tools/herald-keygen.sh build/herald-keys/trusted_key.h
 	@if [ ! -f build/herald-keys/herald-dev.key ]; then \
 	    echo "[herald-sample] no signing key — skipping demo fixture (keyless/CI build)"; \
 	else \
@@ -261,7 +270,7 @@ build/curl/curl: build/bearssl-install/lib/libbearssl.a $(MUSL_BUILT)
 curl_bin: build/curl/curl
 
 # Rune text editor (external Rust build)
-build/rune: tools/build-rune.sh
+build/rune: tools/build-rune.sh tools/build-env.sh
 	bash tools/build-rune.sh
 
 # ── Limine bootloader: host tool + installer ESP image ──────────────────
@@ -283,10 +292,16 @@ ESP_SERVER  = $(BUILD)/esp-server.img
 RECOVERY_ROOTFS = $(BUILD)/recovery-rootfs.img
 HOSTCC    ?= cc
 
-# Build Limine's host tool from the vendored source (used by `limine bios-install`).
-$(LIMINE_BIN): $(LIMINE_DIR)/limine.c $(LIMINE_DIR)/limine-bios-hdd.h
+# Only patch a build copy of the verified host tool. During GPT conversion
+# bios-install seeds the four MBR ID bytes from the clock. Leave the pinned
+# loaders, config enrollment and non-build deployments unchanged.
+$(LIMINE_BIN): $(LIMINE_DIR)/limine.c $(LIMINE_DIR)/limine-bios-hdd.h tools/limine-source-date.patch
 	@mkdir -p $(BUILD)
-	$(HOSTCC) -std=c99 -O2 -I$(LIMINE_DIR) -o $@ $(LIMINE_DIR)/limine.c
+	patch --batch --fuzz=0 -o $@.c $< < tools/limine-source-date.patch
+	$(HOSTCC) -std=c99 -O2 -I$(LIMINE_DIR) -o $@ $@.c
+
+# FAT dates start in 1980. Earlier epochs otherwise wrap to the next century.
+MTOOLS_ENV = SOURCE_DATE_EPOCH=$$((SOURCE_DATE_EPOCH < 315532800 ? 315532800 : SOURCE_DATE_EPOCH))
 
 # Installed-system ESP: 8 MiB FAT16 carrying Limine's UEFI binaries, the
 # generated installed-mode limine.conf, and current/previous kernel slots. Limine reads
@@ -313,35 +328,37 @@ define ESP_RULE
 	RECOVERY_HASH=$$(tools/blake2b.sh $(RECOVERY_ROOTFS)) \
 	sh tools/gen-limine-conf.sh $(2) > $(1).conf
 	dd if=/dev/zero of=$(1) bs=512 count=16384 2>/dev/null
-	/sbin/mkfs.fat -F 16 -s 1 $(1) >/dev/null 2>&1
-	mmd -i $(1) ::EFI
-	mmd -i $(1) ::EFI/BOOT
-	mmd -i $(1) ::boot
+	# mtools uses SOURCE_DATE_EPOCH for mmd and mcopy (without -m),
+	# including . and .. entries. Insert files in C locale name order.
+	/sbin/mkfs.fat --invariant -i 4c4f5249 -F 16 -s 1 $(1) >/dev/null 2>&1
+	$(MTOOLS_ENV) mmd -i $(1) ::EFI
+	$(MTOOLS_ENV) mmd -i $(1) ::EFI/BOOT
+	$(MTOOLS_ENV) mmd -i $(1) ::boot
 	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTX64.EFI $(1).conf $(1).BOOTX64.EFI
 	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTIA32.EFI $(1).conf $(1).BOOTIA32.EFI
-	mcopy -i $(1) $(1).BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(1) $(1).BOOTIA32.EFI ::EFI/BOOT/BOOTIA32.EFI
+	$(MTOOLS_ENV) mcopy -i $(1) $(1).BOOTIA32.EFI ::EFI/BOOT/BOOTIA32.EFI
+	$(MTOOLS_ENV) mcopy -i $(1) $(1).BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
 	rm -f $(1).BOOTX64.EFI $(1).BOOTIA32.EFI
-	mcopy -i $(1) $(1).kernel-slot ::boot/aegis.elf
-	mcopy -i $(1) $(1).kernel-slot ::boot/aegis.old
+	$(MTOOLS_ENV) mcopy -i $(1) $(1).kernel-slot ::boot/aegis.elf
+	$(MTOOLS_ENV) mcopy -i $(1) $(1).kernel-slot ::boot/aegis.old
 	rm -f $(1).kernel-slot
-	mcopy -i $(1) $(RECOVERY_ROOTFS) ::boot/recovery.img
-	mcopy -i $(1) $(1).conf ::limine.conf
+	$(MTOOLS_ENV) mcopy -i $(1) $(RECOVERY_ROOTFS) ::boot/recovery.img
+	$(MTOOLS_ENV) mcopy -i $(1) $(1).conf ::limine.conf
 endef
 
-$(RECOVERY_ROOTFS): user/bin/lorica-recover/lorica-recover.elf tools/build-recovery-rootfs.sh
+$(RECOVERY_ROOTFS): user/bin/lorica-recover/lorica-recover.elf tools/build-recovery-rootfs.sh tools/build-env.sh
 	bash tools/build-recovery-rootfs.sh $@
 
 # Derive both kernel labels from the selected artifact, not the default pin.
 # Re-evaluate on every switch between a local experiment and a release.
 build/kernel-identity: $(KERNEL_STRIPPED)
-	@if test -f build/.kernel-local; then \
+	@umask 022; if test -f build/.kernel-local; then \
 	    printf 'local-%.16s\n' "$$(sha256sum $<)" > $@; \
 	else cmp KERNEL_VERSION build/.kernel-version && cp build/.kernel-version $@; fi
 
 build/lorica-release build/lorica-release.db &: VERSION build/kernel-identity
-	@printf 'NAME=LoricaOS\nVERSION=%s\nKERNEL_VERSION=%s\n' '$(AEGIS_OS_VERSION)' "$$(cat build/kernel-identity)" > build/lorica-release
-	@printf 'loricaos-release\t%s\t\tbuilt-in\n' '$(AEGIS_OS_VERSION)' > build/lorica-release.db
+	@umask 022; printf 'NAME=LoricaOS\nVERSION=%s\nKERNEL_VERSION=%s\n' '$(AEGIS_OS_VERSION)' "$$(cat build/kernel-identity)" > build/lorica-release
+	@umask 022; printf 'loricaos-release\t%s\t\tbuilt-in\n' '$(AEGIS_OS_VERSION)' > build/lorica-release.db
 
 update-package: build/lorica-release
 	bash tools/make-update-package.sh
@@ -389,10 +406,17 @@ define LIMINE_ISO_RULE
 	# Optical x86 boot volume: only the two enrolled (optionally signed)
 	# loaders, not Limine's multi-architecture FAT image. Keep the root
 	# EFI directory for firmware that reads ISO9660 directly.
-	mformat -C -i $(2)/boot/limine/uefi-boot.img -T 2048 -h 16 -s 63 -c 1 ::
-	mmd -i $(2)/boot/limine/uefi-boot.img ::EFI ::EFI/BOOT
-	mcopy -i $(2)/boot/limine/uefi-boot.img $(2)/EFI/BOOT/BOOTX64.EFI $(2)/EFI/BOOT/BOOTIA32.EFI ::EFI/BOOT/
-	xorriso -as mkisofs -R -r -J \
+	$(MTOOLS_ENV) mformat -C -N 0x4c4f5242 -i $(2)/boot/limine/uefi-boot.img -T 2048 -h 16 -s 63 -c 1 ::
+	$(MTOOLS_ENV) mmd -i $(2)/boot/limine/uefi-boot.img ::EFI ::EFI/BOOT
+	$(MTOOLS_ENV) mcopy -i $(2)/boot/limine/uefi-boot.img $(2)/EFI/BOOT/BOOTIA32.EFI $(2)/EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/
+	# Explicit ISO paths (highest weight first) keep LBA order independent
+	# of the host directory iteration order. Keep the list outside the ISO.
+	find $(2) -type f -printf '/%P\n' | sort | awk '{print 1000-NR, $$0}' > $(2).weights
+	# xorriso treats a zero file date as "keep the source timestamps".
+	stamp=$$(date -u -d "@$$((SOURCE_DATE_EPOCH ? SOURCE_DATE_EPOCH : 1))" +%Y%m%d%H%M%S00) && \
+	xorriso -as mkisofs -R -r -J -V ISOIMAGE \
+	    --modification-date="$$stamp" --set_all_file_dates "$$stamp" \
+	    --sort-weight-list $(2).weights \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table \
 	    --efi-boot boot/limine/uefi-boot.img \
@@ -544,7 +568,7 @@ vendor/coreutils/bin/%: vendor/coreutils/.fetched
 build/ffsmoke-media/clip.mp4:
 	@echo 'Provide a nonempty H.264/AAC clip at $@ or run make ffsmoke-test' >&2; exit 1
 
-ROOTFS_INPUTS := rootfs.manifest tools/build-rootfs.sh $(MANIFEST_SRCS_BASE) $(SKELETON_FILES_BASE)
+ROOTFS_INPUTS := rootfs.manifest tools/build-env.sh tools/build-rootfs.sh $(MANIFEST_SRCS_BASE) $(SKELETON_FILES_BASE)
 $(ROOTFS_SERVER): $(ROOTFS_INPUTS)
 	AEGIS_PROFILE=server bash tools/build-rootfs.sh $@
 
@@ -579,7 +603,7 @@ $(foreach suite,$(TEST_SUITES),$(eval $(call TEST_ROOT,$(suite))))
 # herald db; make-desktop-meta adds the `desktop` meta-package; assemble layers
 # the overlay + the in-tree gui-installer + the db onto the server base.
 DESKTOP_FONTS := assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf
-$(BUILD)/desktop-overlay.db: VERSION GLYPH_VERSION user/lib/glyph/lumen_proto.h tools/components.list tools/desktop_packages.py tools/fetch-components.sh tools/make-desktop-meta.sh $(DESKTOP_FONTS)
+$(BUILD)/desktop-overlay.db: VERSION GLYPH_VERSION user/lib/glyph/lumen_proto.h tools/components.list tools/desktop_packages.py tools/fetch-components.sh tools/make-desktop-meta.sh tools/build-env.sh $(DESKTOP_FONTS)
 	bash tools/fetch-components.sh
 	bash tools/make-desktop-meta.sh
 

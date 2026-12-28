@@ -5,6 +5,7 @@
 # OUT must be new or empty. A catalog includes extras and signed packages;
 # an image build requires only desktop sources and no signing key.
 set -euo pipefail
+source "$(dirname "$0")/build-env.sh"
 arch=${1:-}
 profile=${2:-}
 if [[ $# != 2 || ! $arch =~ ^(x86_64|arm64)$ || ! $profile =~ ^(image|catalog)$ ]]; then
@@ -104,7 +105,12 @@ stage_desktop_component glyph
 cmp user/lib/glyph/lumen_proto.h "$tmp/glyph/lib/glyph/lumen_proto.h" ||
     { echo 'Setup and Glyph protocol headers differ' >&2; exit 1; }
 "$make" -s -C "$tmp/glyph" clean
-"$make" -s -C "$tmp/glyph" artifact MUSL_CC="$cc" AR="$ar"
+"$make" -s -C "$tmp/glyph" artifact MUSL_CC="$cc" AR="$ar -D"
+# Repack the SDK tree before publishing its checksum. gzip -n suppresses
+# both the original filename and the compression timestamp.
+dist=$tmp/glyph/dist
+TAR_OPTIONS="$archive_options" tar --format=ustar -C "$dist" -cf - "glyph-$sdk" |
+    gzip -n > "$dist/glyph-$sdk.tar.gz"
 echo "Glyph $sdk SDK: $(sha256sum "$tmp/glyph/dist/glyph-$sdk.tar.gz")"
 
 for id in $ids; do
@@ -143,7 +149,9 @@ for id in $ids; do
     fi
     # Each component owns its output names (lumen.elf, video.elf,
     # component.elf) and its packing recipe.
-    "$make" -s -C "$dest" MUSL_CC="$cc" ARCH="$arch" STRIP="$strip" "${flags[@]}"
+    # The sibling packers use GNU tar with manifest first. Normalize at
+    # creation so validation, signing and Herald all see the same bytes.
+    TAR_OPTIONS="$archive_options" "$make" -s -C "$dest" MUSL_CC="$cc" ARCH="$arch" STRIP="$strip" "${flags[@]}"
     pkg=$id$suffix.hpkg
     [[ -s $dest/$pkg ]] || { echo "Missing required package: $pkg" >&2; exit 1; }
     mv "$dest/$pkg" "$tmp/packages/"

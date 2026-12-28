@@ -1,0 +1,10 @@
+--- limine.c
++++ limine.c
+@@ -925,5 +925,6 @@
+         // Generate pseudorandom MBR disk ID.
+-        srand(time(NULL));
++        const char *epoch = getenv("SOURCE_DATE_EPOCH");
++        srand(epoch ? (unsigned)strtoul(epoch, NULL, 10) : (unsigned)time(NULL));
+         for (size_t i = 0; i < 4; i++) {
+             uint8_t r = rand();
+             device_write(&r, 0x1b8 + i, 1);

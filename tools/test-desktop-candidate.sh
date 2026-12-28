@@ -6,7 +6,7 @@ lab=$(mktemp -d)
 trap 'rm -rf "$lab"' EXIT
 cd "$lab"
 mkdir -p tools vendor/components local
-cp "$here"/{fetch-components.sh,desktop_packages.py,make-desktop-meta.sh} tools/
+cp "$here"/{build-env.sh,fetch-components.sh,desktop_packages.py,make-desktop-meta.sh} tools/
 echo 1 > VERSION
 echo 2 > GLYPH_VERSION
 mkdir -p user/lib/glyph
