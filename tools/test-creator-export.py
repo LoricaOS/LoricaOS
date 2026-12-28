@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a native app, export its sources as ZIP to a temporary USB volume,
+"""Create and edit a native app, export its sources as ZIP to a temporary USB volume,
 eject from Files, then check both the filesystem and exact archive contents.
 Needs QEMU, xorriso, mtools, e2fsprogs and fsck.fat (or macOS fsck_msdos).
 """
@@ -7,6 +7,7 @@ Needs QEMU, xorriso, mtools, e2fsprogs and fsck.fat (or macOS fsck_msdos).
 import argparse
 from pathlib import Path
 import runpy
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -21,7 +22,7 @@ Desktop = runpy.run_path(str(here/"test-desktop.py"))["Desktop"]
 MIB = 1 << 20
 
 
-def exercise(vm, ui):
+def exercise(vm, ui, marker):
     def shot(name):
         time.sleep(.55)
         ui.screen(name)
@@ -46,6 +47,8 @@ def exercise(vm, ui):
     vm.expect("[DEV] created /home/live/Projects/horizon template=window", 12)
     vm.expect("file=/home/live/Projects/horizon/main.c", 12)
     shot("created")
+    vm.keys("home", "slash", "slash", ":" + marker, "ret", "ctrl-s")
+    vm.expect("[EDIT] saved /home/live/Projects/horizon/main.c", 8)
     vm.keys("alt-spc", ":files", "ret")
     vm.expect("[FILES] connected", 12)
     time.sleep(.7)
@@ -65,11 +68,14 @@ def exercise(vm, ui):
     time.sleep(.85)
     vm.keys(":cd", "spc", "shift-p", ":rojects", "ret")
     time.sleep(.3)
-    vm.line("archive --quiet --create zip /mnt/usb0d2/horizon.zip horizon && exit")
+    # The live home is a ramdisk. Read the saved file independently of Archive
+    # while it is still available and carry both results through safe eject.
+    vm.line("cp horizon/main.c /mnt/usb0d2/saved.c && "
+            "archive --quiet --create zip /mnt/usb0d2/horizon.zip horizon && exit")
     vm.expect("[TERM] exit", 18)
     time.sleep(.8)
     vm.keys("u", "ret")
-    vm.expect("[FILES] volumes cwd=/mnt/usb0d2 count=1 mode=2", 10)
+    vm.expect("[FILES] volumes cwd=/mnt/usb0d2 count=2 mode=2", 10)
     shot("exported")
     vm.keys("backspace")
     vm.expect("[FILES] volumes cwd=/mnt count=1", 8)
@@ -113,6 +119,10 @@ def verify(root, captures, expected):
             destination.write(source.read(MIB))
     subprocess.run([shutil.which("fsck.fat") or "fsck_msdos", "-n", fat], check=True, timeout=30)
     archive = root/"horizon.zip"
+    saved = root/"saved.c"
+    subprocess.run(["mcopy", "-i", fat, "::/saved.c", saved], check=True, timeout=20)
+    if saved.read_bytes() != expected["horizon/main.c"]:
+        raise RuntimeError("Saved main.c differs from the marker plus the ISO template")
     subprocess.run(["mcopy", "-i", fat, "::/horizon.zip", archive], check=True, timeout=20)
     with zipfile.ZipFile(archive) as z:
         entries = z.infolist()
@@ -139,6 +149,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="creator-export-") as tmp:
         root = Path(tmp)
         expected = template_bytes(root, args.iso.resolve())
+        marker = "export" + secrets.token_hex(8)
+        expected["horizon/main.c"] = b"//" + marker.encode() + b"\n" + expected["horizon/main.c"]
         layout(root, "ext2", "fat32", False)
         options = ["-cdrom", str(args.iso.resolve()), "-boot", "order=d",
                    "-drive", "if=none,id=data,format=raw,file=data.raw",
@@ -147,7 +159,7 @@ def main():
         with qemu(root, "export", options) as vm:
             ui = Desktop(vm, args.captures)
             try:
-                exercise(vm, ui)
+                exercise(vm, ui, marker)
             except Exception:
                 if args.captures:
                     ui.screen("failed")

@@ -366,11 +366,17 @@ update-package: build/lorica-release
 update-test: update-package $(ESP_SERVER) user/bin/herald/herald.elf user/bin/lorica-update/lorica-update.elf build/curl/curl
 	bash tools/test-system-update.sh
 
-recovery-test: $(RECOVERY_ROOTFS) $(ESP_SERVER)
+.PHONY: recovery-corrupt-test
+recovery-test recovery-corrupt-test: $(RECOVERY_ROOTFS) $(ESP_SERVER) $(ROOTFS_SERVER)
+
+recovery-test:
 	bash tools/test-ext2-repair.sh
 	@test "$$(tools/gen-limine-conf.sh server-installed | sed -n 's/^timeout: //p')" = 3
 	@tools/gen-limine-conf.sh server-installed | grep -q 'recovery.img'
 	bash tools/recovery-boot-test.sh
+
+recovery-corrupt-test:
+	bash tools/recovery-boot-test.sh --corrupt
 
 $(ESP_DESKTOP): $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BIN) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS) tools/gen-limine-conf.sh
 	$(call ESP_RULE,$@,installed)

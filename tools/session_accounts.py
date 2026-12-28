@@ -196,7 +196,7 @@ def check_accounts(image):
 
 
 @contextmanager
-def installed_primary(iso, code, variables, *, desktop=False, captures=None):
+def installed_primary(iso, code, variables, *, desktop=False, captures=None, journal=False):
     """Yield a private, stopped Setup installation before its first disk boot."""
     if not __debug__ or sys.version_info < (3, 11):
         raise SystemExit("Use Python 3.11+ without -O: installer assertions are required")
@@ -207,7 +207,7 @@ def installed_primary(iso, code, variables, *, desktop=False, captures=None):
         if not shutil.which(program):
             raise SystemExit(f"Missing prerequisite on PATH: {program}")
     args = argparse.Namespace(iso=iso, desktop=desktop, session=False, lifecycle=False,
-                              nvme4k=False, encrypted=False, journal=False, captures=captures)
+                              nvme4k=False, encrypted=False, journal=journal, captures=captures)
     with tempfile.TemporaryDirectory(prefix="lorica-accounts-") as tmp:
         work = Path(tmp)
         disk = work / "disk.raw"

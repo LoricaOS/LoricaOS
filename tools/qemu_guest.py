@@ -1,18 +1,26 @@
 """Shared QEMU console/monitor driver for the image tests."""
 import contextlib
+import signal
 import socket
 import subprocess
 import time
 
 
 class Guest:
-    def __init__(self, monitor, log, pid, *, started=None):
+    def __init__(self, monitor, log, pid, *, started=None, process=None):
         self.monitor = monitor
         self.log = log
         self.pid = pid
+        self._process = process
         self.offset = 0
         self.started = started
         self.poll_interval = .15
+
+    def power_cut(self):
+        """Kill and reap this guest without a monitor quit or guest shutdown."""
+        self._process.kill()
+        if self._process.wait(timeout=15) != -signal.SIGKILL:
+            raise RuntimeError("QEMU exited without the requested SIGKILL")
 
     def expect(self, text, timeout=150):
         until = time.monotonic() + timeout
@@ -106,11 +114,12 @@ def machine(directory, name, command, *, serial=False, stderr=None, power=False)
                     time.sleep(.05)
             else:
                 raise RuntimeError("QEMU monitor did not start")
-            vm = Guest(monitor, log, process.pid, started=started)
+            vm = Guest(monitor, log, process.pid, started=started, process=process)
             vm.read_prompt()
             yield vm, process.stdin
-            monitor.sendall(b"quit\n")
-            process.wait(timeout=15)
+            if process.returncode is None:  # power_cut already reaped its process
+                monitor.sendall(b"quit\n")
+                process.wait(timeout=15)
     finally:
         if process.poll() is None:
             process.kill()

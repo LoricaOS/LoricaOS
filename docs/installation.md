@@ -282,3 +282,32 @@ with Aegis 1.6.0 fail it. Use a verified local candidate for qualification.
 Use `--captures DIR` to keep Setup screenshots and `--jobs` for separate
 terminal checks. Use the [isolated catalog tests](desktop-distribution.md#isolated-end-to-end-test)
 for update interruption, rollback and completion on disposable server disks.
+
+### Offline repair and interrupted writes
+
+Run these from the repository root with the server ISO available. The recovery
+targets use the server root and EFI images directly. They default to one vCPU
+and accept `RECOVERY_CPUS=1` or `RECOVERY_CPUS=2`. Without the firmware pair
+they use `OVMF`, which defaults to `/usr/share/ovmf/OVMF.fd`.
+
+```sh
+export PATH="$PATH:/usr/sbin:/sbin"
+export OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+export OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+make recovery-test
+make recovery-test RECOVERY_CPUS=2
+make recovery-corrupt-test RECOVERY_CPUS=2
+python3 tools/test-power-loss.py build/loricaos-server.iso --code "$OVMF_CODE" --vars "$OVMF_VARS"
+```
+
+`recovery-corrupt-test` clears a user file's block and inode allocation bits
+and changes the ext2 free block count. It requires the guest to repair all
+three errors, then checks the file bytes and runs `e2fsck -fn`.
+
+The power-loss test uses Setup's experimental ext3 journal. It stages a
+committed transaction followed by two blocks without a commit record using
+`debugfs journal_write -c`. Only the committed change should survive replay.
+It then sends QEMU SIGKILL during a guest copy, after observing the destination
+inode grow on disk. Both cases boot the installed server, check preserved user
+data and run `e2fsck -fn`. The interrupted copy must be an exact, incomplete
+prefix of the source. SIGKILL leaves the host storage cache running.

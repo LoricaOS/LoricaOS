@@ -146,5 +146,8 @@ build/creator/archive-test
 
 The last two commands need host libarchive headers and a matching library.
 The archive test checks metadata, binary data, empty directories, duplicate
-names, cancellation and collision handling. The USB test independently reads
-the ejected FAT32 image and compares ZIP members to source bytes from the ISO.
+names, cancellation and collision handling. The USB test saves a unique comment
+at the start of `main.c` in Editor. After eject, it checks the FAT32 image and
+compares both a separate copy of the saved file and the ZIP member against
+the comment followed by the exact ISO template. The archived Makefile must
+still match the ISO byte for byte.
