@@ -92,6 +92,8 @@ def overlay(a, work):
             sources.append("-DLANTERN_BROWSER")
             if a.soak:
                 sources.append("-DLANTERN_SOAK")
+                if getattr(a, "allday", False):
+                    sources.append("-DLANTERN_ALLDAY")
                 if a.fault_recovery:
                     sources.append("-DLANTERN_FAULT_TEST")
                 hosts += "10.0.2.100 atlas.test birch.test\n"
