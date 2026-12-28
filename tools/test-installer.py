@@ -8,6 +8,7 @@ and --lifecycle to exercise cancellation, two disks and a second sign-in.
 """
 import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -23,6 +24,9 @@ import wave
 import zlib
 from job_control import check_session, interrupt, interrupt_started
 from qemu_guest import qemu
+
+
+CRYPTROOT_HEADER_SIZE = 4096
 
 
 def copy_partition(src, dst, start, length):
@@ -59,7 +63,34 @@ def copy_partition(src, dst, start, length):
                 pos += len(block)
 
 
-def check_disk(directory, disk, sector, encrypted, desktop):
+def cryptroot_key(src):
+    """Consume the LORICRY1 header written by libinstall/copy.c."""
+    header = src.read(CRYPTROOT_HEADER_SIZE)
+    assert len(header) == CRYPTROOT_HEADER_SIZE, "truncated cryptroot header"
+    magic, version, sectors, rounds, salt, verifier = struct.unpack_from("<8sIII16s32s", header)
+    assert (magic, version, sectors, rounds) == (b"LORICRY1", 1, 8, 100000), \
+        "unexpected cryptroot header"
+    # Changing the login password does not change the original unlock password.
+    key = hashlib.pbkdf2_hmac("sha256", b"testpass", salt, rounds, 64)
+    expected = hmac.digest(key, b"LoricaOS encrypted root", "sha256")
+    assert hmac.compare_digest(verifier, expected), "cryptroot test passphrase verification failed"
+    return key
+
+
+def transfer_cryptroot(src, dst, length, key, *, encrypt=False):
+    """XTS numbers 512-byte sectors from zero after the header, even on 4Kn."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    assert length > 0 and length % 512 == 0, "invalid cryptroot payload length"
+    aes = algorithms.AES(key)
+    for sector in range(length // 512):
+        data = src.read(512)
+        assert len(data) == 512, f"short cryptroot read at sector {sector}"
+        cipher = Cipher(aes, modes.XTS(sector.to_bytes(16, "little")))
+        ctx = cipher.encryptor() if encrypt else cipher.decryptor()
+        dst.write(ctx.update(data) + ctx.finalize())
+
+
+def check_disk(directory, disk, sector, encrypted, desktop, *, decrypt=False):
     size = disk.stat().st_size
     with disk.open("rb") as f:
         table = None
@@ -84,11 +115,17 @@ def check_disk(directory, disk, sector, encrypted, desktop):
         assert len({bytes(header[56:72]), entries[16:32], entries[144:160]}) == 3
         f.seek(start * sector)
         assert (f.read(8) == b"LORICRY1") == encrypted
-        if encrypted:
-            return  # Let the actual boot-time unlock and sign-in check the contents.
+        if encrypted and not decrypt:
+            return  # Layout only before the first encrypted boot.
         fs = directory / "root.ext2"
         length = (end + 1 - start) * sector
-        copy_partition(f, fs, start * sector, length)
+        if encrypted:
+            f.seek(start * sector)
+            key = cryptroot_key(f)
+            with fs.open("wb") as out:
+                transfer_cryptroot(f, out, length - CRYPTROOT_HEADER_SIZE, key)
+        else:
+            copy_partition(f, fs, start * sector, length)
         if size > 16 << 30:
             with fs.open("rb") as root:
                 root.seek(1028)
@@ -132,12 +169,17 @@ def boot(directory, args, live, *, network_profile=False, power=False):
             command += ["-drive", "if=none,id=keep,file=keep.raw,format=raw",
                         "-device", other + ",drive=keep"]
         command += ["-cdrom", str(args.iso.resolve()), "-boot", "order=d"]
-    else:
+    if not live or getattr(args, "live_uefi", False):
+        # Keep installed boots independent of any boot entries created by the ISO.
+        variables = "live-vars.fd" if live else "vars.fd"
+        if live:
+            shutil.copyfile(directory / "vars.fd", directory / variables)
+            print("installer: booting live ISO under OVMF UEFI")
         command += ["-drive", "if=pflash,unit=0,format=raw,readonly=on,file=code.fd",
-                    "-drive", "if=pflash,unit=1,format=raw,file=vars.fd"]
-        if network_profile:
-            command += ["-netdev", "user,id=lan,restrict=on,ipv6=off",
-                        "-device", "e1000,netdev=lan,id=card,mac=52:54:00:12:34:56"]
+                    "-drive", f"if=pflash,unit=1,format=raw,file={variables}"]
+    if not live and network_profile:
+        command += ["-netdev", "user,id=lan,restrict=on,ipv6=off",
+                    "-device", "e1000,netdev=lan,id=card,mac=52:54:00:12:34:56"]
     return qemu(directory, name, command, power=power, cpus=getattr(args, "cpus", 2))
 
 
@@ -850,6 +892,32 @@ def second_session(vm, args):
         time.sleep(.4)
 
 
+def check_lifecycle_disk(directory, disk, sector, args):
+    """Inspect the stopped disk independently after the second sign-in."""
+    from catalog_guest import file_bytes
+    fs = check_disk(directory, disk, sector, args.encrypted, args.desktop, decrypt=args.encrypted)
+    if fs is None:
+        raise RuntimeError("lifecycle: independent root filesystem inspection was skipped")
+    expected = b"riverdocument" if args.desktop else b"riverdocument\n"
+    assert file_bytes(fs, "home/river/untitled.txt") == expected, \
+        "lifecycle: /home/river/untitled.txt does not match the exact saved bytes"
+    if args.encrypted:
+        print("lifecycle: independent decrypted root check PASS (exact document bytes, live files absent)")
+    if args.settings:
+        prefs = file_bytes(fs, "home/river/.config/aegis/theme.conf")
+        assert b"light=on\n" in prefs and b"glass=1\n" in prefs
+        print("settings: PASS (installed account, panels and cold boot)")
+    if args.documents:
+        root = "home/river/journal/"
+        assert file_bytes(fs, root+"notes.txt") == b"morning\ncoffee\n"
+        assert file_bytes(fs, root+"review.txt") == b"revised\n"
+        assert file_bytes(fs, root+"archive/review.txt") == b"revised\n"
+        assert file_bytes(fs, root+"draft.txt") is None
+        assert file_bytes(fs, "home/river/old") is None
+        assert file_bytes(fs, "home/river/new") is None
+        print("documents: original and revision match exact bytes after reboot")
+
+
 def journal_fixture(directory, args, stage):
     """Operate only on this test's stopped, disposable installation. Stage
     an independent native transaction or verify its exact home bytes."""
@@ -858,31 +926,25 @@ def journal_fixture(directory, args, stage):
     start = 9 << 20
     key = None
     if args.encrypted:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
         with disk.open("rb") as f:
             f.seek(start)
-            header = f.read(4096)
-        assert header[:8] == b"LORICRY1"
-        key = hashlib.pbkdf2_hmac("sha256", b"testpass", header[20:36], 100000, 64)
-        start += 4096
-
-    def transfer(src, dst, count, encrypt):
-        if not key:
-            for _ in range(count // 8):
-                dst.write(src.read(4096))
-            return
-        aes = algorithms.AES(key)
-        for sector in range(count):
-            cipher = Cipher(aes, modes.XTS(sector.to_bytes(16, "little")))
-            ctx = cipher.encryptor() if encrypt else cipher.decryptor()
-            dst.write(ctx.update(src.read(512)) + ctx.finalize())
+            key = cryptroot_key(f)
+            start = f.tell()
 
     size = disk.stat().st_size
     sector = 4096 if args.nvme4k else 512
-    length = ((size - 16384 - sector - start) // 4096) * 8
+    length = ((size - 16384 - sector - start) // 4096) * 4096
+
+    def transfer(src, dst, encrypt):
+        if key is not None:
+            transfer_cryptroot(src, dst, length, key, encrypt=encrypt)
+        else:
+            for _ in range(length // 4096):
+                dst.write(src.read(4096))
+
     with disk.open("rb") as src, image.open("wb") as dst:
         src.seek(start)
-        transfer(src, dst, length, False)
+        transfer(src, dst, False)
     with image.open("rb") as f:
         f.seek(1024)
         sb = f.read(1024)
@@ -908,7 +970,7 @@ def journal_fixture(directory, args, stage):
         assert src.read(3) == b"old"
         src.seek(0)
         dst.seek(start)
-        transfer(src, dst, length, True)
+        transfer(src, dst, True)
 
 
 def offline_recovery(directory, args):
@@ -1035,24 +1097,7 @@ def run(args, directory):
             second_session(vm, args)
             if args.jobs:
                 check_session(vm, args.desktop, "river")
-        fs = check_disk(directory, disk, sector, args.encrypted, args.desktop)
-        if fs:
-            from catalog_guest import file_bytes
-            assert file_bytes(fs, "home/river/untitled.txt") == (
-                b"riverdocument" if args.desktop else b"riverdocument\n")
-            if args.settings:
-                prefs = file_bytes(fs, "home/river/.config/aegis/theme.conf")
-                assert b"light=on\n" in prefs and b"glass=1\n" in prefs
-                print("settings: PASS (installed account, panels and cold boot)")
-            if args.documents:
-                root = "home/river/journal/"
-                assert file_bytes(fs, root+"notes.txt") == b"morning\ncoffee\n"
-                assert file_bytes(fs, root+"review.txt") == b"revised\n"
-                assert file_bytes(fs, root+"archive/review.txt") == b"revised\n"
-                assert file_bytes(fs, root+"draft.txt") is None
-                assert file_bytes(fs, "home/river/old") is None
-                assert file_bytes(fs, "home/river/new") is None
-                print("documents: original and revision match exact bytes after reboot")
+        check_lifecycle_disk(directory, disk, sector, args)
         print("lifecycle: PASS (second disk-only sign-in, changed login, saved document, live files absent)")
     if args.catalog_desktop:
         from catalog_guest import test_catalog
@@ -1065,6 +1110,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     parser.add_argument("--desktop", action="store_true")
+    parser.add_argument("--live-uefi", action="store_true",
+                        help="boot the live ISO under OVMF UEFI (default BIOS), then the disk under UEFI")
     parser.add_argument("--cpus", type=int, choices=(1, 2), default=2,
                         help="virtual CPUs for both live and installed boots (default 2)")
     parser.add_argument("--audio", action="store_true",
@@ -1083,7 +1130,7 @@ if __name__ == "__main__":
     parser.add_argument("--journal", action="store_true",
                         help="opt in to the experimental ext3 system volume")
     parser.add_argument("--replay", choices=("boot","offline"),
-                        help="stage a pending journal in the stopped test installation")
+                        help="stage a pending journal for boot replay or server-only offline recovery")
     parser.add_argument("--signin-boots", type=int, default=1, metavar="N",
                         help="require N consecutive disk-only sign-ins on the same installation")
     parser.add_argument("--boot-timings", type=Path, metavar="FILE",
@@ -1113,6 +1160,9 @@ if __name__ == "__main__":
     parser.add_argument("--code", type=Path, default="/usr/share/OVMF/OVMF_CODE_4M.fd")
     parser.add_argument("--vars", type=Path, default="/usr/share/OVMF/OVMF_VARS_4M.fd")
     options = parser.parse_args()
+    if options.desktop and options.replay == "offline":
+        parser.error("desktop offline journal replay is unsupported. "
+                     "Use --journal --replay offline on server or --desktop --journal --replay boot on desktop.")
     if options.boot_timings and (not options.desktop or options.lifecycle):
         parser.error("--boot-timings requires --desktop without --lifecycle")
     if options.boot_baseline and (not options.boot_timings or not options.boot_baseline.is_file()
@@ -1137,9 +1187,8 @@ if __name__ == "__main__":
     if options.signin_boots<1 or (options.signin_boots>1 and
                                  (options.lifecycle or options.jobs or options.catalog_desktop)):
         parser.error("--signin-boots needs a positive count; repeats require a sign-in-only run")
-    if options.replay and (not options.journal or options.large_disk or
-                           (options.replay=="offline" and options.desktop)):
-        parser.error("--replay needs --journal, normal-size disk, and server for offline recovery")
+    if options.replay and (not options.journal or options.large_disk):
+        parser.error("--replay needs --journal and a normal-size disk")
     if options.large_disk and (options.encrypted or options.catalog_desktop):
         parser.error("--large-disk requires plaintext offline inspection without catalog staging")
     if options.settings and (not options.desktop or not options.lifecycle or options.encrypted):
@@ -1155,5 +1204,12 @@ if __name__ == "__main__":
     if options.catalog_desktop and (options.desktop or options.encrypted or options.lifecycle
                                     or not options.catalog_desktop.is_file()):
         parser.error("--catalog-desktop requires a desktop ISO and plaintext server setup")
+    if options.encrypted and (options.lifecycle or options.replay):
+        try:
+            from cryptography.hazmat.primitives.ciphers import modes
+        except ImportError:
+            parser.error("encrypted lifecycle and replay inspection require Python cryptography")
+        if not hasattr(modes, "XTS"):
+            parser.error("encrypted lifecycle and replay inspection require cryptography with AES-XTS")
     with tempfile.TemporaryDirectory() as tmp:
         run(options, Path(tmp))

@@ -208,7 +208,8 @@ growing into free space does not securely erase prior disk contents.
 ## Repeatable tests
 
 Run from the LoricaOS tree. The integration tests require Python 3.11+,
-QEMU x86-64, e2fsprogs and a matching OVMF code/variables pair. Override
+QEMU x86-64, e2fsprogs and a matching OVMF code/variables pair. Encrypted
+lifecycle and replay tests also require the Python `cryptography` package. Override
 `--code` and `--vars` for nonstandard paths. The tests create a temporary
 192 MiB file by default, never accept a host disk as the destination, disable networking,
 and reboot without the CD-ROM. Use only locally built, disposable test images.
@@ -216,6 +217,21 @@ Run `make lifecycle-test` for all four guest commands against existing ISOs.
 Override `LIFECYCLE_SERVER`, `LIFECYCLE_DESKTOP` and
 `OVMF_ARGS='--code PATH --vars PATH'` for local preview artifacts and firmware.
 The target deliberately does not rebuild the images.
+
+By default the live ISO boots under BIOS. To qualify the live installer
+under OVMF UEFI, run either command below. Setup installs to a disposable
+disk, then the test removes the ISO and boots the disk under UEFI with a
+fresh copy of the firmware variables.
+
+```sh
+python3 tools/test-installer.py build/loricaos-server.iso --live-uefi
+python3 tools/test-installer.py build/loricaos-desktop.iso --desktop --live-uefi
+```
+
+For journal replay, use `--journal --replay offline` on server and
+`--desktop --journal --replay boot` on desktop. Server also supports boot
+replay. **Desktop offline journal replay is unsupported** in the installer
+test because the offline recovery sequence uses the installed server menu.
 
 ```sh
 python3 user/tests/auth-migration/run.py
@@ -230,6 +246,7 @@ python3 tools/test-installer.py build/loricaos-desktop.iso --desktop --audio --c
 python3 tools/test-installer.py build/loricaos-desktop.iso --lifecycle --desktop --settings --documents
 python3 tools/test-installer.py build/loricaos-desktop.iso --lifecycle --desktop --encrypted
 python3 tools/test-installer.py build/loricaos-desktop.iso --journal --desktop --lifecycle --documents
+python3 tools/test-installer.py build/loricaos-desktop.iso --desktop --journal --replay boot
 python3 tools/test-installer.py build/loricaos-server.iso --journal --encrypted --nvme4k --replay boot
 python3 tools/test-installer.py build/loricaos-server.iso --journal --encrypted --nvme4k --replay offline
 ```
@@ -272,7 +289,12 @@ after the install, then boots with only the target. The first session saves
 `/home/river/untitled.txt` in Editor or the console, changes the login and
 syncs. A fresh QEMU process must unlock an encrypted disk with the original
 password, sign in with the new one, read the file and find no live home,
-autologin or installer. Plain disks also get byte comparisons and `e2fsck -fn`.
+autologin or installer. After that VM stops, the host extracts the root
+partition, decrypting encrypted volumes with the original test passphrase.
+For both profiles it runs `e2fsck -fn` and uses `debugfs` to check that live
+files are absent and the saved bytes match `riverdocument` exactly, with a
+trailing newline only on server. Skipping this inspection fails the test.
+
 On the plaintext desktop, `--documents` additionally replaces a file and
 unlinks its replacement. After each `sync` the driver pauses the VM and
 checks an extracted partition copy, then resumes it. The second boot

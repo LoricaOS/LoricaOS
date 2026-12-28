@@ -131,6 +131,9 @@ The combined local media are in `build/v2/storage-e/candidate/`. Checks:
 Use Python without `-O`, QEMU, matching UEFI firmware, e2fsprogs, mtools,
 a FAT checker, exFAT utilities and Python `cryptography`. All writable
 guest media are disposable files created by the tests.
+Desktop offline journal replay is unsupported in the installer test.
+Use `--desktop --journal --replay boot` on desktop. Server supports both
+`--journal --replay offline` and `--journal --replay boot`.
 
 ```sh
 # LoricaOS; add --code and --vars to installer tests for non-default firmware.

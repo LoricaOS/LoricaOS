@@ -61,6 +61,9 @@ See `docs/storage.md` in Aegis for the disk contract. Use matching QEMU
 firmware (`--code` and `--vars`), e2fsprogs including `debugfs journal_write`,
 mtools and `mkfs.exfat`/`fsck.exfat`. The encrypted replay test additionally
 uses Python `cryptography` for independent sector encryption and decryption.
+Desktop offline journal replay is unsupported in the installer test.
+Use `--desktop --journal --replay boot` on desktop. Server supports both
+`--journal --replay offline` and `--journal --replay boot`.
 
 ```sh
 # LoricaOS
