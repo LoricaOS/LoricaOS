@@ -466,6 +466,9 @@ int main(int argc, char **argv)
     mouse(LUMEN_MOUSE_WHEEL, 200, 300, 0, -2);
     lantern_msg m = expect(L_SCROLL);
     assert(m.value == 2 && m.x == 200 && m.y == 248);
+    mouse(LUMEN_MOUSE_WHEEL, 200, 300, 0, 2);
+    m = expect(L_SCROLL);
+    assert(m.value == -2 && m.x == 200 && m.y == 248);
     mouse(LUMEN_MOUSE_MOVE, 639, 451, 0, 0);
     m = expect(L_MOVE);
     assert(m.x == 639 && m.y == 399);

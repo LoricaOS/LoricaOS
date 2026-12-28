@@ -483,9 +483,23 @@ int run_browser(WebKitWebView *view, GMainLoop *loop, const char *url, int fd, u
     g_signal_connect(webkit_web_view_get_back_forward_list(view), "changed",
                      G_CALLBACK(history_changed), loop);
     g_signal_connect(platform, "buffer-rendered", G_CALLBACK(rendered), loop);
+    WebKitSettings *settings = webkit_web_view_get_settings(view);
+    /* After a process swap the headless view can present only visible
+     * snapshots. Keep wheel scrolling on the page thread so it updates
+     * the same scroll position that those snapshots paint. Discrete
+     * mouse ticks need no compositor-driven animation. */
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    WebKitFeature *threaded = webkit_feature_list_find(features, "ThreadedScrolling");
+    if (threaded)
+        webkit_settings_set_feature_enabled(settings, threaded, FALSE);
+    webkit_feature_list_unref(features);
+    webkit_settings_set_enable_smooth_scrolling(settings, FALSE);
+    /* There is no native window manager to focus a headless WPEView. */
+    wpe_view_focus_in(platform);
     g_timeout_add(16, tick, loop);
     navigate(url);
     g_main_loop_run(loop);
+    wpe_view_focus_out(platform);
     /* Keep any remaining WebKit cleanup callbacks away from the shell
      * channel. A pending snapshot callback also checks page before use. */
     g_signal_handlers_disconnect_by_data(view, loop);

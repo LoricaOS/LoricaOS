@@ -25,7 +25,24 @@ static const struct capability ceiling[64] = {
 #endif
 };
 
-int main(void)
+#ifdef LANTERN_SOAK
+/* Only the broker samples system memory. No access to other tasks' /proc
+ * entries is required. Sequence numbers let the host detect lost records. */
+static void sample(const char *phase)
+{
+    static unsigned sequence;
+    unsigned free_kib;
+    FILE *file = fopen("/proc/meminfo", "r");
+    if (!file || fscanf(file, "MemTotal: %*u kB MemFree: %u kB", &free_kib) != 1) {
+        fprintf(stderr, "[LANTERN-QA] Missing MemFree\n");
+        _exit(1);
+    }
+    fclose(file);
+    fprintf(stderr, "[LANTERN-QA] sample %u %s %u KiB\n", ++sequence, phase, free_kib);
+}
+#endif
+
+static int launch(void)
 {
 #ifdef NATIVE_LIVE
     if (fetch_live_site()) {
@@ -73,12 +90,42 @@ int main(void)
     }
     fprintf(stderr, "[LANTERN-QA] Aegis masked spawn pid=%ld (restricted)\n", pid);
     int status;
+#ifdef LANTERN_SOAK
+    for (;;) {
+        pid_t done = waitpid((pid_t)pid, &status, WNOHANG);
+        if (done > 0) break;
+        if (done < 0 && errno != EINTR) return 1;
+        sample("running");
+        sleep(1);
+    }
+#else
     while (waitpid((pid_t)pid, &status, 0) < 0)
         if (errno != EINTR) return 1;
+#endif
     if (!WIFEXITED(status) || WEXITSTATUS(status)) {
         fprintf(stderr, "[LANTERN-QA] Launcher failed (wait status %d)\n", status);
         return 1;
     }
     fprintf(stderr, "[LANTERN-QA] Launcher exited successfully\n");
     return 0;
+}
+
+int main(void)
+{
+#ifdef LANTERN_SOAK
+    sleep(3); /* Let the desktop and startup chime settle. */
+    sample("baseline");
+    for (int i = 0; i < 2; ++i) {
+        if (launch()) return 1;
+        /* Helpers can outlive the launcher. The host checks their exits
+         * before accepting the settled sample or the next launch. */
+        for (int j = 0; j < 12; ++j) {
+            sleep(1);
+            sample(j == 11 ? "closed" : "closing");
+        }
+    }
+    return 0;
+#else
+    return launch();
+#endif
 }

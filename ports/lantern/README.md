@@ -39,11 +39,69 @@ The shell Makefile takes `MUSL_CC` and `GLYPH` overrides. The runner accepts
 `--build DIR` and `--cc PATH` for an external desktop build and static musl
 compiler. Use a fresh directory on each invocation, including previews.
 
+## Offline browser regression and soak
+
+On x86-64 Linux without the cross compiler, export `CC=gcc LD=ld` before
+staging the runtime and building the view. This works with GCC 14. Keep
+using the desktop's musl compiler for the shell and QA broker. For a
+read-only staged runtime, build the view separately and select it with
+`--view`. The soak also requires Pillow and OpenSSL 3 on the host.
+
+```sh
+export CC=gcc LD=ld
+runtime="$PWD/build/lantern/wpe"
+view="$PWD/build/lantern/lantern-view"
+SYSROOT="$runtime/sysroot" OUT="$view" sh ports/lantern/view/build.sh
+make -C ports/lantern/shell
+python3 -B ports/lantern/qa/test_soak.py
+python3 -B ports/lantern/qa/run.py browser build/lantern/short \
+  --kernel "$KERNEL" --runtime "$runtime" --view "$view" --soak
+python3 -B ports/lantern/qa/run.py browser build/lantern/long \
+  --kernel "$KERNEL" --runtime "$runtime" --view "$view" --soak --cycles 100
+```
+
+The default two cycles exercise 20 navigations and reloads, plus initial
+launch and one relaunch. Each cycle follows links between atlas.test and
+birch.test, uses Back and Forward, types into a form, reloads, maximizes
+and restores, opens a 404, and navigates out of the error via Ctrl+L.
+The first cycle also sends two real PS/2 wheel ticks each way on both
+long pages. The header reports the DOM wheel direction and scroll position.
+The test checks the direction indicator and tracks a color boundary in
+the page from 320 px up by at least 24 px and back to 320 px.
+
+Only the soak disk uses the fixture names and a temporary test CA in
+place of the public roots. QEMU restricts outbound networking and forwards
+10.0.2.100:443 to the local [HTTPS responder](qa/fixture.py). The browser
+still validates certificates and hostnames. Private keys stay in a temporary
+host directory and are removed after the run. Always build fresh soak media.
+The native development disk reserves an extra 256 MiB for workspace.
+
+Inspect `results.json`, `vm.log`, `qemu.log`, `fixture.log` and the PNGs.
+The runner keeps short-run captures, then updates `latest.png` during longer
+runs. Navigation records index the one-based samples. Compare the first
+`cross-site` record with later ones. `load_to_frame_ms` measures host time
+between observing WebKit's load start and the shell's first presentation
+for that document, polling serial every 50 ms. `trigger_to_frame_ms` also
+includes delays before WebKit reports the start. The 404 ends at the
+shell error instead. Each successful document must show its JS-painted
+color in Lumen. For a baseline comparison, repeat with the original
+`lantern-view` and the same `--ram` (3072 MiB by default, or 2048).
+Scroll and budget failures are recorded and fail the run after collection.
+
+The broker reads guest MemFree before spawning, once per guest second,
+and through 12 seconds after each launcher exit. The runner derives live
+process counts and browser PIDs from Aegis spawn, exec and exit records.
+It excludes thread forks. Missing samples, crashes, timeouts or leftover
+browser processes fail the test. Loss above 64 MiB fails against the end
+of cycle one during steady use and against the pre-launch baseline after
+each close. No process needs a new grant. Reading other processes' file
+descriptor tables would require PROC_READ and is outside these measurements.
+
 ## Native browsing
 
 * The [broker](qa/native.c) reads the initial address from the image.
   WebKit loads the actual HTTPS origin and its subresources. The browser
-  image includes no site fixture, relay or fixed demo address. It uses
+  image outside `--soak` includes no site fixture, relay or fixed demo address. It uses
   WebKit's normal TLS validation, the OS CA bundle and an ephemeral session.
   The [resolver](engine/nss_lorica.c) reads the guest's DHCP nameservers.
   It currently supports IPv4 and UDP DNS. Truncated replies fail.

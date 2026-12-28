@@ -2,12 +2,14 @@
 """Boot a disposable Stride desktop, never writing to the supplied images."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -37,8 +39,8 @@ def overlay(a, work):
             raise ValueError("Native mode requires --runtime, plus --site when offline")
         if a.mode != "native" and a.site:
             raise ValueError("A live native run takes no local site")
-        run(sys.executable, PORT/"engine/stage.py", "--mesa", "--check-view",
-            a.runtime/"lantern-view", a.runtime)
+        view = a.view or a.runtime/"lantern-view"
+        run(sys.executable, PORT/"engine/stage.py", "--mesa", "--check-view", view, a.runtime)
         shutil.copytree(a.runtime/"bundle", root)
         if a.mode == "native":
             (root/"lantern-site").mkdir()
@@ -61,19 +63,31 @@ def overlay(a, work):
     sources = [QA/"request.c", PORT/"view/frame.c"]
     if native:
         shutil.copy(PORT/"shell/launcher.elf", apps/"lantern")
-        shutil.copy(a.runtime/"lantern-view", apps/"lantern-view")
+        shutil.copy(view, apps/"lantern-view")
         programs.extend(("lantern", "lantern-view", "WPEWebProcess", "WPENetworkProcess", "WPEGPUProcess"))
         (caps.parent/"anchors").write_text("/lib64\n/usr/lib/x86_64-linux-gnu/wpe-webkit-2.0\n")
         sources = [QA/"native.c"]
         if a.mode == "browser":
             url = a.url if a.url is not None else "https://example.com/"
+            if a.soak:
+                import fixture
+                url = fixture.HOME
             if (not url.startswith("https://") or not urlsplit(url).hostname
                     or len(url.encode()) >= 1024 or any(c.isspace() or ord(c) < 32 for c in url)):
                 raise ValueError("Use an HTTPS URL shorter than 1024 bytes")
             (root/"etc/lantern-url").write_text(url + "\n")
             # Discard the demo site's fixed address in the disposable image.
-            (root/"etc/hosts").write_text("127.0.0.1 localhost\n")
+            hosts = "127.0.0.1 localhost\n"
             sources.append("-DLANTERN_BROWSER")
+            if a.soak:
+                sources.append("-DLANTERN_SOAK")
+                hosts += "10.0.2.100 atlas.test birch.test\n"
+                (root/"etc/nsswitch.conf").write_text("hosts: files\n")
+                store = root/fixture.CA.lstrip("/")
+                store.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(a.credentials/"ca.pem", store)
+                shutil.copy(QA/"fixture.py", work/"fixture.py")
+            (root/"etc/hosts").write_text(hosts)
         if a.mode == "native-live":
             sources.extend(("-DNATIVE_LIVE", QA/"live.c"))
     else:
@@ -112,11 +126,15 @@ def media(a, work):
     size = image.stat().st_size + sum(4096 + f.stat().st_size for f in files)
     size = (size + (1<<20) - 1) >> 20
     if a.mode in NATIVE:
+        size += 256  # MiB of workspace beyond the runtime on the disposable disk
         with image.open("r+b") as disk:
             disk.truncate(size << 20)
         run("e2fsck", "-pf", image)
         run("resize2fs", image, f"{size}M")
     lines = ["rm /etc/hosts"] if a.mode == "browser" else []
+    if a.soak:
+        import fixture
+        lines.append("rm " + fixture.CA)
     for f in files:
         name = "/" + str(f.relative_to(root))
         if not re.fullmatch(r'/[a-zA-Z0-9@+_.,/-]+', name) or f.is_symlink():
@@ -211,19 +229,26 @@ def verify(work, mode):
 
 def boot(a, work):
     nic = "none"
-    if a.mode in ("browser", "native-live"):
+    if a.soak:
+        nic = ("user,model=e1000,ipv6=off,restrict=on,"
+               f"guestfwd=tcp:10.0.2.100:443-cmd:python3 -B fixture.py {a.credentials}")
+    elif a.mode in ("browser", "native-live"):
         nic = "user,model=e1000,ipv6=off"
     elif a.mode not in NATIVE:
         restrict = "off" if a.mode == "live" else "on"
         nic = (f"user,model=e1000,ipv6=off,restrict={restrict},"
                "guestfwd=tcp:10.0.2.100:9923-cmd:python3 relay.py")
     cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-smp", "2",
-           "-m", "3072", "-vga", "std",
-           "-serial", "file:vm.log", "-no-reboot", "-nic", nic,
+           "-m", str(a.ram or 3072), "-vga", "std", "-nic", nic,
            "-object", "rng-random,id=rng0,filename=/dev/urandom",
            "-device", "virtio-rng-pci,rng=rng0", "-boot", "order=d", "-cdrom", "guest.iso",
            "-drive", "file=disk.img,if=none,id=root,format=raw,snapshot=on",
            "-device", "virtio-blk-pci,drive=root"]
+    if a.soak:
+        from soak import check_soak
+        check_soak(work, cmd, a.cycles or 2)
+        return
+    cmd.extend(("-serial", "file:vm.log", "-no-reboot"))
     log = work/"vm.log"
     log.touch()
     env = os.environ.copy()
@@ -287,8 +312,12 @@ if __name__ == "__main__":
     p.add_argument("--control", type=Path, default=OS/"build/lantern/control")
     p.add_argument("--site", type=Path, help="directory containing pinned index.html and s.js")
     p.add_argument("--runtime", type=Path, help="staged native --mesa directory with lantern-view")
+    p.add_argument("--view", type=Path, help="use a separately built lantern-view with --runtime")
     p.add_argument("--cc", default=os.getenv("MUSL_CC", str(OS/"build/musl-dynamic/usr/bin/musl-gcc")))
     scenarios = p.add_mutually_exclusive_group()
+    scenarios.add_argument("--soak", action="store_true", help="exercise offline HTTPS fixtures")
+    p.add_argument("--cycles", type=int, help="ten navigations per soak cycle (default 2, minimum 2)")
+    p.add_argument("--ram", type=int, choices=(2048, 3072), help="soak guest RAM in MiB (default 3072)")
     scenarios.add_argument("--recovery", action="store_true",
                            help="test a failed DNS lookup, a successful navigation and reload")
     scenarios.add_argument("--exercise", action="store_true",
@@ -297,6 +326,14 @@ if __name__ == "__main__":
     p.add_argument("--show", action="store_true", help="open a QEMU window instead of checking a screenshot")
     p.add_argument("--live-media", type=Path, help="reuse guest.iso and disk.img from a previous live run")
     args = p.parse_args()
+    if args.view and (not args.runtime or args.mode not in NATIVE):
+        p.error("--view requires a native runtime")
+    if args.soak and (args.mode != "browser" or args.show or args.url is not None or args.live_media):
+        p.error("--soak requires new automated browser media with local fixtures")
+    if not args.soak and (args.cycles is not None or args.ram):
+        p.error("--cycles and --ram require --soak")
+    if args.cycles is not None and args.cycles < 2:
+        p.error("Use at least two cycles for warm-up and measurement")
     if (args.exercise or args.recovery) and (args.mode != "browser" or args.show or args.url):
         p.error("Browser scenarios need an automated run starting at Example Domain")
     if args.url is not None and (args.mode != "browser" or args.live_media):
@@ -305,6 +342,19 @@ if __name__ == "__main__":
         p.error("--live-media requires live mode with the kernel and applications already on the media")
     out = args.output.resolve()
     out.mkdir(parents=True)
+    if args.soak:
+        import fixture
+        with tempfile.TemporaryDirectory(dir="/tmp") as keys:
+            args.credentials = Path(keys)
+            try:
+                fixture.prepare(args.credentials)
+                media(args, out)
+            except Exception as error:
+                (out/"results.json").write_text(json.dumps(dict(passed=False, error=str(error))) + "\n")
+                raise
+            boot(args, out)
+        print("PASS", args.mode, "soak")
+        sys.exit(0)
     if args.live_media:
         for name in ("guest.iso", "disk.img"):
             (out/name).symlink_to((args.live_media/name).resolve(strict=True))
