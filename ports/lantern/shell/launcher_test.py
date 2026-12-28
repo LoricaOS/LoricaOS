@@ -56,9 +56,11 @@ esac
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     target = root / "launcher"
+    (root / "proc").mkdir()
     subprocess.run([os.environ.get("HOST_CC", "cc"), "-std=gnu11",
                     "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     f'-DLANTERN_BIN="{root}"', f'-DLANTERN_RUNTIME="{root}"',
+                    f'-DLANTERN_PROC="{root}/proc"',
                     "launcher.c", "../view/frame.c", "-o", target], check=True)
     (root / "expected").write_bytes(b"process communication test")
     for filename, body in [("lantern-shell", SHELL), ("lantern-view", VIEW)]:
@@ -120,11 +122,17 @@ if 'LANTERN_SUPERVISOR' in os.environ:
         assert sys.argv[1] == 'https://example.org/last'
         channel.send(b'close')
 elif sys.argv[1].endswith('/first') and os.environ['CASE'] != 'orphan':
+    Path('previous').write_text(os.environ['HOME'])
     sys.exit(42)
 else:
     data = channel.recv(32)
     if os.environ['CASE'] != 'orphan':
         assert data == b'close'
+        assert not Path('proc/97/status').exists()
+        previous = Path(Path('previous').read_text())
+        assert not previous.exists() and str(previous) != os.environ['HOME']
+        for key in ('HOME', 'XDG_RUNTIME_DIR', 'XDG_CACHE_HOME'):
+            assert os.environ[key] == os.environ['HOME'] and Path(os.environ[key]).is_dir()
         Path('last').write_text(sys.argv[1])
 """)
             path.chmod(0o755)
@@ -143,7 +151,18 @@ else:
                 proc.communicate(timeout=5)
         assert not list(root.glob("lantern.*"))
         env["CASE"] = "restart"
-        subprocess.run(args, cwd=root, env=env, check=True, timeout=5)
+        # Keep a simulated orphan alive through the view and shell exits.
+        status = root / "proc/97/status"
+        status.parent.mkdir()
+        status.write_text("Name: WPEWebProcess\nState: S\nPPid: 1\n")
+        with subprocess.Popen(args, cwd=root, env=env) as proc:
+            for _ in range(200):
+                if (root/"previous").exists():
+                    break
+                time.sleep(.01)
+            time.sleep(.2)
+            status.unlink()
+            assert proc.wait(timeout=5) == 0
         assert (root/"last").read_text() == "https://example.org/last"
         assert not list(root.glob("lantern.*"))
 print("Lantern launcher passed success, cancellation, concurrent launch and failure cases")

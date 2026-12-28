@@ -143,7 +143,10 @@ The shell watches startup, load and first paint for 120 seconds, and loss
 of the view heartbeat for 45 seconds. The view checks for an unanswered
 web thread probe or fallback snapshot after 30 seconds. Static content
 does not have to repaint. Reload retries a failed page. If the view died,
-Reload starts a fresh window at the last address. The launcher waits up
+Reload starts a fresh window and private profile at the last address.
+Before relaunch the launcher checks for orphaned WPE helpers in `/proc`
+for up to ten seconds. This is best effort when process status is hidden.
+The launcher waits up
 to ten seconds for the view after the interactive shell closes. The launcher
 owns the lock and cleans up on normal exit. If it dies while the interactive
 shell is connected, the shell can release that run's lock on supervisor EOF.
@@ -165,9 +168,11 @@ stall can outlive the window.
   frame before returning ownership. Resizing, maximize, restore and snap
   update the WPE viewport and discard stale frames. A document number
   prevents delayed updates from keeping the previous page on screen.
-  The interactive context uses the document viewer cache model and keeps
-  history without caching live pages. Cross-site process swaps remain
-  enabled. New helpers can take several seconds to start under emulation.
+  The interactive context uses WPE's default cache model and keeps history
+  with the page cache disabled. Cross-site process swaps remain enabled.
+  WPE 2.54.6 exposes no public switch for process prewarming. Spare or
+  cached helpers can exceed the process and memory budgets, and new helpers
+  can take several seconds to start under emulation.
 * The shell supports US keyboard text, arrows and paired presses/releases.
   It has one resizable window, a 1,023-byte address limit and a 4,096-pixel
   per-axis viewport ceiling. The shared buffer limits practical viewports to

@@ -315,13 +315,13 @@ int main(int argc, char **argv)
     if (use_site)
         webkit_web_context_register_uri_scheme(webkit_web_context_get_default(),
                                                "lantern", serve_site, NULL, NULL);
-    /* In WPE 2.54 the cache model is global, but process cache capacity
-     * is fixed when the pool is constructed. Set it via the default context
-     * BEFORE creating the interactive pool. Keep cross-site swaps enabled. */
-    WebKitWebContext *defaults = webkit_web_context_get_default();
+    /* Keep the interactive pool private, with WPE's normal browser cache
+     * policy. The local fixture scheme belongs to the default context. */
+    WebKitWebContext *context = interactive ? webkit_web_context_new() :
+        g_object_ref(webkit_web_context_get_default());
     if (interactive)
-        webkit_web_context_set_cache_model(defaults, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
-    WebKitWebContext *context = interactive ? webkit_web_context_new() : g_object_ref(defaults);
+        fprintf(stderr, "[lantern-view] pid=%d cache model=%d\n",
+                (int)getpid(), webkit_web_context_get_cache_model(context));
 #ifdef LANTERN_FAULT_TEST
     webkit_web_context_set_web_process_extensions_directory(context, "/lib/lantern/qa");
 #endif

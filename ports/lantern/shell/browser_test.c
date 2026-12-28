@@ -11,6 +11,15 @@
 #include <stdio.h>
 #include <sys/wait.h>
 
+/* Linux silently ignores negative descriptors. Catch them before the
+ * host can hide a guest busy loop during backpressure or after EOF. */
+int __real_poll(struct pollfd *, nfds_t, int);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    for (nfds_t i = 0; i < count; ++i) assert(fds[i].fd >= 0);
+    return __real_poll(fds, count, timeout);
+}
+
 enum { BAR = 52 };
 static int desktop, view;
 

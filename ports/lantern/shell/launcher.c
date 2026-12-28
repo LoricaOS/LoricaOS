@@ -16,7 +16,11 @@
 #ifndef LANTERN_BIN
 #define LANTERN_BIN "/bin"
 #endif
-static char profile_path[] = LANTERN_RUNTIME "/lantern.XXXXXX";
+#ifndef LANTERN_PROC
+#define LANTERN_PROC "/proc"
+#endif
+#define PROFILE_TEMPLATE LANTERN_RUNTIME "/lantern.XXXXXX"
+static char profile_path[] = PROFILE_TEMPLATE;
 static char owner_path[] = SLOT_PREFIX "XXXXXX";
 static pid_t launcher;
 
@@ -162,6 +166,61 @@ static int new_viewport(void)
 #endif
 }
 
+/* Reaping the view does not reap its helpers. They become children of
+ * init and even a pending prewarm can still be starting. While we own
+ * the single Lantern slot, check for orphaned WPE helpers before retry.
+ * There is no need to signal or take control of any process. */
+static int helpers_exiting(void)
+{
+    DIR *dir = opendir(LANTERN_PROC);
+    if (!dir) return -1;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir))) {
+        const char *pid = ent->d_name;
+        if (!*pid || pid[strspn(pid, "0123456789")]) continue;
+        char path[sizeof(LANTERN_PROC) + 32];
+        if (snprintf(path, sizeof path, LANTERN_PROC "/%s/status", pid) >= (int)sizeof path)
+            continue;
+        FILE *file = fopen(path, "r");
+        if (!file) continue;
+        char line[256], name[128] = "", state = 0;
+        int parent = -1;
+        while (fgets(line, sizeof line, file)) {
+            if (sscanf(line, "Name: %127s", name) == 1) continue;
+            if (sscanf(line, "State: %c", &state) == 1) continue;
+            sscanf(line, "PPid: %d", &parent);
+        }
+        fclose(file);
+        const char *base = strrchr(name, '/');
+        base = base ? base + 1 : name;
+        if ((parent == 1 || parent == -1) && state != 'Z' &&
+            (!strcmp(base, "WPEWebProcess") || !strcmp(base, "WPENetworkProcess") ||
+             !strcmp(base, "WPENetworkProce"))) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static int replace_profile(void)
+{
+    int busy = helpers_exiting();
+    for (unsigned waits = 0; busy > 0 && waits < 100; ++waits) {
+        usleep(100000);
+        busy = helpers_exiting();
+    }
+    if (busy) fprintf(stderr, "[lantern] Could not confirm helper shutdown before relaunch\n");
+
+    char fresh[] = PROFILE_TEMPLATE;
+    if (!mkdtemp(fresh)) { perror("Lantern relaunch profile"); return -1; }
+    if (remove_profile(profile_path)) perror("Lantern old profile cleanup");
+    strcpy(profile_path, fresh);
+    return 0;
+}
+
 /* The shell has a separate route to the launcher after a view dies.
  * A retry always gets a fresh viewport and pair of endpoints. */
 static int supervise(const char *url, const char *profile, lantern_msg *retry)
@@ -305,6 +364,7 @@ int main(int argc, char **argv)
         char url[sizeof retry.text];
         const char *next = argv[1];
         while ((rc = supervise(next, profile_path, &retry)) == L_RELAUNCH) {
+            if (replace_profile()) { rc = 1; break; }
             strcpy(url, retry.text);
             next = url;
             fprintf(stderr, "[lantern] Relaunching at %s\n", next);

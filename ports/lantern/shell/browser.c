@@ -602,6 +602,7 @@ static void check_view(browser *b)
 
 static void disconnected(browser *b, int *channel)
 {
+    if (b->disconnected) return;
     close(*channel);
     *channel = -1;
     b->count = b->ack = b->saving = 0;
@@ -632,15 +633,28 @@ int browser_run(lumen_window_t *win, const char *url)
         /* Wait on both sources so a quiet desktop never stalls a page and
          * a busy page never starves the desktop. Queue bounded input while
          * the renderer starts up, retaining each frame ACK on EAGAIN. */
-        struct pollfd fds[] = {
-            { .fd=b->count ? -1 : win->fd, .events=POLLIN },
-            { .fd=channel, .events=POLLIN | ((b->count || b->ack) ? POLLOUT : 0) },
-            { .fd=supervisor, .events=POLLIN }
-        };
-        int n = poll(fds, 3, 1000);
+        /* Aegis can report events even for fd -1. Omit disabled
+         * sources entirely, including the desktop under backpressure. */
+        struct pollfd fds[3];
+        nfds_t count = 0;
+        struct pollfd *desktop = NULL, *view = NULL, *control = NULL;
+        if (!b->count) {
+            desktop = &fds[count++];
+            *desktop = (struct pollfd){ .fd=win->fd, .events=POLLIN };
+        }
+        if (channel >= 0) {
+            view = &fds[count++];
+            *view = (struct pollfd){ .fd=channel,
+                .events=POLLIN | ((b->count || b->ack) ? POLLOUT : 0) };
+        }
+        if (supervisor >= 0) {
+            control = &fds[count++];
+            *control = (struct pollfd){ .fd=supervisor, .events=POLLIN };
+        }
+        int n = poll(fds, count, 1000);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) break;
-        if (fds[2].revents) {
+        if (control && control->revents) {
             /* The launcher normally waits for us before closing this socket.
              * Only remove the slot if we can claim this run's marker. */
             const char *owner = getenv("LANTERN_SLOT");
@@ -650,11 +664,11 @@ int browser_run(lumen_window_t *win, const char *url)
                 rmdir(LOCK_PATH);
             break;
         }
-        if (fds[1].revents & (POLLERR|POLLHUP|POLLNVAL)) disconnected(b, &channel);
-        if (fds[0].revents) {
+        if (view && (view->revents & (POLLERR|POLLHUP|POLLNVAL))) disconnected(b, &channel);
+        if (desktop && desktop->revents) {
             lumen_event_t e;
             int got = lumen_poll_event(win->fd, &e);
-            if (got < 0 || (!got && (fds[0].revents & (POLLERR|POLLHUP|POLLNVAL)))) break;
+            if (got < 0 || (!got && (desktop->revents & (POLLERR|POLLHUP|POLLNVAL)))) break;
             if (got) {
                 if (e.type == LUMEN_EV_CLOSE_REQUEST) {
                     if (b->disconnected) { rc = 0; break; }
@@ -694,7 +708,7 @@ int browser_run(lumen_window_t *win, const char *url)
             }
             b->count = 0;
         } else {
-            if (fds[1].revents & POLLIN) frame = receive(b, channel, shared, win);
+            if (view && (view->revents & POLLIN)) frame = receive(b, channel, shared, win);
             if (frame < 0 || flush(b, channel) < 0) {
                 disconnected(b, &channel);
                 frame = 0;

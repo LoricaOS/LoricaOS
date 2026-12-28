@@ -26,7 +26,7 @@ test:
 	  -fno-omit-frame-pointer -DLANTERN_RUNTIME="\"$$dir\"" \
 	  -I$(GLYPH) browser_test.c browser.c $(GLYPH)/controls.c \
 	  $(GLYPH)/layout.c $(GLYPH)/draw.c $(GLYPH)/font.c $(GLYPH)/theme.c \
-	  -lm -o "$$dir/browser-test"; \
+	  -Wl,--wrap=poll -lm -o "$$dir/browser-test"; \
 	"$$dir/browser-test" "$$dir/pixels" "$(OS)/assets/LoricaSans-Regular.ttf"
 	HOST_CC="$(HOST_CC)" python3 launcher_test.py
 
