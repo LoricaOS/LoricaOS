@@ -1,4 +1,5 @@
-CC         = musl-gcc
+MUSL_DIR   = ../../../build/musl-dynamic
+CC         = $(MUSL_DIR)/usr/bin/musl-gcc
 CFLAGS     = -O2 -fno-pie -Wall
 TARGET     = libauth.a
 SRCS       = auth.c

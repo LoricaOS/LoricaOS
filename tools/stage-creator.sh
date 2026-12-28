@@ -9,7 +9,7 @@ tcc=$DEPS/tinycc-a338258
 gnu=$DEPS/make-4.4
 test -s "$SDK/lib/libglyph.a" && test -s "$SYSROOT/lib/libc.a" || exit 1
 mkdir -p "$out"/{apps/developer,bin,etc/aegis/caps.d,usr/include/glyph,usr/local/lib/tcc/include,usr/lib,usr/share/developer,usr/share/licenses/creator}
-flags=(-O2 -std=gnu11 -Wall -Wextra -I"$SDK/include")
+flags=(-O2 -std=gnu11 -fno-pie -no-pie -Wall -Wextra -I"$SDK/include")
 "$CC" "${flags[@]}" -I"$arc/libarchive" -Wl,--gc-sections user/bin/archive/{main,pack}.c \
     "$SDK/lib/libglyph.a" "$arc/.libs/libarchive.a" "$DEPS/zstatic/libz.a" -lm -o "$out/bin/archive"
 "$CC" "${flags[@]}" user/bin/developer/main.c "$SDK/lib/libglyph.a" -lm -o "$out/bin/developer"

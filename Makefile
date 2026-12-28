@@ -66,6 +66,7 @@ $(KERNEL_STRIPPED): KERNEL_VERSION tools/kernel.sha256 tools/fetch-kernel.sh
 # ── User program builds ─��──────────────────────────────────���────────────────
 # musl shared library (dynamic linker)
 MUSL_BUILT = build/musl-dynamic/usr/lib/libc.so
+MUSL_GCC   = $(CURDIR)/build/musl-dynamic/usr/bin/musl-gcc
 
 build/musl-dynamic/usr/lib/libc.so:
 	bash tools/build-musl.sh
@@ -95,6 +96,8 @@ endef
 $(foreach p,$(SIMPLE_USER_PROGS),$(eval $(call SIMPLE_USER_RULE,$(p))))
 
 user/bin/stsh/stsh.elf user/bin/login/login.elf: user/lib/libinstall/admin_targets.h
+user/bin/login/login.elf: user/lib/libauth/libauth.a
+
 user/lib/compute/libcompute.a: $(wildcard user/lib/compute/*.[ch]) user/lib/compute/Makefile $(MUSL_BUILT)
 	$(MAKE) -C user/lib/compute
 
@@ -123,13 +126,13 @@ user/bin/stsh/stsh.elf user/bin/login/login.elf user/bin/shell/shell.elf user/bi
 user/bin/ip/ip.elf: user/lib/netcfg.h
 
 build/ffmpeg-install/lib/libavformat.a: tools/build-ffmpeg.sh tools/fetch-ffmpeg.sh $(MUSL_BUILT)
-	CC="$(CURDIR)/build/musl-dynamic/usr/bin/musl-gcc" bash tools/build-ffmpeg.sh
+	CC="$(MUSL_GCC)" bash tools/build-ffmpeg.sh
 
 user/bin/ffsmoke/ffsmoke.elf: $(MUSL_BUILT) user/bin/ffsmoke/main.c user/bin/ffsmoke/Makefile build/ffmpeg-install/lib/libavformat.a
 	$(MAKE) -C user/bin/ffsmoke
 
 # Programs with non-.elf output names
-user/bin/vigil/vigil: user/bin/vigil/main.c $(MUSL_BUILT)
+user/bin/vigil/vigil: user/bin/vigil/main.c user/bin/vigil/Makefile $(MUSL_BUILT)
 	$(MAKE) -C user/bin/vigil
 
 user/bin/vigictl/vigictl: user/bin/vigictl/main.c $(MUSL_BUILT)
@@ -206,14 +209,14 @@ build/cpptest: user/bin/cpptest/main.cpp tools/setup-cxx-toolchain.sh
 	$(CXX_AEGIS) $(CXX_FLAGS_AEGIS) -o $@ $<
 
 # Static fallback shell
-user/bin/shell/shell.elf: user/bin/shell/main.c user/bin/shell/Makefile
+user/bin/shell/shell.elf: user/bin/shell/main.c user/bin/shell/Makefile $(MUSL_BUILT)
 	$(MAKE) -C user/bin/shell
 
 # Libraries
 user/lib/glyph/libglyph.a: $(wildcard user/lib/glyph/*.c user/lib/glyph/*.h) $(MUSL_BUILT)
 	$(MAKE) -C user/lib/glyph
 
-user/lib/libauth/libauth.a: user/lib/libauth/auth.c user/lib/libauth/auth.h
+user/lib/libauth/libauth.a: user/lib/libauth/auth.c user/lib/libauth/auth.h user/lib/libauth/Makefile $(MUSL_BUILT)
 	$(MAKE) -C user/lib/libauth
 
 user/lib/libinstall/libinstall.a: $(wildcard user/lib/libinstall/*.c user/lib/libinstall/*.h) user/lib/libinstall/Makefile tools/fetch-installer-zlib.sh $(MUSL_BUILT) build/bearssl-install/lib/libbearssl.a
@@ -249,11 +252,11 @@ user/bin/gui-installer/gui-installer.elf: user/bin/gui-installer/Makefile \
 	$(MAKE) -C user/bin/gui-installer
 
 # BearSSL + curl (external builds)
-build/bearssl-install/lib/libbearssl.a:
-	bash tools/build-bearssl.sh
+build/bearssl-install/lib/libbearssl.a: $(MUSL_BUILT)
+	CC="$(MUSL_GCC)" bash tools/build-bearssl.sh
 
-build/curl/curl: build/bearssl-install/lib/libbearssl.a
-	bash tools/build-curl.sh
+build/curl/curl: build/bearssl-install/lib/libbearssl.a $(MUSL_BUILT)
+	CC="$(MUSL_GCC)" bash tools/build-curl.sh
 
 curl_bin: build/curl/curl
 
@@ -740,7 +743,7 @@ desktop-rehearsal: check-rehearsal-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_F
 # image build and put both the overlay and the ISO under a private prefix.
 .PHONY: creator-iso
 CREATOR_PACKAGES ?= $(CURDIR)/build/creator/packages
-CREATOR_CC ?= $(CURDIR)/build/musl-dynamic/usr/bin/musl-gcc
+CREATOR_CC ?= $(MUSL_GCC)
 CREATOR_SYSROOT ?= $(CURDIR)/build/musl-dynamic/usr
 creator-iso: $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_TOOLS) build/lorica-release.db
 	python3 tools/desktop_packages.py creator "$(CREATOR_PACKAGES)"
