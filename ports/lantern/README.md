@@ -168,7 +168,7 @@ stall can outlive the window.
   frame before returning ownership. Resizing, maximize, restore and snap
   update the WPE viewport and discard stale frames. A document number
   prevents delayed updates from keeping the previous page on screen.
-  The interactive context uses WPE's default cache model and keeps history
+  The interactive context uses the document viewer cache model and keeps history
   with the page cache disabled. Cross-site process swaps remain enabled.
   WPE 2.54.6 exposes no public switch for process prewarming. Spare or
   cached helpers can exceed the process and memory budgets, and new helpers
