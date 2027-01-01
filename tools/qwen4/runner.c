@@ -3,6 +3,7 @@
  * remaining greedy steps. Keep model loading and console I/O separate. */
 #define _POSIX_C_SOURCE 200809L
 #include <llama.h>
+#include <ggml-cpu.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include "spec.h"
+#include "greedy.h"
 #include "spec-learn.h"
 #include "spec-pointer.h"
 #ifdef LORICA_Q4_GPU
@@ -57,6 +59,8 @@ bool __wrap_llamafile_sgemm(const struct ggml_compute_params *params,
                             const void *a, int64_t lda, const void *b, int64_t ldb,
                             void *c, int64_t ldc, int ta, int tb, int tc)
 {
+    if (n == 1 && q8_verify(params, m, n, k, a, lda, b, ldb, c, ldc, ta, tb, tc))
+        return true;
     if (n == atomic_load_explicit(&verify_columns, memory_order_relaxed)) {
         bool handled = q8_verify(params, m, n, k, a, lda, b, ldb, c, ldc, ta, tb, tc);
         if (handled && !params->ith)
@@ -146,7 +150,13 @@ static bool evaluate(struct llama_context *ctx, struct llama_batch_ext *batch,
 #ifdef LORICA_Q4_SGEMM_WRAP
     atomic_store_explicit(&verify_columns, all_logits && n > 1 ? n : 0, memory_order_relaxed);
 #ifdef LORICA_Q4_GPU
-    lorica_expert_window(all_logits && n > 1 ? n : 0);
+#ifdef LORICA_Q4_EXTENDED
+    const char *force = !all_logits && n > 1 ? getenv("GGML_CPU_TILED_MM_FORCE") : NULL;
+    if (!all_logits && n > 1 && (!force || atoi(force) != 1))
+        lorica_expert_prefill(n);
+    else
+#endif
+        lorica_expert_window(all_logits && n > 1 ? n : 0);
 #endif
 #endif
     return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
@@ -154,17 +164,7 @@ static bool evaluate(struct llama_context *ctx, struct llama_batch_ext *batch,
 
 static int greedy(struct llama_context *ctx, int row, int vocab_size)
 {
-    const float *logits = llama_get_logits_ith(ctx, row);
-    if (!logits || vocab_size <= 0)
-        return -1;
-    int best = 0;
-    for (int i = 0; i < vocab_size; ++i) {
-        if (!isfinite(logits[i]))
-            return -1;
-        if (logits[i] > logits[best])
-            best = i;
-    }
-    return best;
+    return greedy_token(llama_get_logits_ith(ctx, row), vocab_size);
 }
 
 #ifdef LORICA_Q4_DFLASH
@@ -362,6 +362,7 @@ static bool run_prompt(struct llama_model *model, const char *prompt, int steps,
     const struct llama_vocab *vocab = llama_model_get_vocab(model);
     int vocab_size = llama_vocab_n_tokens(vocab);
     struct llama_context *ctx = NULL;
+    ggml_threadpool_t pool = NULL;
     struct llama_batch_ext *batch = NULL;
     bool use_df = prior && prior->dflash;
 #ifdef LORICA_Q4_DFLASH
@@ -394,12 +395,20 @@ static bool run_prompt(struct llama_model *model, const char *prompt, int steps,
             llama_n_ubatch(ctx) == BATCH && llama_n_threads(ctx) == threads &&
             llama_n_threads_batch(ctx) == threads, "context or thread settings");
     REQUIRE(llama_n_rs_seq(ctx) == (unsigned)capacity, "recurrent rollback unsupported");
+    /* The draft and target graphs run in sequence. Without an attached
+     * pool GGML starts and joins a fresh set of workers on every graph. */
+    struct ggml_threadpool_params tp = ggml_threadpool_params_default(threads);
+    pool = ggml_threadpool_new(&tp);
+    REQUIRE(pool, "CPU worker pool");
+    llama_attach_threadpool(ctx, pool, NULL);
     batch = llama_batch_ext_init(ctx);
     llama_memory_t mem = llama_get_memory(ctx);
     REQUIRE(batch && mem, "batch or state");
 #ifdef LORICA_Q4_DFLASH
-    if (use_df)
+    if (use_df) {
         REQUIRE(dflash_init(&dr, &prior->df, ctx, cp), "DFlash context or feature tap");
+        llama_attach_threadpool(dr.ctx, pool, NULL);
+    }
 #endif
     printf("[Q4] cpu threads=%d context=%d batch=%d steps=%d rounds=%d\n",
            threads, CONTEXT, BATCH, steps, rounds);
@@ -609,6 +618,7 @@ out:
     free(live);
     if (batch) llama_batch_ext_free(batch);
     if (ctx) llama_free(ctx);
+    if (pool) ggml_threadpool_free(pool);
     return ok;
 }
 

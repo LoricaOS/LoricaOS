@@ -31,6 +31,7 @@
 
 enum {
     SYS_PROJECTION = 527, SYS_BATCH = 532, SYS_CHAIN = 533, NV_Q4_K = 0x102, NV_Q8_0 = 4,
+    NV_BF16 = 5, BF16_TILES = 4,
     HIDDEN = 2048, FFN = 512, EXPERTS = 256, TOP = 8, BANKS = 40 * 3,
     CHAIN_TOKENS = 9, CHAIN_ROUTES = CHAIN_TOKENS * TOP, MAX_PREFILL = 64,
     EXPERT_BYTES = HIDDEN * FFN / 256 * 144,
@@ -40,13 +41,23 @@ enum {
     // complete 960-row tiles are uploaded. Reserve room for the drafter.
     DENSE_LIMIT = (LORICA_DENSE_MIB << 20) / DENSE_BYTES,
     TILES = DENSE_LIMIT < 248320 / DENSE_ROWS ? DENSE_LIMIT : 248320 / DENSE_ROWS,
-    WIDE_LAYERS = 40, WIDE_TILES = 12288 / DENSE_ROWS,
-    WIDE_LIMIT = 30 * WIDE_TILES + 10 * (8192 / DENSE_ROWS), DRAFT_TILES = 70,
+    WIDE_TILES = 12288 / DENSE_ROWS,
+#ifdef LORICA_Q4_EXTENDED
+    // The PLE key projection is also 2048 x 8192. Each layer adds an
+    // attention output and both halves of the Q8 HC projection.
+    WIDE_LAYERS = 41 + 3*40, KEY_TILES = 8192 / DENSE_ROWS,
+    EXTRA_TILES = 40 * (2048/480 + 260/240), SHORT_LIMIT = 40 * (8192/960),
+    DRAFT_TILES = 160, POOL_MIB = 2560, BF16_LAYERS = 82,
+#else
+    WIDE_LAYERS = 40, KEY_TILES = 0, EXTRA_TILES = 0, SHORT_LIMIT = 0, DRAFT_TILES = 70, POOL_MIB = 1536, BF16_LAYERS = 0,
+#endif
+    WIDE_LIMIT = 30 * WIDE_TILES + 10 * (8192 / DENSE_ROWS) + KEY_TILES,
 };
 _Static_assert(DENSE_BYTES <= (2 << 20), "Aegis projection upload limit");
 _Static_assert(SLOTS * BANKS <= 8192 && TILES <= 4096, "Aegis projection handle limit");
 _Static_assert(LORICA_EXPERT_MIB <= 4608 &&
-               (uint64_t)(TILES + WIDE_LIMIT + DRAFT_TILES)*DENSE_BYTES <= (1536ull << 20),
+               (uint64_t)(TILES + WIDE_LIMIT + EXTRA_TILES + DRAFT_TILES + SHORT_LIMIT/8)*DENSE_BYTES <=
+                   ((uint64_t)(POOL_MIB - BF16_LAYERS*BF16_TILES) << 20),
                "Aegis heap limits");
 
 struct wide_matrix {
@@ -73,13 +84,19 @@ struct bank {
 };
 
 static struct {
-    int enabled, error, window;
+    int enabled, error, window, prompt;
+    uint64_t prompt_calls, prompt_routes, prompt_tokens;
+    unsigned prompt_max;
     uint32_t lease;
     struct bank banks[BANKS];
     const void *output;
     struct wide_matrix wide[WIDE_LAYERS];
-    uint64_t wide_hits, wide_inserts;
+    struct wide_matrix bf16[BF16_LAYERS ? BF16_LAYERS : 1];
+    uint64_t bf16_calls, bf16_hits, bf16_inserts;
+    uint64_t wide_hits, wide_inserts, extra_hits, extra_inserts;
+    uint64_t short_hits, short_inserts;
     uint64_t wide_windows, wide_columns, wide_tiles;
+    uint64_t prefill_windows, prefill_columns, prefill_tiles;
 #ifdef LORICA_Q4_Q8_WINDOW
     uint64_t window_calls, window_columns, window_tiles;
     unsigned window_max_columns;
@@ -93,8 +110,8 @@ static struct {
     uint64_t multi_calls, multi_routes, multi_tokens;
     unsigned multi_max_tokens, multi_max_routes;
 #ifdef LORICA_Q4_CHECK
-    float worst[3];
-    unsigned verified[3];
+    float worst[4];
+    unsigned verified[4];
 #endif
 } cache;
 
@@ -168,6 +185,10 @@ _Alignas(64) static struct {
     unsigned gpu[CHAIN_ROUTES], cpu[CHAIN_ROUTES], hot, cold;
     _Atomic int chunk;
     _Atomic uint64_t interval;
+#ifdef LORICA_Q4_EXTENDED
+    unsigned bf16_rows;
+    _Alignas(64) float bf16_out[CHAIN_TOKENS * 256];
+#endif
     _Alignas(64) float projections[CHAIN_ROUTES][2][FFN];
     block_q8_K intermediate[CHAIN_ROUTES][FFN/256];
     _Alignas(64) _Atomic unsigned completed[CHAIN_ROUTES][FFN/256];
@@ -204,17 +225,33 @@ int lorica_expert_init(void)
 
 void lorica_expert_window(int columns)
 {
+    cache.prompt = 0;
     cache.window = columns;
+}
+
+void lorica_expert_prefill(int columns)
+{
+    cache.window = 0;
+    cache.prompt = columns;
 }
 
 void lorica_expert_stats(void)
 {
+    if (cache.prefill_windows)
+        printf("[Q8-PREFILL] windows=%" PRIu64 " columns=%" PRIu64 " tiles=%" PRIu64 "\n",
+               cache.prefill_windows, cache.prefill_columns, cache.prefill_tiles);
+    if (cache.prompt_calls)
+        printf("[GPU-PREFILL] calls=%" PRIu64 " routes=%" PRIu64 " tokens=%" PRIu64
+               " max_tokens=%u\n", cache.prompt_calls, cache.prompt_routes,
+               cache.prompt_tokens, cache.prompt_max);
     printf("[GPU] routes=%" PRIu64 " expert_hits=%" PRIu64 " expert_uploads=%" PRIu64
            " replacements=%" PRIu64 " dense_hits=%" PRIu64 " dense_uploads=%" PRIu64
            " resident_bytes=%" PRIu64 " error=%d\n",
            cache.routes, cache.hits, cache.inserts, cache.evictions,
            cache.dense_hits, cache.dense_inserts,
-           (cache.inserts - cache.evictions) * EXPERT_BYTES + cache.dense_inserts * DENSE_BYTES,
+           (cache.inserts - cache.evictions) * EXPERT_BYTES +
+           (cache.dense_inserts-cache.short_inserts)*DENSE_BYTES + cache.short_inserts*(DENSE_BYTES/8) +
+           (cache.bf16_inserts << 20),
            cache.error);
     int cold_vnni = 0;
 #if defined(LORICA_Q4_COLD_VNNI) && defined(__x86_64__)
@@ -224,6 +261,14 @@ void lorica_expert_stats(void)
            cache.cold_routes, cold_vnni, cache.spare_inserts);
     printf("[Q8-PROJ] hits=%" PRIu64 " uploads=%" PRIu64 "\n",
            cache.wide_hits, cache.wide_inserts);
+#ifdef LORICA_Q4_EXTENDED
+    printf("[BF16] calls=%" PRIu64 " tiles=%" PRIu64 " uploads=%" PRIu64 "\n",
+           cache.bf16_calls, cache.bf16_hits, cache.bf16_inserts);
+    printf("[Q8-EXT] hits=%" PRIu64 " uploads=%" PRIu64 "\n",
+           cache.extra_hits, cache.extra_inserts);
+    printf("[Q8-SHORT] hits=%" PRIu64 " uploads=%" PRIu64 "\n",
+           cache.short_hits, cache.short_inserts);
+#endif
     printf("[Q8-VERIFY] windows=%" PRIu64 " columns=%" PRIu64 " tiles=%" PRIu64 "\n",
            cache.vocab_windows, cache.vocab_columns, cache.vocab_tiles);
     printf("[Q8-WIDE] windows=%" PRIu64 " columns=%" PRIu64 " tiles=%" PRIu64 "\n",
@@ -241,6 +286,8 @@ void lorica_expert_stats(void)
            " max_tokens=%u max_routes=%u\n", cache.multi_calls, cache.multi_routes,
            cache.multi_tokens, cache.multi_max_tokens, cache.multi_max_routes);
 #ifdef LORICA_Q4_CHECK
+    if (cache.verified[3])
+        printf("[BF16-CHECK] tiles=%u max_abs=%.9g\n", cache.verified[3], cache.worst[3]);
     printf("[GPU-CHECK] Q4_K_2048=%u max_abs=%.9g Q4_K_512=%u max_abs=%.9g Q8_0=%u max_abs=%.9g\n",
            cache.verified[0], cache.worst[0], cache.verified[1], cache.worst[1],
            cache.verified[2], cache.worst[2]);
@@ -300,7 +347,15 @@ static int batch(const void *input, const uint32_t *handles, float *output,
     profile_submit(start, pairs);
 #endif
     if (done == pairs) {
-        if (n == DENSE_ROWS) {
+        if (n*k == (1u << 19)) {
+            ++cache.dense_calls;
+            ++cache.bf16_calls;
+            cache.bf16_hits += pairs;
+            if (pairs > cache.dense_max)
+                cache.dense_max = pairs;
+        } else if (n*k == DENSE_ROWS*HIDDEN || (k == 256 && n == DENSE_ROWS)) {
+            if (k == 256)
+                cache.short_hits += pairs;
             ++cache.dense_calls;
             cache.dense_hits += pairs;
             if (pairs > cache.dense_max)
@@ -344,7 +399,7 @@ static void dot(const struct ggml_tensor *w, const char *src, const void *x,
 static void verify(const struct ggml_tensor *w, const char *src, const void *qx,
                    const float *y, int rows)
 {
-    int shape = w->type == GGML_TYPE_Q8_0 ? 2 : w->ne[0] == FFN;
+    int shape = w->type == GGML_TYPE_BF16 ? 3 : w->type == GGML_TYPE_Q8_0 ? 2 : w->ne[0] == FFN;
     float cpu[HIDDEN], worst = 0;
     int row = 0;
     dot(w, src, qx, cpu, 0, rows);
@@ -359,7 +414,8 @@ static void verify(const struct ggml_tensor *w, const char *src, const void *qx,
     }
     if (!cache.verified[shape]++)
         fprintf(stderr, "[GPU-CHECK] %s k=%d n=%d max_abs=%.9g row=%d cpu=%.9g gpu=%.9g\n",
-                shape == 2 ? "Q8_0" : "Q4_K", (int)w->ne[0], rows, worst, row, cpu[row], y[row]);
+                shape == 3 ? "BF16" : shape == 2 ? "Q8_0" : "Q4_K",
+                (int)w->ne[0], rows, worst, row, cpu[row], y[row]);
     if (worst > cache.worst[shape])
         cache.worst[shape] = worst;
 }
@@ -619,6 +675,13 @@ static int chain(const void *input, const uint32_t *handles, float *output, unsi
         if (count > cache.chain_max)
             cache.chain_max = count;
         if (tokens > 1) {
+            if (cache.prompt) {
+                ++cache.prompt_calls;
+                cache.prompt_routes += count;
+                cache.prompt_tokens += tokens;
+                if (tokens > cache.prompt_max)
+                    cache.prompt_max = tokens;
+            }
             ++cache.multi_calls;
             cache.multi_routes += count;
             cache.multi_tokens += tokens;
@@ -769,7 +832,7 @@ static void route_group(const struct ggml_compute_params *p, struct ggml_tensor 
         /* Take one progress snapshot so all three banks admit the same id. */
         int busy = atomic_load_explicit(&plan.chunk, memory_order_relaxed) <
                    (int)plan.cold * (mode == 3 ? ACT_TILES/2 : CHUNKS/2);
-        for (unsigned m = 0; plan.cold && !cache.error && m < mode; ++m)
+        for (unsigned m = 0; !cache.prompt && plan.cold && !cache.error && m < mode; ++m)
             if (banks[m])
                 promote(banks[m], dst[m]->src[0], ids, tokens, busy);
     }
@@ -823,22 +886,22 @@ static void routed(const struct ggml_compute_params *p, struct ggml_tensor *cons
 /* Claim from opposite ends of a single [first, end) interval. A cold upload
  * is expensive, so let the CPUs run ahead. As the front tiles become hot,
  * the GPU automatically picks up more of the vocabulary projection. */
-static int claim(const uint32_t *tiles, int capacity, int cols, int *begin, int *end)
+static int claim(const uint32_t *tiles, int capacity, int rows, int cols, int *begin, int *end)
 {
     uint64_t old = atomic_load_explicit(&plan.interval, memory_order_relaxed);
     for (;;) {
         int lo = (int)(old >> 32), hi = (int)(old & UINT32_MAX);
-        if (lo == hi || (tiles && (lo >= capacity * DENSE_ROWS || hi-lo < DENSE_ROWS)))
+        if (lo == hi || (tiles && (lo >= capacity * rows || hi-lo < rows)))
             return 0;
         if (tiles) {
             *begin = lo;
-            int tile = lo / DENSE_ROWS;
+            int tile = lo / rows;
             int count = 1;
             /* Cold tiles upload singly. A resident prefix is reusable as
              * one contiguous output range, with just one input vector. */
             if (tiles[tile]) {
                 while (count < DENSE_BATCH && tile + count < capacity &&
-                       hi-lo >= (count+1)*DENSE_ROWS && tiles[tile+count])
+                       hi-lo >= (count+1)*rows && tiles[tile+count])
                     ++count;
 #ifdef LORICA_Q4_Q8_WINDOW
                 /* A partial batch can be split either way. A 41-tile
@@ -854,12 +917,12 @@ static int claim(const uint32_t *tiles, int capacity, int cols, int *begin, int 
                 (void)cols;
 #endif
             }
-            *end = lo += count * DENSE_ROWS;
+            *end = lo += count * rows;
         } else {
             /* The vocabulary can start cold with a quarter million
              * rows. Amortize the shared counter while there is plenty
              * of work, then use small chunks as the two ends meet. */
-            int chunk = hi-lo >= DENSE_BATCH*DENSE_ROWS ? 256 : 64;
+            int chunk = hi-lo >= DENSE_BATCH*rows ? 256 : 64;
             *end = hi;
             *begin = hi = hi-lo < chunk ? lo : hi-chunk;
         }
@@ -889,6 +952,24 @@ static uint32_t *dense_handles(const struct ggml_tensor *w, bool create)
     return NULL;
 }
 
+/* Each handle covers the same byte count. Only the number of rows
+ * changes with the input width, including the masked DFlash graph. */
+static int dense_rows(const struct ggml_tensor *w)
+{
+    return w->ne[0] == 256 ? DENSE_ROWS : DENSE_ROWS * HIDDEN / w->ne[0];
+}
+
+static bool target_shape(const struct ggml_tensor *w)
+{
+#ifdef LORICA_Q4_EXTENDED
+    if ((w->ne[0] == 4096 && w->ne[1] == 2048) ||
+        (w->ne[0] == 8192 && w->ne[1] == 260) ||
+        (w->ne[0] == 256 && w->ne[1] == 8192))
+        return true;
+#endif
+    return w->ne[0] == HIDDEN && (w->ne[1] == 12288 || w->ne[1] == 8192 || w->ne[1] >= 32768);
+}
+
 /* Every column uses the same immutable weights. GPU work covers a resident
  * prefix and optionally one new tile. The CPU reuses the remaining weights
  * across the whole window, keeping the single-token reduction order.
@@ -898,10 +979,13 @@ static unsigned dense_window(const struct ggml_compute_params *p, struct ggml_te
 {
     const struct ggml_tensor *w = dst->src[0], *x = dst->src[1];
     const int cols = x->ne[1], rows = w->ne[1];
-    const int blocks = HIDDEN / 32;
+    const int width = w->ne[0], tile_rows = dense_rows(w);
+    const int blocks = width / 32;
     block_q8_0 *packed = p->wdata;
     float *y = dst->data;
     unsigned available = 0;
+    int lo = 0, hi = 0, reserved = 0;
+    const int span = cols > CHAIN_TOKENS ? CHAIN_TOKENS : cols;
     if (!p->ith) {
         atomic_store_explicit(&plan.interval, rows, memory_order_relaxed);
         if (!cache.error && tiles) {
@@ -909,18 +993,22 @@ static unsigned dense_window(const struct ggml_compute_params *p, struct ggml_te
                 ++available;
             if (upload && available < capacity)
                 ++available;
+            /* Reserve the first strip before releasing the CPU workers.
+             * Even one 64-row claim can strand a 240-row resident tile
+             * in a 260-row projection. Other strips remain shared. */
+            reserved = available && claim(tiles, available, tile_rows, span, &lo, &hi);
         }
     }
     const ggml_from_float_t pack = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
     for (int c = p->ith; c < cols; c += p->nth)
-        pack((const float *)x->data + c*HIDDEN, packed + c*blocks, HIDDEN);
+        pack((const float *)x->data + c*width, packed + c*blocks, width);
     ggml_barrier(p->threadpool);
 
-    int lo, hi;
     unsigned issued = 0;
-    while (available && claim(tiles, available, cols, &lo, &hi)) {
-        unsigned count = (hi-lo)/DENSE_ROWS;
-        uint32_t *tile = tiles + lo/DENSE_ROWS;
+    while (reserved || (available && claim(tiles, available, tile_rows, span, &lo, &hi))) {
+        reserved = 0;
+        unsigned count = (hi-lo)/tile_rows;
+        uint32_t *tile = tiles + lo/tile_rows;
         for (int c = 0; c < cols; ) {
             int group = 1;
             const block_q8_0 *qx = packed + c*blocks;
@@ -929,19 +1017,21 @@ static unsigned dense_window(const struct ggml_compute_params *p, struct ggml_te
                 /* claim() isolates the first cold tile. Upload it with
                  * the first column and reuse its handle for the rest. */
                 *tile = submit(qx, (const char *)w->data + lo*w->nb[1], out,
-                               DENSE_ROWS, HIDDEN, NV_Q8_0 | 0x200, 0);
+                               tile_rows, width, NV_Q8_0 | 0x200, 0);
                 if (*tile)
                     ++cache.dense_inserts;
             } else {
                 float *result = out;
 #ifdef LORICA_Q4_Q8_WINDOW
                 group = DENSE_BATCH/count;
+                if (group > CHAIN_TOKENS)
+                    group = CHAIN_TOKENS;
                 if (group > cols-c)
                     group = cols-c;
                 if (group > 1)
                     result = plan.dense_out;
 #endif
-                batch(qx, tile, result, DENSE_ROWS, HIDDEN, count, group);
+                batch(qx, tile, result, tile_rows, width, count, group);
             }
             if (cache.error) {
                 /* A short completion invalidates the entire group.
@@ -959,19 +1049,23 @@ static unsigned dense_window(const struct ggml_compute_params *p, struct ggml_te
 #endif
 #ifdef LORICA_Q4_CHECK
             for (int j = c; j < c+group; ++j)
-                for (int i = lo; i < hi; i += DENSE_ROWS)
+                for (int i = lo; i < hi; i += tile_rows)
                     verify(w, (const char *)w->data + i*w->nb[1], packed + j*blocks,
-                           y + j*rows + i, DENSE_ROWS);
+                           y + j*rows + i, tile_rows);
 #endif
             c += group;
         }
     }
     const int vnni = q8_vnni_available();
-    while (claim(NULL, 0, cols, &lo, &hi)) {
-        if (vnni && q8_vnni_rows(lo, hi, cols, blocks, w->data, blocks, packed, blocks, y, rows))
-            continue;
-        for (int c = 0; c < cols; ++c)
-            dot(w, w->data, packed + c*blocks, y + c*rows, lo, hi);
+    while (claim(NULL, 0, tile_rows, cols, &lo, &hi)) {
+        for (int c = 0; c < cols; c += span) {
+            int group = cols-c < span ? cols-c : span;
+            if (vnni && q8_vnni_rows(lo, hi, group, blocks, w->data, blocks,
+                                     packed + c*blocks, blocks, y + c*rows, rows))
+                continue;
+            for (int j = c; j < c + group; ++j)
+                dot(w, w->data, packed + j*blocks, y + j*rows, lo, hi);
+        }
     }
     return issued;
 }
@@ -980,16 +1074,25 @@ static void dense(const struct ggml_compute_params *p, struct ggml_tensor *dst)
 {
     const struct ggml_tensor *w = dst->src[0];
     const bool wide = w->ne[1] < 32768;
+    const int width = w->ne[0], tile_rows = dense_rows(w);
+    const int capacity = wide ? (int)w->ne[1] / tile_rows : TILES;
     uint32_t *handles = NULL;
     if (!p->ith && !cache.error)
         handles = dense_handles(w, dst->ne[1] == 1);
     if (dst->ne[1] > 1) {
-        unsigned issued = dense_window(p, dst, handles, wide ? WIDE_TILES : TILES, false);
+        unsigned issued = dense_window(p, dst, handles, capacity, false);
         if (issued && wide) {
-            ++cache.wide_windows;
-            cache.wide_columns += dst->ne[1];
-            cache.wide_tiles += issued;
+            if (cache.prompt) {
+                ++cache.prefill_windows;
+                cache.prefill_columns += dst->ne[1];
+                cache.prefill_tiles += issued;
+            } else {
+                ++cache.wide_windows;
+                cache.wide_columns += dst->ne[1];
+                cache.wide_tiles += issued;
+            }
             cache.wide_hits += issued;
+            if (width != HIDDEN) cache.extra_hits += issued;
         } else if (issued) {
             ++cache.vocab_windows;
             cache.vocab_columns += dst->ne[1];
@@ -997,48 +1100,137 @@ static void dense(const struct ggml_compute_params *p, struct ggml_tensor *dst)
         }
         return;
     }
+    int start = 0, end = 0, reserved = 0, grow = 0;
     if (!p->ith) {
         atomic_store_explicit(&plan.interval, w->ne[1], memory_order_relaxed);
-        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(dst->src[1]->data, p->wdata, HIDDEN);
+        reserved = handles && claim(handles, capacity, tile_rows, 1, &start, &end);
+        if (reserved && wide && handles[0] && end < capacity*tile_rows) {
+            /* One more tile per visit, even when a busy CPU pool could
+             * finish the suffix before the first GPU call retires. */
+            grow = end + tile_rows;
+            atomic_store_explicit(&plan.interval, ((uint64_t)grow << 32) | w->ne[1],
+                                  memory_order_relaxed);
+        }
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(dst->src[1]->data, p->wdata, width);
     }
     ggml_barrier(p->threadpool);
-    int start, end;
     float *y = dst->data;
     if (handles) {
         _Static_assert(sizeof(block_q8_0) == 34, "Q8_0 activation ABI");
-        while (claim(handles, wide ? WIDE_TILES : TILES, 1, &start, &end)) {
-            uint32_t *tile = handles + start / DENSE_ROWS;
+        while (reserved || claim(handles, capacity, tile_rows, 1, &start, &end)) {
+            reserved = 0;
+            uint32_t *tile = handles + start / tile_rows;
             const char *src = (const char *)w->data + start*w->nb[1];
             if (*tile) {
-                int tiles = (end-start)/DENSE_ROWS;
-                if (batch(p->wdata, tile, y + start, DENSE_ROWS, HIDDEN, tiles, 1) && wide)
+                int tiles = (end-start)/tile_rows;
+                if (batch(p->wdata, tile, y + start, tile_rows, width, tiles, 1) && wide) {
                     cache.wide_hits += tiles;
+                    if (width != HIDDEN) cache.extra_hits += tiles;
+                }
             } else {
-                if (wide && cache.wide_inserts == WIDE_LIMIT) {
+                if (wide && (width == 256 ? cache.short_inserts >= SHORT_LIMIT :
+                             width == HIDDEN ? cache.wide_inserts - cache.extra_inserts >= WIDE_LIMIT :
+                             cache.extra_inserts - cache.short_inserts >= EXTRA_TILES)) {
                     dot(w, w->data, p->wdata, y, start, end);
                     break;
                 }
-                *tile = submit(p->wdata, src, y + start, DENSE_ROWS, HIDDEN, NV_Q8_0 | 0x200, 0);
+                *tile = submit(p->wdata, src, y + start, tile_rows, width, NV_Q8_0 | 0x200, 0);
                 if (*tile) {
                     ++cache.dense_inserts;
                     cache.wide_inserts += wide;
+                    cache.extra_inserts += width != HIDDEN;
+                    cache.short_inserts += width == 256;
                 }
             }
             if (cache.error) {
-                dot(w, w->data, p->wdata, y, start, end);
+                dot(w, w->data, p->wdata, y, start, grow ? grow : end);
                 break;
             }
 #ifdef LORICA_Q4_CHECK
-            for (int i = start; i < end; i += DENSE_ROWS)
-                verify(w, (const char *)w->data + i*w->nb[1], p->wdata, y + i, DENSE_ROWS);
+            for (int i = start; i < end; i += tile_rows)
+                verify(w, (const char *)w->data + i*w->nb[1], p->wdata, y + i, tile_rows);
 #endif
+            if (grow) {
+                start = end;
+                end = grow;
+                grow = 0;
+                reserved = 1;
+            }
         }
     }
-    while (claim(NULL, 0, 1, &start, &end))
+    const int vnni = q8_vnni_available(), blocks = width/32;
+    while (claim(NULL, 0, tile_rows, 1, &start, &end)) {
+        if (vnni && q8_vnni_rows(start, end, 1, blocks, w->data, blocks, p->wdata, blocks, y, w->ne[1]))
+            continue;
         dot(w, w->data, p->wdata, y, start, end);
+    }
 }
 
 #include "dflash-gpu.h"
+
+#ifdef LORICA_Q4_EXTENDED
+/* Four 1 MiB tiles cover the two low-rank hyperconnection matrices.
+ * The extra four injection rows stay on CPU. The first encounter stages
+ * the weights while the other workers compute the full projection. */
+static void bf16_projection(const struct ggml_compute_params *p, struct ggml_tensor *dst)
+{
+    const struct ggml_tensor *w = dst->src[0], *x = dst->src[1];
+    int rows = w->ne[1], k = w->ne[0], cols = x->ne[1];
+    int height = (1 << 19) / k;
+    ggml_bf16_t *packed = p->wdata;
+    float *out = dst->data;
+    struct wide_matrix *matrix = NULL;
+    if (!p->ith) {
+        if (!cache.error) {
+            for (int i = 0; i < BF16_LAYERS; ++i) {
+                if (!cache.bf16[i].data || cache.bf16[i].data == w->data) {
+                    matrix = &cache.bf16[i];
+                    matrix->data = w->data;
+                    break;
+                }
+            }
+        }
+        plan.bf16_rows = matrix && matrix->tiles[BF16_TILES-1] ? BF16_TILES * height : 0;
+    }
+    ggml_from_float_t pack = ggml_get_type_traits_cpu(GGML_TYPE_BF16)->from_float;
+    for (int c = p->ith; c < cols; c += p->nth)
+        pack((const float *)x->data + c*k, packed + c*k, k);
+    ggml_barrier(p->threadpool);
+    int prefix = plan.bf16_rows;
+    if (matrix && !prefix) {
+        for (int i = 0; i < BF16_TILES; ++i) {
+            const char *tile = (const char *)w->data + i*height*w->nb[1];
+            matrix->tiles[i] = submit(NULL, tile, NULL, height, k, NV_BF16, 0);
+            if (!matrix->tiles[i])
+                break;
+            ++cache.bf16_inserts;
+        }
+    } else if (matrix) {
+        float *gpu = prefix == rows ? out : plan.bf16_out;
+        int ok = batch(packed, matrix->tiles, gpu, height, k, BF16_TILES, cols);
+        for (int c = 0; c < cols; ++c) {
+            float *y = out + c*rows;
+            if (!ok) {
+                dot(w, w->data, packed + c*k, y, 0, prefix);
+                continue;
+            }
+            if (gpu != out)
+                memcpy(y, gpu + c*prefix, prefix*sizeof(float));
+#ifdef LORICA_Q4_CHECK
+            for (int i = 0; i < prefix; i += height)
+                verify(w, (const char *)w->data + i*w->nb[1], packed + c*k, y+i, height);
+#endif
+        }
+    }
+    int first = p->nth > 1;
+    if (p->ith >= first) {
+        int lo = prefix + (rows-prefix)*(p->ith-first)/(p->nth-first);
+        int hi = prefix + (rows-prefix)*(p->ith-first+1)/(p->nth-first);
+        for (int c = 0; c < cols; ++c)
+            dot(w, w->data, packed + c*k, out+c*rows, lo, hi);
+    }
+}
+#endif
 
 static int supported(const struct ggml_compute_params *p, const struct ggml_tensor *dst)
 {
@@ -1047,8 +1239,12 @@ static int supported(const struct ggml_compute_params *p, const struct ggml_tens
         (moe ? SLOTS == 0 : TILES == 0 || dst->op != GGML_OP_MUL_MAT))
         return 0;
     const struct ggml_tensor *w = dst->src[0], *x = dst->src[1], *ids = dst->src[2];
+    bool bf16 = false;
+#ifdef LORICA_Q4_EXTENDED
+    bf16 = !moe && w && w->type == GGML_TYPE_BF16;
+#endif
     if (!w || !x || !w->buffer || w->extra || !w->data || !x->data || !dst->data ||
-        w->type != (moe ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0) ||
+        w->type != (moe ? GGML_TYPE_Q4_K : bf16 ? GGML_TYPE_BF16 : GGML_TYPE_Q8_0) ||
         x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
         dst->src[moe ? 3 : 2] || x->ne[0] != w->ne[0] || dst->ne[0] != w->ne[1] ||
         w->ne[3] != 1 || x->ne[3] != 1 || dst->ne[3] != 1 ||
@@ -1057,10 +1253,15 @@ static int supported(const struct ggml_compute_params *p, const struct ggml_tens
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         !ggml_backend_buffer_is_host(w->buffer))
         return 0;
-    if (moe) {
-        /* GGML may use a different reduction on prefill. A small change
-         * in the prompt state can alter every subsequent expert choice. */
-        if (x->ne[2] > 1 && x->ne[2] != cache.window)
+    if (bf16) {
+        /* LLAMAFILE uses a different BF16 reduction on prompt matrices. */
+        return ((w->ne[0] == 8192 && (w->ne[1] == 260 || w->ne[1] == 256)) ||
+                (w->ne[0] == 256 && w->ne[1] == 8192)) &&
+               w->ne[2] == 1 && x->ne[1] >= 1 && x->ne[1] <= CHAIN_TOKENS &&
+               (x->ne[1] == 1 || x->ne[1] == cache.window) && dst->ne[1] == x->ne[1] &&
+               p->wsize >= sizeof(ggml_bf16_t)*x->ne[0]*x->ne[1];
+    } else if (moe) {
+        if (x->ne[2] > 1 && x->ne[2] != cache.window && !(x->ne[2] == cache.prompt && cache.prompt < 8))
             return 0;
         if (!ids || !ids->data || ids->type != GGML_TYPE_I32 || dst->src[4] ||
             x->ne[2] < 1 || x->ne[2] > MAX_PREFILL || ids->ne[1] != x->ne[2] ||
@@ -1071,26 +1272,30 @@ static int supported(const struct ggml_compute_params *p, const struct ggml_tens
             !((w->ne[0] == HIDDEN && w->ne[1] == FFN && x->ne[1] == 1) ||
               (w->ne[0] == FFN && w->ne[1] == HIDDEN)))
             return 0;
+        /* The pinned GGML switches reduction order when any one expert
+         * receives eight prompt rows. Count across the *whole* prompt,
+         * including nonadjacent groups and strided views. */
+        uint8_t loads[EXPERTS] = {0};
         for (int t = 0; t < ids->ne[1]; ++t) {
             const int32_t *route = (const int32_t *)((const char *)ids->data + t*ids->nb[1]);
             for (int i = 0; i < TOP; ++i)
-                if ((unsigned)route[i] >= EXPERTS)
+                if ((unsigned)route[i] >= EXPERTS || (cache.prompt && ++loads[route[i]] >= 8))
                     return 0;
         }
         size_t stride = ggml_row_size(GGML_TYPE_Q8_K, x->ne[0]);
         if (p->wsize < stride*x->ne[1]*x->ne[2])
             return 0;
     } else {
-        if (w->ne[0] != HIDDEN || w->ne[1] > INT32_MAX ||
-            (w->ne[1] < 32768 && w->ne[1] != 12288 && w->ne[1] != 8192) ||
+        if (!target_shape(w) || w->ne[1] > INT32_MAX ||
             w->ne[2] != 1 || x->ne[1] < 1 || dst->ne[1] != x->ne[1] ||
-            x->ne[1] > CHAIN_TOKENS ||
-            p->wsize < ggml_row_size(GGML_TYPE_Q8_0, HIDDEN)*x->ne[1])
+            x->ne[1] > (cache.prompt && w->ne[1] < 32768 ? MAX_PREFILL : CHAIN_TOKENS) ||
+            p->wsize < ggml_row_size(GGML_TYPE_Q8_0, w->ne[0])*x->ne[1])
             return 0;
         if (x->ne[1] > 1) {
-            /* Read-only lookup. Verification never registers a matrix,
-             * changes prefill math, or aliases a second model's head. */
-            if (w->ne[1] < 32768 && (!LORICA_Q4_WIDE_VERIFY || x->ne[1] != cache.window))
+            /* Read-only lookup. Use only full matching prompt/verification
+             * windows. Never register a matrix on a speculative path. */
+            if (w->ne[1] < 32768 && (!LORICA_Q4_WIDE_VERIFY ||
+                (x->ne[1] != cache.window && x->ne[1] != cache.prompt)))
                 return 0;
             uint32_t *tiles = dense_handles(w, false);
             if (!tiles || !tiles[0])
@@ -1116,6 +1321,12 @@ int lorica_expert_forward(const struct ggml_compute_params *p, struct ggml_tenso
     }
     if (!supported(p, dst))
         return 0;
+#ifdef LORICA_Q4_EXTENDED
+    if (dst->src[0]->type == GGML_TYPE_BF16) {
+        bf16_projection(p, dst);
+        return 1;
+    }
+#endif
     if (dst->op == GGML_OP_MUL_MAT_ID) {
         /* Multiple tokens require the complete four-node chain. */
         if (dst->ne[2] != 1)

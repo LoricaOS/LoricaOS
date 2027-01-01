@@ -28,7 +28,7 @@ void lorica_draft_graph(int active)
 {
     /* The graph owner switches modes only between synchronized graphs.
      * A draft must never inherit a target verification window. */
-    cache.window = 0;
+    lorica_expert_window(0);
     draft_active = active;
 }
 
@@ -50,7 +50,7 @@ static void draft_stats(void)
  * A matrix that does not fit is computed on CPU, as are partial tiles. */
 static uint32_t *draft_handles(const struct ggml_tensor *w, unsigned *capacity)
 {
-    unsigned tiles = w->ne[1] / DENSE_ROWS;
+    unsigned tiles = w->ne[1] / dense_rows(w);
     if (w->ne[1] >= 32768) {
         if (w->data == cache.output) {
             *capacity = tiles < TILES ? tiles : TILES;
@@ -76,6 +76,15 @@ static uint32_t *draft_handles(const struct ggml_tensor *w, unsigned *capacity)
     return NULL;
 }
 
+static bool draft_shape(const struct ggml_tensor *w)
+{
+#ifdef LORICA_Q4_EXTENDED
+    if ((w->ne[0] == 6144 || w->ne[0] == HIDDEN) && w->ne[1] == 2048)
+        return true;
+#endif
+    return w->ne[0] == HIDDEN && w->ne[1] >= 4096;
+}
+
 /* Only the masked draft block enters this path. The K/V injection graph,
  * selector codebooks, convolution, and other shapes stay with GGML. */
 static int draft_forward(const struct ggml_compute_params *p, struct ggml_tensor *dst)
@@ -84,15 +93,15 @@ static int draft_forward(const struct ggml_compute_params *p, struct ggml_tensor
     if (p->use_ref || !p->wdata || dst->op != GGML_OP_MUL_MAT || !w || !x ||
         !w->buffer || w->extra || dst->src[2] || !w->data || !x->data || !dst->data ||
         w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        w->ne[0] != HIDDEN || x->ne[0] != HIDDEN || dst->ne[0] != w->ne[1] ||
-        w->ne[1] < 4096 || w->ne[1] > INT32_MAX/CHAIN_TOKENS ||
+        !draft_shape(w) || x->ne[0] != w->ne[0] || dst->ne[0] != w->ne[1] ||
+        w->ne[1] > INT32_MAX/CHAIN_TOKENS ||
         x->ne[1] < 2 || x->ne[1] > CHAIN_TOKENS ||
         dst->ne[1] != x->ne[1] || w->ne[2] != 1 || w->ne[3] != 1 ||
         x->ne[2] != 1 || x->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         !ggml_backend_buffer_is_host(w->buffer) ||
-        p->wsize < ggml_row_size(GGML_TYPE_Q8_0, HIDDEN)*x->ne[1])
+        p->wsize < ggml_row_size(GGML_TYPE_Q8_0, w->ne[0])*x->ne[1])
         return 0;
 
     uint32_t *tiles = NULL;

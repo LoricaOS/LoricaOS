@@ -37,14 +37,14 @@ int main(void)
             b[i].qs[j] = (int)(random_bits()%255)-127;
     }
 #define VERIFY(n, type) q8_verify(&p, ROWS, n, K, a, LDA, b, LDB, result, LDC, GGML_TYPE_Q8_0, type, GGML_TYPE_F32)
-    assert(!VERIFY(1, GGML_TYPE_Q8_0) && !VERIFY(10, GGML_TYPE_Q8_0));
+    assert(!VERIFY(0, GGML_TYPE_Q8_0) && !VERIFY(10, GGML_TYPE_Q8_0));
     assert(!VERIFY(2, GGML_TYPE_F32));
     if (!q8_vnni_available()) {
         assert(!VERIFY(2, GGML_TYPE_Q8_0));
         puts("q8-columns: fallback only, AVX512VL/VNNI unavailable");
         return 0;
     }
-    for (int n = 2; n <= 9; ++n) {
+    for (int n = 1; n <= 9; ++n) {
         memset(result, 0xff, sizeof result);
         memset(reference, 0xff, sizeof reference);
         for (int c = 0; c < n; ++c)
@@ -54,6 +54,6 @@ int main(void)
             assert(VERIFY(n, GGML_TYPE_Q8_0));
         assert(!memcmp(reference, result, sizeof result));
     }
-    puts("q8-columns: 2..9 columns, padded strides, 11 shards matched GGML");
+    puts("q8-columns: 1..9 columns, padded strides, 11 shards matched GGML");
     return 0;
 }

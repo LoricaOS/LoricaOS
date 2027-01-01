@@ -296,9 +296,9 @@ use syscall 532 to batch up to 16 gate and up tiles sharing one input.
 A separate down batch accepts up to eight tiles with one input per route.
 Multi-token graphs that cannot fuse the complete chain use GGML.
 
-The 1,536 MiB Q8_0 pool holds three groups of immutable weights. Each
-complete tile has 960 rows of 2,048 weights and occupies 2,088,960 bytes.
-The default limits total 1,530 MiB. The CPU handles partial tiles.
+By default the runner budgets 1,536 MiB for three groups of immutable
+Q8_0 weights. Each full tile below has 960 rows of 2,048 weights and
+occupies 2,088,960 bytes. The CPU handles partial tiles.
 
 | Projection | Tile limit | Allocation |
 | --- | ---: | --- |
@@ -306,13 +306,25 @@ The default limits total 1,530 MiB. The CPU handles partial tiles.
 | Wide target layers | 440 | 30 QKV/gate matrices of 12,288 rows and 10 query matrices of 8,192 rows |
 | DFlash2 companion | 70 | 41 tiles for the 40,282-row head and 29 for feed-forward weights |
 
+With `LORICA_Q4_EXTENDED=1`, the runner uses the 2,560 MiB Q8_0/BF16
+pool in the matching Aegis inference kernel. It budgets 448 wide tiles
+including the PLE key and up to 160 draft tiles. Another 200 full-sized
+tiles cover 4,096- and 8,192-wide projections. The 256-wide projections
+use up to 320 compact tiles of 261,120 bytes. BF16 weights use four
+1 MiB tiles per matrix for up to 82 matrices. These are ceilings. The
+actual resident set depends on which matrices the request uses.
+
 The coordinator claims resident rows from the start of each matrix.
 Other workers claim rows from the end, reusing each weight block across
 the input columns. The driver launches up to 64 resident tiles per grid
 for one column, including tiles scattered in VRAM. Target verification
 reuses handles from single-token decoding. A wide projection must match
 the registered weight address and the active two-to-nine-column target
-window. The same shape during prompt processing stays with GGML.
+window. Extended mode also reuses resident Q8_0 tiles for prompt batches
+of up to 64 tokens. Expert chains can process prompts of two to seven
+tokens when each expert receives fewer than eight rows. Larger groups
+stay with GGML to preserve its reduction order. BF16 offload covers
+single-token decoding and verification.
 
 The [DFlash2 projection hook](../../tools/qwen4/dflash-gpu.h) runs only
 in the masked decoder. Each eligible Q8_0 matrix can upload one new
@@ -329,6 +341,22 @@ reference. For the full verification path, use GPU mask 3 with
 `LORICA_Q4_DFLASH=1 LORICA_Q4_BATCH_ATTN=1 LORICA_Q4_Q8_WINDOW=1`.
 The two window options need the Aegis kernel with the extended
 531 and 532 calls. Leave them unset with an older kernel.
+
+To reproduce the extended RTX 5070 build, use a kernel with BF16
+store and grouped projection support. It reserves 7,776 MiB of contiguous
+VRAM. Set these options before the build command above.
+
+```sh
+export LORICA_Q4_GPU=1 LORICA_Q4_DFLASH=1 LORICA_Q4_EXTENDED=1
+export LORICA_Q4_BATCH_ATTN=1 LORICA_Q4_Q8_WINDOW=1
+export LORICA_Q4_COLD_VNNI=1 LORICA_Q4_SPARE_EXPERTS=1
+```
+
+Use `QWEN4_THREADS=11` when building the image, `QWEN4_CPUS=12`
+when launching it, and `suite 11 3 8 0 dflash2` for the Linux
+reference. Pass `--pinned --require-windows` to
+`spec-check.py` to check the generated IDs and batched execution.
+Leave `LORICA_Q4_EXTENDED` unset on the earlier inference kernel.
 
 * `LORICA_Q4_WIDE_VERIFY=0` disables wide target verification on the GPU.
   Single-token projection and batched vocabulary work remain enabled.

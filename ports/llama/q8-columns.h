@@ -41,7 +41,7 @@ DRAFT_VNNI static bool q8_vnni_rows(int64_t lo, int64_t hi, int64_t n, int64_t k
 {
 #define Q8_CASE(N) case N: q8_columns(lo, hi, N, k, a, lda, b, ldb, out, ldc); return true
     switch (n) {
-        Q8_CASE(2); Q8_CASE(3); Q8_CASE(4); Q8_CASE(5);
+        Q8_CASE(1); Q8_CASE(2); Q8_CASE(3); Q8_CASE(4); Q8_CASE(5);
         Q8_CASE(6); Q8_CASE(7); Q8_CASE(8); Q8_CASE(9);
         default: return false;
     }
@@ -64,7 +64,7 @@ static inline bool q8_verify(const struct ggml_compute_params *p,
                              void *out, int64_t ldc, int ta, int tb, int tc)
 {
     if (ta != GGML_TYPE_Q8_0 || tb != GGML_TYPE_Q8_0 || tc != GGML_TYPE_F32 ||
-        n < 2 || n > 9 || m <= 0 || k <= 0 || lda < k || ldb < k || ldc < m ||
+        n < 1 || n > 9 || m <= 0 || k <= 0 || lda < k || ldb < k || ldc < m ||
         !q8_vnni_available())
         return false;
     return q8_vnni_rows(p->ith*m / p->nth, (p->ith+1)*m / p->nth, n, k,

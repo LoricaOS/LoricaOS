@@ -52,6 +52,9 @@ if [ "${LORICA_Q4_GPU:-0}" = 1 ]; then
     if [ "${LORICA_Q4_Q8_WINDOW:-0}" = 1 ]; then
         options="$options LORICA_Q4_Q8_WINDOW"
     fi
+    if [ "${LORICA_Q4_EXTENDED:-0}" = 1 ]; then
+        options="$options LORICA_Q4_EXTENDED"
+    fi
     if [ "${LORICA_Q4_BATCH_ATTN:-0}" = 1 ]; then
         options="$options LORICA_Q4_BATCH_ATTN"
     fi

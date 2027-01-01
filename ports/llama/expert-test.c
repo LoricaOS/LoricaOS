@@ -88,7 +88,18 @@ static void compute(uint32_t i, const void *input, float *y, size_t n, size_t k)
 {
     assert(i && i <= count && n == saved[i].n && k == saved[i].k);
     for (size_t r = 0; r < n; ++r) {
-        if (saved[i].kind == 4)
+        if (saved[i].kind == NV_BF16) {
+            /* Reconstruct one warp, including the order of all five
+             * shuffle reductions, independently of GGML's vec_dot. */
+            float sums[32] = {0};
+            const ggml_bf16_t *a = input, *b = (const ggml_bf16_t *)saved[i].w + r*k;
+            for (size_t c = 0; c < k; ++c)
+                sums[c%32] = fmaf(ggml_bf16_to_fp32(a[c]), ggml_bf16_to_fp32(b[c]), sums[c%32]);
+            for (int off = 16; off; off /= 2)
+                for (int lane = 0; lane < off; ++lane)
+                    sums[lane] += sums[lane+off];
+            y[r] = sums[0];
+        } else if (saved[i].kind == NV_Q8_0)
             y[r] = packed_q8_dot((const block_q8_0 *)saved[i].w + r*(k/32), input, k);
         else
             y[r] = packed_q4_dot((const unsigned char *)saved[i].w + r*(k/256)*144, input, k);
@@ -124,20 +135,22 @@ static long mock(int nr, const void *input, const void *w, float *y, size_t n, s
         return n;
     }
     if (nr == 532) {
+        int bf16 = (k == 8192 && n == 64) || (k == 256 && n == 2048);
+        int q8 = (n*k == 960*2048 && k >= 2048 && k <= 10240 && k%2048 == 0) ||
+                 (n == 960 && k == 256);
         const unsigned tiles = (uint32_t)desc;
         unsigned columns = desc >> 32;
         if (columns) {
-#ifdef LORICA_Q4_Q8_WINDOW
-            assert(n == 960 && k == 2048 && columns >= 2 && columns <= 9);
-#else
-            assert(0);
+            assert((bf16 || q8) && columns >= 2 && columns <= 9);
+#ifndef LORICA_Q4_Q8_WINDOW
+            assert(bf16);
 #endif
         } else {
             columns = 1;
         }
-        assert(tiles >= 1 && tiles <= (n == 512 ? 16 : n == 960 ? 64 : 8)/columns && input && w && y);
+        assert(tiles >= 1 && tiles <= (bf16 || q8 ? 64 : n == 512 ? 16 : 8)/columns && input && w && y);
         const unsigned pairs = tiles*columns;
-        assert((n == 2048 && k == 512) || ((n == 512 || n == 960) && k == 2048));
+        assert(bf16 || q8 || (n == 2048 && k == 512) || (n == 512 && k == 2048));
         const uint32_t *handles = w;
         for (unsigned j = 0; j < pairs; ++j) {
             if (fail && !delay_failure && j == pairs - 1) {
@@ -145,7 +158,8 @@ static long mock(int nr, const void *input, const void *w, float *y, size_t n, s
                 errno = EIO;
                 return fail == 1 ? -1 : (long)j; /* error or short completion */
             }
-            const char *x = (const char *)input + (k == 512 ? j*584 : (j/tiles)*64*sizeof(block_q8_0));
+            size_t pitch = bf16 ? k*2 : q8 ? k/32*sizeof(block_q8_0) : 0;
+            const char *x = (const char *)input + (k == 512 ? j*584 : (j/tiles)*pitch);
             compute(handles[j%tiles], x, y + j*n, n, k);
         }
         if (delay_failure)
@@ -159,7 +173,7 @@ static long mock(int nr, const void *input, const void *w, float *y, size_t n, s
         count = 0;
         return 0;
     }
-    assert(w && ((kind == 0x204 && input && y) || (kind == 0x102 && !input && !y)));
+    assert(w && ((kind == 0x204 && input && y) || ((kind == 0x102 || kind == NV_BF16) && !input && !y)));
     kind &= ~0x200u;
     if (!i && kind == NV_Q8_0 && fail_upload) {
         fail_upload = 0;
@@ -194,14 +208,14 @@ static struct ggml_tensor tensor(enum ggml_type type, int k, int n, int l)
 
 static struct ggml_tensor w, x, ids, dst;
 static int32_t *routes;
-static _Alignas(64) char scratch[65536];
+static _Alignas(64) char scratch[64*8192*2];
 static struct ggml_tensor weights(int k, int n, int moe, float phase)
 {
     struct ggml_tensor w = tensor(moe ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0, k, n, moe ? EXPERTS : 1);
     w.buffer = ggml_backend_cpu_buffer_from_ptr(w.data, w.nb[3]);
     ggml_backend_buffer_set_usage(w.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     for (int a = 0; a < (moe ? TOP*2 : 1); ++a) {
-        float row[HIDDEN];
+        float row[10240];
         char *src = (char *)w.data + a*w.nb[2];
         /* A non-divisor of the tile width exposes offset or handle errors. */
         for (int i = 0; i < 7; ++i) {
@@ -279,7 +293,7 @@ static void exercise(int base, int nth, int rotate)
     const struct ggml_type_traits_cpu *t = ggml_get_type_traits_cpu(w.type);
     for (int i = 0; i < dst.ne[1]; ++i) {
         float expected[7];
-        _Alignas(64) char quantized[4096];
+        _Alignas(64) char quantized[8192*2];
         ggml_get_type_traits_cpu(t->vec_dot_type)->from_float(
             (const float *)x.data + (i % x.ne[1])*x.ne[0], quantized, x.ne[0]);
         for (int j = 0; j < 7; ++j)
@@ -566,12 +580,12 @@ static void dense_columns(int cols)
 {
     free(x.data);
     free(dst.data);
-    x = tensor(GGML_TYPE_F32, HIDDEN, cols, 1);
+    x = tensor(GGML_TYPE_F32, w.ne[0], cols, 1);
     dst = tensor(GGML_TYPE_F32, w.ne[1], cols, 1);
     dst.op = GGML_OP_MUL_MAT;
     dst.src[0] = &w;
     dst.src[1] = &x;
-    for (int i = 0; i < HIDDEN*cols; ++i)
+    for (int i = 0; i < w.ne[0]*cols; ++i)
         ((float *)x.data)[i] = cosf(i*0.025f);
 }
 
@@ -665,6 +679,93 @@ static void exercise_wide(int rows)
 
 #include "dflash-gpu-test.h"
 
+#ifdef LORICA_Q4_EXTENDED
+static void extended_q8(int k, int rows, int draft_only)
+{
+    assert(!count && lorica_expert_init());
+    prepare(k, rows, 0);
+    int tiles = rows / (k == 256 ? 960 : 960*2048/k);
+    struct ggml_compute_params p = { .nth = 1, .wdata = scratch, .wsize = sizeof scratch };
+    if (draft_only) {
+        dense_columns(8);
+        lorica_expert_window(8);
+        assert(!lorica_expert_forward(&p, &dst));
+        lorica_draft_graph(1);
+        for (int i = 0; i < tiles; ++i)
+            exercise(0, 1, 0);
+        assert(draft.uploads == (unsigned)tiles && !cache.extra_inserts);
+        exercise(0, 5, 0);
+    } else {
+        exercise(0, 1, 0);
+        assert(cache.extra_inserts == (unsigned)tiles);
+        dense_columns(9);
+        lorica_expert_window(9);
+        p.wsize = 9*ggml_row_size(GGML_TYPE_Q8_0, k)-1;
+        assert(!lorica_expert_forward(&p, &dst));
+        exercise(0, 11, 0);
+        assert(cache.wide_tiles == (unsigned)tiles*9);
+        for (int cols = 10; cols <= 64; cols += 27) {
+            dense_columns(cols);
+            lorica_expert_prefill(cols-1);
+            assert(!lorica_expert_forward(&p, &dst));
+            lorica_expert_prefill(cols);
+            exercise(0, 5, 0);
+        }
+        assert(cache.prefill_columns == 111 && cache.prefill_tiles == 111u*tiles);
+        dense_columns(65);
+        lorica_expert_prefill(65);
+        p.wsize = sizeof scratch;
+        assert(!lorica_expert_forward(&p, &dst));
+        dense_columns(19);
+        lorica_expert_prefill(19);
+        delay_failure = 1;
+    }
+    fail = 2;
+    exercise(0, 3, 0);
+    assert(cache.error == EIO);
+    uint64_t calls = cache.dense_calls;
+    exercise(0, 1, 0);
+    assert(cache.dense_calls == calls && count == (unsigned)tiles);
+    fail = 0;
+    lorica_expert_shutdown();
+    cleanup();
+}
+
+static void exercise_bf16(int k, int rows)
+{
+    assert(!count && lorica_expert_init());
+    prepare(k, rows, 0);
+    ggml_backend_buffer_free(w.buffer);
+    free(w.data);
+    w = tensor(GGML_TYPE_BF16, k, rows, 1);
+    w.buffer = ggml_backend_cpu_buffer_from_ptr(w.data, w.nb[3]);
+    ggml_backend_buffer_set_usage(w.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (int i = 0; i < k*rows; ++i)
+        ((ggml_bf16_t *)w.data)[i] = ggml_fp32_to_bf16(sinf((i%(7*k))*0.15f));
+    exercise(0, 4, 0);
+    assert(count == 4 && cache.bf16_inserts == 4 && !cache.bf16_hits);
+    exercise(0, 1, 0);
+    assert(cache.bf16_hits == 4);
+    dense_columns(9);
+    struct ggml_compute_params p = { .nth = 1, .wdata = scratch, .wsize = sizeof scratch };
+    lorica_expert_prefill(9);
+    assert(!lorica_expert_forward(&p, &dst));
+    lorica_expert_window(9);
+    p.wsize = 9*k*2 - 1;
+    assert(!lorica_expert_forward(&p, &dst));
+    exercise(0, 11, 0);
+    assert(cache.bf16_hits == 40 && cache.bf16_calls == 2);
+    fail = 2;
+    exercise(0, 4, 0);
+    assert(cache.error == EIO && cache.bf16_hits == 40);
+    exercise(0, 1, 0);
+    assert(cache.bf16_calls == 2 && count == 4);
+    fail = 0;
+    lorica_expert_shutdown();
+    cleanup();
+}
+#endif
+
 static void draft_upload_failure(void)
 {
     assert(!count && lorica_expert_init());
@@ -725,6 +826,18 @@ int main(void)
     printf("expert-test: cold Q4_K VNNI %s\n", q8_vnni_available() ? "passed" : "unavailable");
 #endif
     exercise_draft();
+#ifdef LORICA_Q4_EXTENDED
+    exercise_bf16(8192, 260);
+    exercise_bf16(8192, 256);
+    exercise_bf16(256, 8192);
+    extended_q8(4096, 2048, 0);
+    extended_q8(256, 8192, 0);
+    extended_q8(8192, 260, 0);
+    if (LORICA_Q4_DRAFT_GPU) {
+        extended_q8(6144, 2048, 1);
+        extended_q8(2048, 2048, 1);
+    }
+#endif
     if (LORICA_Q4_DRAFT_GPU)
         draft_upload_failure();
     assert(SLOTS == 8 && TILES == 66 && lorica_expert_init());
