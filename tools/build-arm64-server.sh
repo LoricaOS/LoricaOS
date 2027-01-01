@@ -90,9 +90,16 @@ BEARSSL_A64="$REPO/build/bearssl-install-arm64"
 # 2d. curl — herald's network transport (static aarch64 + bearssl-arm64). Cached
 #     build/curl-arm64/curl reused; else cross-built (autoconf, a few minutes).
 log "== curl =="
-[ -f "$REPO/build/curl-arm64/curl" ] || \
-   REPO="$REPO" CC="$CC" HOST=aarch64-linux-musl BEARSSL_INSTALL="$BEARSSL_A64" \
-       AR="$AR" RANLIB="${CROSS}ranlib" STRIP="$STRIP" SUFFIX=-arm64 bash tools/build-curl.sh
+curl_key=$(sha256sum tools/{build-arm64-userland,build-curl,fetch-curl}.sh "$CC" \
+    "$SYSROOT/usr/lib/libc.a" "$BEARSSL_A64/lib/libbearssl.a" | sha256sum | cut -d' ' -f1)
+if [[ ! -s build/curl-arm64/curl || ! -f build/curl-arm64/.recipe ||
+      $(cat build/curl-arm64/.recipe) != "$curl_key" ]]; then
+    # Make does not track changes to configure flags in cached object files.
+    rm -rf build/curl-build-arm64
+    REPO="$REPO" CC="$CC" HOST=aarch64-linux-musl BEARSSL_INSTALL="$BEARSSL_A64" \
+        AR="$AR" RANLIB="${CROSS}ranlib" STRIP="$STRIP" SUFFIX=-arm64 bash tools/build-curl.sh
+    printf '%s\n' "$curl_key" > build/curl-arm64/.recipe
+fi
 cp build/curl-arm64/curl "$BLOBS/curl.bin"
 
 # 3. coreutils — cross-compile every util under $COREUTILS/src/<name>/ with the

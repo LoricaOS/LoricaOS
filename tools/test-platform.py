@@ -110,6 +110,12 @@ def exercise(args, work):
                 line("cat witness")
                 vm.expect("\nservernote", 10)
                 vm.expect("loricaos:~", 10)
+                if arm:
+                    # Use a dummy argument so curl exercises argv scrubbing
+                    # on the actual Aegis stack. No network access required.
+                    line(f"curl -fsS -u probe: file:///{witness}")
+                    vm.expect("\nservernote", 15)
+                    vm.expect("loricaos:~", 10)
                 line("uname")
                 vm.expect("\nAegis", 10)
                 vm.expect("loricaos:~", 10)

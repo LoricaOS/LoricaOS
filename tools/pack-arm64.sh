@@ -23,10 +23,10 @@ chmod 0600 "$stage/etc/shadow" "$stage/etc/aegis/admin"
 rm -f "$image"
 "${MKE2FS:-mke2fs}" -q -t ext2 -b 4096 -i 32768 -d "$stage" -L aegis-arm64 \
     -U "$uuid" -E hash_seed=45a0ebad-373c-543b-8732-3cfe1b4b4e1a "$image" "$size"
-# mke2fs -d copies staging ownership and inode times. Normalize both in
-# the image so separate checkouts produce identical, root-owned files.
+# mke2fs -d copies staging ownership, permissions and inode times. Set
+# the guest modes in the image, independent of the checkout's umask.
 python3 - "$stage" "$image" <<'PY'
-import os, subprocess, sys
+import os, stat, subprocess, sys
 from pathlib import Path
 stage = Path(sys.argv[1])
 commands = []
@@ -35,6 +35,16 @@ for entry in [stage, *sorted(stage.rglob("*"))]:
     name = "/" if entry == stage else "/" + entry.relative_to(stage).as_posix()
     if any(c in name for c in '"\n\r\\'):
         sys.exit(f"Unsupported ext2 staging path: {name!r}")
+    mode = entry.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        commands.append(f'sif "{name}" mode 040755\n')
+    elif stat.S_ISREG(mode):
+        # Preserve the executable bit from the validated payload. The
+        # credentials must stay owner-only, even on a permissive builder.
+        perms = "755" if mode & stat.S_IXUSR else "644"
+        if name in ("/etc/shadow", "/etc/aegis/admin"):
+            perms = "600"
+        commands.append(f'sif "{name}" mode 0100{perms}\n')
     for field in ("uid", "gid"):
         commands.append(f'sif "{name}" {field} 0\n')
     for field in ("atime", "ctime", "mtime", "crtime"):

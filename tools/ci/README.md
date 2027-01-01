@@ -27,8 +27,10 @@ Use Ubuntu 24.04 x86-64, `gcc-13=13.3.0-6ubuntu2~24.04.2`, binutils, GCC 14 for
 Aegis, the AArch64 GNU cross toolchain, Python with kconfiglib 14.1.0, QEMU
 and Rust 1.93.1 with the musl target. The x86 ELF files include the full
 Ubuntu GCC revision in `.comment`, which is covered by the payload lock.
-Use the same `SOURCE_DATE_EPOCH` for
-comparisons. It defaults to the OS commit timestamp.
+Use the same `SOURCE_DATE_EPOCH` for comparisons. It defaults to the OS
+commit timestamp. Match the runner's host libraries too. TinySSH statically
+links Ubuntu's musl (`1.2.4-2`), and the indexed media use the distribution
+LZ4 encoder (`liblz4-1` version `1.9.4-1build1.1`).
 
 ```bash
 set -euo pipefail

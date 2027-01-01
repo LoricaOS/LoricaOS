@@ -23,6 +23,14 @@ mkdir -p "$BUILD_DIR" "$OUT"
 
 cd "$BUILD_DIR"
 
+# Aegis puts argv strings on the writable user stack. Without a binfmt
+# handler, curl's configure cannot run its ARM64 probe and defaults to
+# leaving sensitive arguments visible. Require the same scrubbing either
+# way. Keep the probe and fail on a negative result below.
+if [[ $HOST == aarch64-linux-musl ]]; then
+    export CPPFLAGS="${CPPFLAGS:-} -DHAVE_WRITABLE_ARGV=1"
+fi
+
 "$CURL_SRC/configure" \
   CC="$CC" \
   CFLAGS="-O2 -fno-pie" \
@@ -57,6 +65,11 @@ cd "$BUILD_DIR"
   --disable-threaded-resolver \
   --with-bearssl="$BEARSSL_INSTALL" \
   --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt
+
+if [[ $HOST == aarch64-linux-musl ]] && ! grep -Eq '^curl_cv_writable_argv=(yes|cross)$' config.log; then
+    echo "[curl] ARM64 requires writable argv for argument scrubbing" >&2
+    exit 1
+fi
 
 # Do NOT force a -static tool link: curl's tool shares curlx_* symbols with
 # libcurl that don't resolve in a plain static relink against this curl/bearssl,

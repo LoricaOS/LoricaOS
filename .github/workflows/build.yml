@@ -240,10 +240,16 @@ jobs:
             iso="build/arm64-images/loricaos-$(cat VERSION)-arm64-$p.iso"
             cp "build/arm64-$p/boot.iso" "$RUNNER_TEMP/boot.iso"
             cp "build/arm64-$p/rootfs.ext2" "$RUNNER_TEMP/rootfs.ext2"
+            # A checkout with umask 077 must produce the same guest modes.
+            chmod -R go-rwx "build/arm64-$p/rootfs"
             bash tools/pack-arm64.sh "$p" "$RUNNER_TEMP/repacked.iso"
             cmp "$iso" "$RUNNER_TEMP/repacked.iso"
             cmp "build/arm64-$p/boot.iso" "$RUNNER_TEMP/boot.iso"
             cmp "build/arm64-$p/rootfs.ext2" "$RUNNER_TEMP/rootfs.ext2"
+            for private in /etc/shadow /etc/aegis/admin; do
+              debugfs -R "stat $private" "build/arm64-$p/rootfs.ext2" |
+                grep -E 'Type: +regular +Mode: +0600 '
+            done
             python3 tools/test-platform.py "arm64-$p" "build/arm64-$p" \
               --firmware /usr/share/AAVMF/AAVMF_CODE.fd --live "$iso"
           done
