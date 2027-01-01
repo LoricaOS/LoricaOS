@@ -74,17 +74,23 @@ stage_desktop_component() {
     local paths=(--exclude="$1/tests/*" --exclude="$1/test/*" --exclude="$1/README.md" --include="$1/*")
     local speed="$REPO/docs/v2-boot-speed.patch"
     case "$1" in
-        glyph|bastion|lumen|lumen-shell|citadel-dock)
-            if git -C "$tmp" apply --check --reverse "${paths[@]}" "$speed" 2>/dev/null; then
-                return 0
-            fi ;;
+        glyph|bastion|lumen|lumen-shell|citadel-dock) ;;
         *) speed= ;;
     esac
-    if [[ $1 != citadel-dock ]]; then
-        stage_workbench_component "$1"
+    if [[ -z $speed ]] || ! git -C "$tmp" apply --check --reverse "${paths[@]}" "$speed" 2>/dev/null; then
+        if [[ $1 != citadel-dock ]]; then
+            stage_workbench_component "$1"
+        fi
+        if [[ -n $speed ]]; then
+            git -C "$tmp" apply "${paths[@]}" "$speed"
+        fi
     fi
-    if [[ -n $speed ]]; then
-        git -C "$tmp" apply "${paths[@]}" "$speed"
+    # Lumen's split repaint also applies to trees with the boot changes.
+    if [[ $1 == lumen ]]; then
+        local repaint="$REPO/docs/v2-lumen-repaint.patch"
+        if ! git -C "$tmp" apply --check --reverse "${paths[@]}" "$repaint" 2>/dev/null; then
+            git -C "$tmp" apply "${paths[@]}" "$repaint"
+        fi
     fi
 }
 

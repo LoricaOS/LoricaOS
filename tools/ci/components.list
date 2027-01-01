@@ -1,6 +1,6 @@
 # Preview x86-64 payloads from the pinned alpha tags plus the in-tree handoffs.
 # The format and fingerprint algorithm are identical to tools/components.list.
-lumen 2.0.0 a6e1a29d05d346a13c448c9ce24cc868f256c423d0986d07ccb7ad569b310944
+lumen 2.0.0 e29c85ff2e393c6c980663f3e0939161a8f6b8bc825a2835e0db1553348431ca
 bastion 2.0.0 63eae661a7503a678ea0d68d3d4b922bbb069afe5dc35839880e86ef62a0b2e3
 citadel-dock 2.0.0 03e10314a4e26c8acd4e2e345e43fa927b62c0d842245fdd33aece4b43b0f1b3
 lumen-shell 2.0.0 36cad64a53ebab480997fa40eb3c2fa8c75ff2e24af7c781eb9090dcb94510c6

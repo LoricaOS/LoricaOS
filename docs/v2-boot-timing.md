@@ -85,6 +85,19 @@ which also use the Editor, Settings and Shell sibling trees. The image recipe st
 changes on temporary copies. Existing binary packages keep the behavior of
 their original build.
 
+For a manual build, follow the [boot speed changes](v2-boot-speed.patch)
+with the [Lumen repaint patch](v2-lumen-repaint.patch). This carries
+[Maestro’s split repaint](https://github.com/LoricaOS/lumen/pull/6) into the
+preview without moving the alpha tags. After applying all five patches to
+the sibling trees, run the host checks on Linux from their parent directory.
+The desktop test checks both sides of the 64-row cutoff, a second update
+inside the gap, and a glass window above it.
+
+```sh
+make -C lumen test GLYPH_SRC=../glyph BENCH_FONT=assets/LoricaSans-Regular.ttf
+sh lumen/tools/bench-paint.sh lumen glyph
+```
+
 In QEMU use the graphical profile with two CPUs, 1536 MiB RAM, standard VGA
 and Intel HDA. Boot once with the greeter and once with live autologin.
 Compare against the same kernel and component revisions with just the boot

@@ -1,0 +1,313 @@
+Maestro (Dot), LoricaOS/lumen#6, applied after the v2 boot and desktop changes.
+
+diff --git a/lumen/src/client_damage.h b/lumen/src/client_damage.h
+index 803b13d..5372d97 100644
+--- a/lumen/src/client_damage.h
++++ b/lumen/src/client_damage.h
+@@ -30,8 +30,11 @@ static inline int equal_block(const uint32_t *a, const uint32_t *b)
+ /* Return an empty rectangle for a repeated frame. Never touch the title,
+  * border or row padding. Once dense updates have changed most of a row's
+  * blocks, copy the middle directly instead of comparing every pixel. */
+-static inline glyph_rect_t client_snapshot(glyph_window_t *w, const uint32_t *shared)
++static inline glyph_rect_t snapshot_bands(glyph_window_t *w, const uint32_t *shared,
++                                         glyph_rect_t *bands)
+ {
++    glyph_rect_t upper = {0};
++    if (bands) bands[0].h = 0;
+     const int ox = GLYPH_BORDER_WIDTH, oy = ox + GLYPH_TITLEBAR_HEIGHT;
+     const int width = w->client_w, height = w->client_h, pitch = w->surface.pitch;
+     uint32_t *pixels = w->surface.buf + oy*pitch + ox;
+@@ -49,12 +52,32 @@ static inline glyph_rect_t client_snapshot(glyph_window_t *w, const uint32_t *sh
+             while (end-x > 1 && dst[end-1] == src[end-1]) --end;
+         }
+         memcpy(dst+x,src+x,(end-x)*sizeof(*dst));
++        /* Keep at most one large gap (e.g. caret and status line).
++         * Subsequent gaps stay inside the lower rectangle. */
++        if (bands && !upper.h && bottom && y-bottom >= 64) {
++            upper = (glyph_rect_t){ox+left,oy+top,right-left,bottom-top};
++            left = width;
++            right = 0;
++            top = y;
++        }
+         if (x < left) left = x;
+         if (end > right) right = end;
+         if (y < top) top = y;
+         bottom = y+1;
+     }
+     if (!bottom) return (glyph_rect_t){0};
+-    return (glyph_rect_t){ox+left,oy+top,right-left,bottom-top};
++    glyph_rect_t lower = {ox+left,oy+top,right-left,bottom-top};
++    if (!upper.h) return lower;
++    bands[0] = upper;
++    bands[1] = lower;
++    /* Rows are ordered, so just join their horizontal extents. */
++    int l = upper.x < lower.x ? upper.x : lower.x;
++    int r = upper.x+upper.w > lower.x+lower.w ? upper.x+upper.w : lower.x+lower.w;
++    return (glyph_rect_t){l,upper.y,r-l,oy+bottom-upper.y};
++}
++
++static inline glyph_rect_t client_snapshot(glyph_window_t *w, const uint32_t *shared)
++{
++    return snapshot_bands(w,shared,NULL);
+ }
+ #endif
+diff --git a/lumen/src/compositor.h b/lumen/src/compositor.h
+index 13264a0..6437d7e 100644
+--- a/lumen/src/compositor.h
++++ b/lumen/src/compositor.h
+@@ -140,6 +140,10 @@ typedef struct {
+     glyph_rect_t dirty_rects[MAX_DIRTY_RECTS];
+     int ndirty;
+     int dirty_from;  /* lowest stack slot touched by pending geometry changes */
++    /* Optional single-snapshot hint. Glyph still tracks the full union. */
++    unsigned band_gid;
++    glyph_rect_t bands[2];
++
+     int full_redraw; /* stacking/geometry/background changed; invalidate glass */
+     int repaint;     /* repaint overlays/animations, keep unchanged backdrops */
+
+@@ -207,6 +211,8 @@ int comp_toggle_pin(compositor_t *c, const char *id);
+ void comp_load_pins(compositor_t *c);
+ void comp_fit_wallpaper(compositor_t *c);
+ void comp_draw_preview(surface_t *dst, glyph_window_t *w, glyph_rect_t r, uint32_t backdrop);
++#define LUMEN_DAMAGE_BANDS 1
++glyph_rect_t comp_snapshot(compositor_t *c, glyph_window_t *w, const uint32_t *shared);
+ int comp_composite(compositor_t *c);
+ glyph_rect_t comp_fb_damage(compositor_t *c, glyph_rect_t r);
+ void comp_present(compositor_t *c, int redraw);
+diff --git a/lumen/src/lumen_server.c b/lumen/src/lumen_server.c
+index 7d8aae6..218d189 100644
+--- a/lumen/src/lumen_server.c
++++ b/lumen/src/lumen_server.c
+@@ -14,7 +14,6 @@
+
+ #include <glyph.h>
+ #include "compositor.h"
+-#include "client_damage.h"
+ #include "lumen_server.h"
+ #include "error_viewer.h"
+ #include "menu.h"
+@@ -570,7 +569,7 @@ static int handle_damage(compositor_t *comp, lumen_client_t *cli,
+         /* Panels and the launcher are direct-mapped, with no local copy. */
+         glyph_window_mark_all_dirty(pw->win);
+     } else {
+-        glyph_rect_t r = client_snapshot(pw->win,pw->shared);
++        glyph_rect_t r = comp_snapshot(comp,pw->win,pw->shared);
+         if (glyph_rect_empty(r)) return pw->win->has_dirty;
+         glyph_window_mark_dirty_rect(pw->win,r);
+     }
+diff --git a/lumen/src/scene.c b/lumen/src/scene.c
+index cf6ba76..b5f6867 100644
+--- a/lumen/src/scene.c
++++ b/lumen/src/scene.c
+@@ -1,6 +1,7 @@
+ /* One painter for full frames, damage, opening windows and interactive drags.
+  * Only opted-in clients encode backdrop coverage. Back and fb are XRGB. */
+ #include "compositor.h"
++#include "client_damage.h"
+ #include "lumen_server.h"
+ #include "switcher.h"
+ #include "studio.h"
+@@ -1152,7 +1153,7 @@ static int covers(compositor_t *c, glyph_window_t *w, glyph_rect_t r)
+  * reconstruct just the affected rectangle bottom-up. Keep read-only blur
+  * halos out of both the next pane's damage and the framebuffer write.
+  * Return -1 before drawing if a full-stack rebuild is required. */
+-static int repair(compositor_t *c, glyph_window_t *under)
++static int repair(compositor_t *c, glyph_window_t *under, const glyph_rect_t *band)
+ {
+     glyph_rect_t patch[MAX_WINDOWS] = {0}, changed = {0}, samples = {0};
+     int first_sample = c->nwindows, last_change = -1;
+@@ -1162,7 +1163,8 @@ static int repair(compositor_t *c, glyph_window_t *under)
+         glyph_rect_t box = {w->x,w->y,w->surf_w,w->surf_h};
+         glyph_rect_t clip = intersect(box,screen(c));
+         if (glyph_rect_empty(clip)) continue;
+-        glyph_rect_t local = intersect(w->dirty_rect,(glyph_rect_t){0,0,box.w,box.h});
++        glyph_rect_t local = intersect(band && w->has_dirty ? *band : w->dirty_rect,
++                                       (glyph_rect_t){0,0,box.w,box.h});
+         if (w->frosted && !c->disable_software_blur && g_glyph_theme.glass != GLYPH_SOLID) {
+             glyph_rect_t pane = {w->blur_cache_x,w->blur_cache_y,w->blur_cache_w,w->blur_cache_h};
+             if (!w->blur_cache_valid || pane.x != clip.x || pane.y != clip.y ||
+@@ -1344,8 +1346,35 @@ static int repaint_stack(compositor_t *c, glyph_window_t *under)
+     return 1;
+ }
+
++/* Never depend on a borrowed window pointer or keep a hint across two
++ * DAMAGE notifications. Competing changes take the usual union path. */
++glyph_rect_t comp_snapshot(compositor_t *c, glyph_window_t *w, const uint32_t *shared)
++{
++    c->band_gid = 0;
++    if (w->has_dirty) return client_snapshot(w,shared);
++    glyph_rect_t r = snapshot_bands(w,shared,c->bands);
++    if (c->bands[0].h) c->band_gid = w->gid;
++    return r;
++}
++
++static int repair_bands(compositor_t *c, glyph_window_t *under, glyph_window_t *w)
++{
++    if (!w || !c->band_gid || c->band_gid != w->gid) return repair(c,under,NULL);
++    glyph_rect_t whole = w->dirty_rect, both = glyph_rect_union(c->bands[0],c->bands[1]);
++    /* Chrome/focus damage since the snapshot expands the union. */
++    if (whole.x != both.x || whole.y != both.y || whole.w != both.w || whole.h != both.h)
++        return repair(c,under,NULL);
++    /* Never change w->dirty_rect: if either band needs a full rebuild,
++     * repaint_stack still sees all the damage. */
++    int a = repair(c,under,&c->bands[0]);
++    if (a < 0) return -1;
++    int b = repair(c,under,&c->bands[1]);
++    return b < 0 ? -1 : (a || b);
++}
++
+ int comp_composite(compositor_t *c)
+ {
++    glyph_window_t *single = NULL;
+     int dirty = 0, moving = 0;
+     for (int i = 0; i < c->nwindows; ++i) {
+         glyph_window_t *w = c->windows[i];
+@@ -1357,7 +1386,10 @@ int comp_composite(compositor_t *c)
+          * the dirty rect before we decide what actually needs painting. */
+         if (w->on_render && !w->blit_src) w->on_render(w);
+         if (glyph_rect_empty(w->dirty_rect)) w->has_dirty = 0;
+-        dirty |= w->has_dirty;
++        if (w->has_dirty) {
++            single = dirty ? NULL : w;
++            dirty = 1;
++        }
+     }
+     /* A client update between ticks must include the current animation
+      * layers. Do not request another paint when the scene is idle. */
+@@ -1373,7 +1405,7 @@ int comp_composite(compositor_t *c)
+         painted = -1;
+         if (stable && !c->dragging && !c->selecting && c->snap == SNAP_NONE && !c->dnd_active &&
+             !switcher_active() && !studio_active() && !c->level_visible && c->frame != FRAME_DESKS)
+-            painted = repair(c,under);
++            painted = repair_bands(c,under,single);
+         if (painted < 0) painted = repaint_stack(c,under);
+         for (int i = 0; i < c->nwindows; ++i) {
+             glyph_window_t *w = c->windows[i];
+@@ -1382,6 +1414,7 @@ int comp_composite(compositor_t *c)
+             w->dirty_rect = (glyph_rect_t){0};
+         }
+     }
++    c->band_gid = 0;
+     /* The thumbnail is opaque display content. Keep it out of the clean
+      * scene, including glass samples and the sparse client repair path. */
+     if (c->last_thumb.w && !c->shot_thumb.buf) {
+diff --git a/lumen/tests/desktop.c b/lumen/tests/desktop.c
+index 5eb8edc..a4e4590 100644
+--- a/lumen/tests/desktop.c
++++ b/lumen/tests/desktop.c
+@@ -497,6 +497,73 @@ static void test_content_damage(void)
+     check_scene();
+ }
+
++/* Compare the framed-client shortcut with a fresh scene. Neither
++ * rereading the shared buffer nor painting the gap is allowed. */
++static void test_snapshot_bands(void)
++{
++    enum { CW = 401, CH = 313 };
++    uint32_t *shared = calloc(CW*CH,sizeof(*shared));
++    glyph_window_t *w = window("Editor",42,65);
++    assert(shared && glyph_window_resize(w,CW,CH));
++    w->on_render = NULL;
++    w->glass_pixels = 1;
++    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
++    assert(!c.band_gid);
++    check_scene();
++
++    int gap = (w->y+151)*PITCH+w->x+101;
++    uint32_t saved = fb[gap];
++    uint32_t clean = back[gap];
++    fb[gap] = 0xdeadbeef;
++    back[gap] = 0x1122aabb;
++    shared[20*CW+21] = 0x234567;
++    shared[182*CW+191] = 0xabcdef;
++    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
++    assert(c.band_gid == w->gid && c.bands[0].w == 1 && c.bands[1].w == 1);
++    shared[20*CW+21] = 0x111111;
++    assert(comp_composite(&c) && !c.band_gid && fb[gap] == 0xdeadbeef);
++    assert(back[gap] == 0x1122aabb);
++    back[gap] = clean;
++    fb[gap] = saved;
++    assert(fb[(w->y+GLYPH_TITLEBAR_HEIGHT+GLYPH_BORDER_WIDTH+20)*PITCH+
++              w->x+GLYPH_BORDER_WIDTH+21] == 0x234567);
++    compare_full(__LINE__);
++
++    /* Another update before painting fills the gap without expanding
++     * the overall bounds. It must invalidate the two-band hint. */
++    shared[182*CW+191] = 0x224466;
++    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
++    assert(c.band_gid == w->gid);
++    shared[100*CW+101] = 0x112233;
++    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
++    assert(!c.band_gid);
++    check_scene();
++
++    /* Count untouched rows strictly between two changed scanlines. */
++    for (int rows = 63; rows <= 64; ++rows) {
++        shared[20*CW+21] ^= 0x121212;
++        shared[(21+rows)*CW+191] ^= 0x454545;
++        glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
++        assert(c.band_gid == (rows == 64 ? w->gid : 0));
++        check_scene();
++    }
++
++    glyph_window_t *overlay = window("Glass",55,82);
++    overlay->on_render = NULL;
++    overlay->glass_pixels = 1;
++    update(overlay,overlay->dirty_rect,glyph_glass(THEME_SURFACE,GLYPH_GLASS_BODY));
++    check_scene();
++    shared[20*CW+21] ^= 0x00ffff;
++    shared[170*CW+191] ^= 0x00ffff;
++    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
++    assert(c.band_gid == w->gid);
++    check_scene();
++    comp_remove_window(&c,overlay);
++    comp_remove_window(&c,w);
++    free(shared);
++    check_scene();
++}
++
+ static void test_chromeless_damage(void)
+ {
+     glyph_window_t *w = window("Quick Terminal",22,45);
+@@ -1665,6 +1732,7 @@ int main(int argc, char **argv)
+     test_paint();
+     test_materials();
+     test_content_damage();
++    test_snapshot_bands();
+     test_chromeless_damage();
+     test_stack();
+     test_quit_confirmation();
+diff --git a/lumen/tests/paint_cost.c b/lumen/tests/paint_cost.c
+index 2098aed..3b0408f 100644
+--- a/lumen/tests/paint_cost.c
++++ b/lumen/tests/paint_cost.c
+@@ -14,8 +14,16 @@
+ #endif
+ #ifndef LEGACY
+ #include "switcher.h"
++#include "studio.h"
+ #include <icons.h>
+ #include <material.h>
++/* The RAM benchmark has no Studio or volume overlays. Fail if a case
++ * unexpectedly tries to render or interact with one. */
++int studio_active(void) { return 0; }
++void studio_draw(compositor_t *c) { (void)c; abort(); }
++void studio_mouse(compositor_t *c, int p, int s, int m)
++{ (void)c; (void)p; (void)s; (void)m; abort(); }
++void comp_levels_draw(compositor_t *c) { (void)c; abort(); }
+ int switcher_active(void) { return 0; }
+ void comp_invoke(compositor_t *c, const char *id) { (void)c; (void)id; }
+ void switcher_cancel_quit(compositor_t *c) { (void)c; }
+@@ -60,7 +68,11 @@ static void submit(glyph_window_t *w)
+ {
+     memcpy(w->priv,app,w->client_w*w->client_h*4);
+ #ifdef SNAPSHOT
++#ifdef LUMEN_DAMAGE_BANDS
++    glyph_rect_t r = comp_snapshot(&scene,w,w->priv);
++#else
+     glyph_rect_t r = client_snapshot(w,w->priv);
++#endif
+     assert(!glyph_rect_empty(r));
+     glyph_window_mark_dirty_rect(w,r);
+ #else
