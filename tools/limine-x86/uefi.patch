@@ -1,0 +1,144 @@
+diff --git a/common/common.mk b/common/common.mk
+--- a/common/common.mk
++++ b/common/common.mk
+@@ -93,6 +93,10 @@
+ endif
+ 
+ ifeq ($(TARGET),uefi-x86-64)
++    # Keep the firmware reserve zeroed, but issue wide loads and stores.
++    $(call MKESCAPE,$(BUILDDIR))/common/mm/pmm.s2.o \
++    $(call MKESCAPE,$(BUILDDIR))/common/drivers/disk.s2.o \
++    $(call MKESCAPE,$(BUILDDIR))/common/lib/part.s2.o: override CFLAGS_FOR_TARGET += -mstringop-strategy=unrolled_loop
+     ifeq ($(CC_FOR_TARGET_IS_CLANG),1)
+         override CC_FOR_TARGET += \
+             -target x86_64-unknown-none-elf
+diff --git a/common/entry.s3.c b/common/entry.s3.c
+--- a/common/entry.s3.c
++++ b/common/entry.s3.c
+@@ -35,8 +35,12 @@
+     gRT = SystemTable->RuntimeServices;
+     efi_image_handle = ImageHandle;
+ 
++#if defined (__x86_64__)
++    bli_start_clock();
++#else
+     calibrate_tsc();
+     usec_at_bootloader_entry = rdtsc_usec();
++#endif
+ 
+     EFI_STATUS status;
+ 
+diff --git a/common/lib/bli.c b/common/lib/bli.c
+--- a/common/lib/bli.c
++++ b/common/lib/bli.c
+@@ -85,6 +85,30 @@
+             (len + 1) * sizeof(wchar_t),
+             time_wstr);
+ }
++
++#if defined (__x86_64__)
++static uint64_t entry_ticks;
++static bool clock_pending;
++
++void bli_start_clock(void) {
++    entry_ticks = rdtsc();
++    tsc_freq = tsc_freq_arch();
++    usec_at_bootloader_entry = tsc_to_usec(entry_ticks);
++    clock_pending = tsc_freq == 0;
++}
++
++// With no architectural frequency the three 10ms UEFI Stall samples can
++// run while the firmware's menu timer and input events are already armed.
++// No x86 UEFI caller needs stall() before boot. Retain the original TSC
++// sample so the time reported to BLI and the kernel includes setup.
++void bli_finish_clock(void) {
++    if (!clock_pending) return;
++    clock_pending = false;
++    calibrate_tsc();
++    usec_at_bootloader_entry = tsc_to_usec(entry_ticks);
++    bli_set_loader_time(L"LoaderTimeInitUSec", usec_at_bootloader_entry);
++}
++#endif
+ 
+ void init_bli(void) {
+     bli_set_loader_time(L"LoaderTimeInitUSec", usec_at_bootloader_entry);
+diff --git a/common/lib/bli.h b/common/lib/bli.h
+--- a/common/lib/bli.h
++++ b/common/lib/bli.h
+@@ -4,6 +4,10 @@
+ #if defined (UEFI)
+ 
+ void init_bli(void);
++#if defined (__x86_64__)
++void bli_start_clock(void);
++void bli_finish_clock(void);
++#endif
+ void bli_on_boot(void);
+ bool bli_update_oneshot_timeout(size_t *timeout, bool *skip_timeout);
+ bool bli_update_timeout(size_t *timeout, bool *skip_timeout);
+diff --git a/common/lib/getchar.c b/common/lib/getchar.c
+--- a/common/lib/getchar.c
++++ b/common/lib/getchar.c
+@@ -12,10 +12,12 @@
+ #  include <lib/part.h>
+ #elif defined (UEFI)
+ #  include <efi.h>
++#  include <lib/part.h>
+ #endif
+ #include <drivers/mouse.h>
+ #include <drivers/serial.h>
+ #include <sys/cpu.h>
++#include <lib/bli.h>
+ 
+ enum {
+     MOUSE_MODE_OFF,
+@@ -464,11 +466,35 @@
+ 
+     gBS->SetTimer(events[1], TimerRelative,
+                   milliseconds > UINT64_MAX / 10000 ? UINT64_MAX : milliseconds * 10000);
++#if defined (__x86_64__)
++    if (milliseconds >= 100) bli_finish_clock();
++    bool warming = milliseconds >= 100 && quiet && mouse_mode == MOUSE_MODE_NO_MOVES &&
++                   volume_ahead_start(boot_volume);
++#endif
+ 
+ again:
+     memset(&kd, 0, sizeof(EFI_KEY_DATA));
+ 
++#if defined (__x86_64__)
++    // Check the same firmware events in WaitForEvent order. CheckEvent
++    // consumes a signalled event, so dispatch it directly. At most one
++    // bounded transfer between polls, with the original timer still armed.
++    while (warming) {
++        for (which = 0; which < 2 + pointer_count; which++) {
++            EFI_STATUS state = gBS->CheckEvent(events[which]);
++            if (state == EFI_SUCCESS) goto dispatch;
++            if (state != EFI_NOT_READY) {
++                warming = false;
++                break;
++            }
++        }
++        if (warming) warming = volume_ahead_next() || uri_ahead_next();
++    }
++#endif
+     gBS->WaitForEvent(2 + pointer_count, events, &which);
++#if defined (__x86_64__)
++dispatch:
++#endif
+ 
+     if (which == 1) {
+         gBS->CloseEvent(events[1]);
+diff --git a/common/menu.c b/common/menu.c
+--- a/common/menu.c
++++ b/common/menu.c
+@@ -2221,6 +2221,10 @@
+ #if defined (BIOS)
+     bios_finish_clock();
+ #endif
++#if defined (UEFI) && defined (__x86_64__)
++    // Zero-timeout, editor and menu re-entry paths also need a clock.
++    bli_finish_clock();
++#endif
+     // Kill the mouse so no packets pile up.
+     mouse_deinit();
+ 

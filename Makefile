@@ -292,6 +292,20 @@ ESP_SERVER  = $(BUILD)/esp-server.img
 RECOVERY_ROOTFS = $(BUILD)/recovery-rootfs.img
 HOSTCC    ?= cc
 
+# Rebuild the two performance-sensitive loaders and matching BIOS installer.
+# IA-32 EFI and ARM64 stay on the upstream binary archive.
+LIMINE_X86 = $(BUILD)/limine-x86
+LIMINE_X86_FILES = $(addprefix $(LIMINE_X86)/,limine limine-bios.sys limine-bios-cd.bin BOOTX64.EFI)
+$(LIMINE_X86_FILES) &: tools/limine/VERSION tools/limine-x86/VERSION tools/limine-x86/build.sh \
+                      tools/limine-x86/long-mode.patch tools/limine-x86/uefi.patch \
+                      tools/limine-x86/hash_blocks.c tools/limine-x86/hash_blocks.ld \
+                      tools/limine-source-date.patch
+	+MAKE="$(MAKE)" bash tools/limine-x86/build.sh "$(LIMINE_X86)"
+
+EFI_TOOLS = $(LIMINE_X86)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BIN) tools/prepare-limine-efi.sh tools/blake2b.sh
+ISO_TOOLS = $(EFI_TOOLS) $(LIMINE_X86_FILES) tools/gen-limine-conf.sh tools/limine-x86/COPYING
+
+# The upstream enrollment tool handles the config field on both x86 loaders.
 # Only patch a build copy of the verified host tool. During GPT conversion
 # bios-install seeds the four MBR ID bytes from the clock. Leave the pinned
 # loaders, config enrollment and non-build deployments unchanged.
@@ -303,47 +317,19 @@ $(LIMINE_BIN): $(LIMINE_DIR)/limine.c $(LIMINE_DIR)/limine-bios-hdd.h tools/limi
 # FAT dates start in 1980. Earlier epochs otherwise wrap to the next century.
 MTOOLS_ENV = SOURCE_DATE_EPOCH=$$((SOURCE_DATE_EPOCH < 315532800 ? 315532800 : SOURCE_DATE_EPOCH))
 
-# Installed-system ESP: 8 MiB FAT16 carrying Limine's UEFI binaries, the
-# generated installed-mode limine.conf, and current/previous kernel slots. Limine reads
-# the kernel from this FAT ESP (boot():/boot/aegis.elf) — reliable, unlike its
-# ext2 driver on our rootfs (1 KiB blocks / dir_index). The installer
-# raw-copies this image to the target disk's ESP partition unchanged
-# (user/lib/libinstall/copy.c); the kernel then mounts the real ext2 root from
-# nvme itself.
-# Size (16384 x 512B sectors = 8 MiB) MUST stay in lockstep with
-# ESP_SIZE_BYTES in user/lib/libinstall/libinstall.h — the installer's GPT
-# layout and raw copy both derive from that constant. Content is ~1.3 MiB
-# (BOOTX64.EFI + two 3 MiB kernel slots + limine.conf); 8 MiB leaves headroom and
-# clears the FAT16 minimum-cluster floor.
-# $(1)=ESP image  $(2)=gen-limine installed-mode (installed | server-installed).
-# The installed-boot menu differs by profile: desktop defaults to graphical,
-# server is text-only (no compositor to boot into).
+# One 8 MiB FAT16 ESP with EFI loaders, both 3 MiB kernel slots and
+# recovery. For unsigned indexed images, also stage the matching BIOS
+# loader in the space freed by packing the recovery disk.
+ESP_TOOLS = $(EFI_TOOLS) $(LIMINE_X86_FILES) tools/build-esp.py tools/packed_disk.py tools/gen-limine-conf.sh
+# A signed build must never reuse a previously generated unsigned ESP.
+ifneq ($(strip $(SECURE_BOOT_KEY) $(SECURE_BOOT_CERT)),)
+.PHONY: force-signed-esp
+ESP_TOOLS += force-signed-esp
+endif
 define ESP_RULE
 	@mkdir -p $(BUILD)
-	cp $(KERNEL_STRIPPED) $(1).kernel-slot
-	@test $$(stat -c %s $(1).kernel-slot) -le 3145728 || { echo 'kernel exceeds 3 MiB ESP slot' >&2; exit 1; }
-	truncate -s 3M $(1).kernel-slot
-	KERNEL_HASH=$$(tools/blake2b.sh $(1).kernel-slot) \
-	OLD_KERNEL_HASH=$$(tools/blake2b.sh $(1).kernel-slot) \
-	RECOVERY_HASH=$$(tools/blake2b.sh $(RECOVERY_ROOTFS)) \
-	sh tools/gen-limine-conf.sh $(2) > $(1).conf
-	dd if=/dev/zero of=$(1) bs=512 count=16384 2>/dev/null
-	# mtools uses SOURCE_DATE_EPOCH for mmd and mcopy (without -m),
-	# including . and .. entries. Insert files in C locale name order.
-	/sbin/mkfs.fat --invariant -i 4c4f5249 -F 16 -s 1 $(1) >/dev/null 2>&1
-	$(MTOOLS_ENV) mmd -i $(1) ::EFI
-	$(MTOOLS_ENV) mmd -i $(1) ::EFI/BOOT
-	$(MTOOLS_ENV) mmd -i $(1) ::boot
-	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTX64.EFI $(1).conf $(1).BOOTX64.EFI
-	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTIA32.EFI $(1).conf $(1).BOOTIA32.EFI
-	$(MTOOLS_ENV) mcopy -i $(1) $(1).BOOTIA32.EFI ::EFI/BOOT/BOOTIA32.EFI
-	$(MTOOLS_ENV) mcopy -i $(1) $(1).BOOTX64.EFI ::EFI/BOOT/BOOTX64.EFI
-	rm -f $(1).BOOTX64.EFI $(1).BOOTIA32.EFI
-	$(MTOOLS_ENV) mcopy -i $(1) $(1).kernel-slot ::boot/aegis.elf
-	$(MTOOLS_ENV) mcopy -i $(1) $(1).kernel-slot ::boot/aegis.old
-	rm -f $(1).kernel-slot
-	$(MTOOLS_ENV) mcopy -i $(1) $(RECOVERY_ROOTFS) ::boot/recovery.img
-	$(MTOOLS_ENV) mcopy -i $(1) $(1).conf ::limine.conf
+	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' \
+	    $(MTOOLS_ENV) python3 tools/build-esp.py $(1) $(2) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS) $(LIMINE_X86)
 endef
 
 $(RECOVERY_ROOTFS): user/bin/lorica-recover/lorica-recover.elf tools/build-recovery-rootfs.sh tools/build-env.sh
@@ -378,10 +364,10 @@ recovery-test:
 recovery-corrupt-test:
 	bash tools/recovery-boot-test.sh --corrupt
 
-$(ESP_DESKTOP): $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BIN) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS) tools/gen-limine-conf.sh
+$(ESP_DESKTOP): $(ESP_TOOLS) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS)
 	$(call ESP_RULE,$@,installed)
 
-$(ESP_SERVER): $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(LIMINE_BIN) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS) tools/gen-limine-conf.sh
+$(ESP_SERVER): $(ESP_TOOLS) $(KERNEL_STRIPPED) $(RECOVERY_ROOTFS)
 	$(call ESP_RULE,$@,server-installed)
 
 # The Lumen package supplies the wallpaper PNGs and raw wordmark.
@@ -396,8 +382,7 @@ define LIMINE_ISO_RULE
 	@rm -rf $(2)
 	@mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
 	cp $(KERNEL_STRIPPED) $(2)/boot/aegis.elf
-	cp $(4) $(2)/boot/rootfs.img
-	$(if $(filter live server dev,$(3)),python3 tools/build-install-media.py $(4) $(5) $(2)/boot/esp.img,cp $(5) $(2)/boot/esp.img)
+	$(if $(filter live server dev,$(3)),python3 tools/build-install-media.py --iso $(KERNEL_STRIPPED) $(4) $(5) $(2)/boot,cp $(4) $(2)/boot/rootfs.img && cp $(5) $(2)/boot/esp.img)
 	$(if $(IWL_FW),cp $(IWL_FW) $(2)/boot/iwlwifi.ucode,@true)
 	$(if $(7),cp "$(7)" $(2)/boot/nvidia.fw)
 	KERNEL_HASH=$$(tools/blake2b.sh $(2)/boot/aegis.elf) \
@@ -406,8 +391,9 @@ define LIMINE_ISO_RULE
 	FW_HASH=$(if $(IWL_FW),$$(tools/blake2b.sh $(2)/boot/iwlwifi.ucode)) \
 	WITH_NVIDIA_FW=$(if $(7),1,0) NVIDIA_FW_HASH=$(if $(7),$$(tools/blake2b.sh $(2)/boot/nvidia.fw)) \
 	$(if $(IWL_FW),WITH_FW=1 )sh tools/gen-limine-conf.sh $(3) $(6) > $(2)/boot/limine/limine.conf
-	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(2)/boot/limine/
-	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTX64.EFI $(2)/boot/limine/limine.conf $(2)/EFI/BOOT/BOOTX64.EFI
+	cp $(LIMINE_X86)/limine-bios.sys $(LIMINE_X86)/limine-bios-cd.bin $(2)/boot/limine/
+	cp tools/limine-x86/COPYING $(2)/boot/limine/LICENSE
+	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_X86)/BOOTX64.EFI $(2)/boot/limine/limine.conf $(2)/EFI/BOOT/BOOTX64.EFI
 	SECURE_BOOT_KEY='$(SECURE_BOOT_KEY)' SECURE_BOOT_CERT='$(SECURE_BOOT_CERT)' tools/prepare-limine-efi.sh $(LIMINE_DIR)/BOOTIA32.EFI $(2)/boot/limine/limine.conf $(2)/EFI/BOOT/BOOTIA32.EFI
 	# Optical x86 boot volume: only the two enrolled (optionally signed)
 	# loaders, not Limine's multi-architecture FAT image. Keep the root
@@ -429,14 +415,14 @@ define LIMINE_ISO_RULE
 	    -efi-boot-part --efi-boot-image \
 	    --protective-msdos-label \
 	    $(2) -o $(1)
-	$(LIMINE_BIN) bios-install $(1)
+	$(LIMINE_X86)/limine bios-install $(1)
 endef
 
 # ── The two production ISOs ─────────────────────────────────────────────────
-$(BUILD)/loricaos-desktop.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
+$(BUILD)/loricaos-desktop.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS) tools/build-install-media.py tools/packed_disk.py
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/desktop-isodir,live,$(ROOTFS_DESKTOP),$(ESP_DESKTOP))
 
-$(BUILD)/loricaos-server.iso: $(KERNEL_STRIPPED) $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
+$(BUILD)/loricaos-server.iso: $(KERNEL_STRIPPED) $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS) tools/build-install-media.py tools/packed_disk.py
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/server-isodir,server,$(ROOTFS_SERVER),$(ESP_SERVER))
 
 desktop-iso: $(BUILD)/loricaos-desktop.iso
@@ -453,7 +439,7 @@ microvm-image:
 # Same desktop rootfs (autologin already baked into ROOTFS_DESKTOP below), but a
 # NON-quiet cmdline (dev mode) so vigil's [UBOOT] timeline + service logs reach
 # the serial console for profiling. Build:  make desktop-dev-iso
-$(BUILD)/loricaos-desktop-dev.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
+$(BUILD)/loricaos-desktop-dev.iso: $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(ISO_TOOLS) tools/build-install-media.py tools/packed_disk.py
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/desktop-dev-isodir,dev,$(ROOTFS_DESKTOP),$(ESP_DESKTOP))
 
 desktop-dev-iso: $(BUILD)/loricaos-desktop-dev.iso
@@ -469,52 +455,52 @@ check-nvidia-fw:
 	@test -f "$$NVIDIA_FW" && test -s "$$NVIDIA_FW" && test $$(( $$(wc -c < "$$NVIDIA_FW") % 4096 )) -eq 0 || \
 	    { echo 'NVIDIA_FW must name a nonempty bundle padded to whole 4096-byte pages' >&2; exit 1; }
 
-$(BUILD)/loricaos-desktop-nvidia.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh tools/build-install-media.py
+$(BUILD)/loricaos-desktop-nvidia.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(ROOTFS_DESKTOP) $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS) tools/build-install-media.py tools/packed_disk.py
 	@test -s "$(IWL_FW)" || { echo 'The third boot module must contain Wi-Fi firmware' >&2; exit 1; }
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/desktop-nvidia-isodir,live,$(ROOTFS_DESKTOP),$(ESP_DESKTOP),,$$NVIDIA_FW)
 
 # Test media have private roots. Never depend on a test payload for a normal
 # boot, or reuse an image whose contents depend on the previous make goal.
-$(BUILD)/loricaos-test.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-selftest.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-test.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-selftest.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/selftest-isodir,selftest,$(BUILD)/rootfs-selftest.img,$(ESP_SERVER))
 selftest-iso: $(BUILD)/loricaos-test.iso
 
 .PHONY: compute-iso
 compute-iso: $(BUILD)/loricaos-compute.iso
-$(BUILD)/loricaos-compute.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-compute.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-compute.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-compute.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/compute-isodir,compute,$(BUILD)/rootfs-compute.img,$(ESP_SERVER))
 
 # Private test media only. Keep input weights and generated scores out of git.
 .PHONY: transformer-iso transformer-nvidia-iso transformer-capacity-iso check-stories-model
 .PHONY: transformer-chat-iso transformer-context-iso transformer-context-cpu-iso transformer-latency-iso
 transformer-context-cpu-iso: $(BUILD)/loricaos-transformer-context-cpu.iso
-$(BUILD)/loricaos-transformer-context-cpu.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-context-cpu.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer-context-cpu.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-context-cpu.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-context-cpu-isodir,transformer,$(BUILD)/rootfs-transformer-context-cpu.img,$(ESP_SERVER))
 
 transformer-context-iso: $(BUILD)/loricaos-transformer-context.iso
-$(BUILD)/loricaos-transformer-context.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-context.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer-context.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-context.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-context-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-context.img,$(ESP_SERVER),,$$NVIDIA_FW)
 
 transformer-latency-iso: $(BUILD)/loricaos-transformer-latency.iso
-$(BUILD)/loricaos-transformer-latency.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-latency.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer-latency.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-latency.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-latency-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-latency.img,$(ESP_SERVER),,$$NVIDIA_FW)
 
 transformer-chat-iso: $(BUILD)/loricaos-transformer-chat.iso
-$(BUILD)/loricaos-transformer-chat.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-chat.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer-chat.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-chat.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-chat-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-chat.img,$(ESP_SERVER),,$$NVIDIA_FW)
 
 transformer-nvidia-iso: $(BUILD)/loricaos-transformer-nvidia.iso
-$(BUILD)/loricaos-transformer-nvidia.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-nvidia.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer-nvidia.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-nvidia.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-nvidia-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-nvidia.img,$(ESP_SERVER),,$$NVIDIA_FW)
 
 # Reuse the GPU test boot command, but keep the capacity fixture and its
 # filesystem independent of the model, reference logits and generation test.
 transformer-capacity-iso: $(BUILD)/loricaos-transformer-capacity.iso
-$(BUILD)/loricaos-transformer-capacity.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-capacity.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer-capacity.iso: check-nvidia-fw $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer-capacity.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-capacity-isodir,transformer-nvidia,$(BUILD)/rootfs-transformer-capacity.img,$(ESP_SERVER),,$$NVIDIA_FW)
 
 transformer-iso: $(BUILD)/loricaos-transformer.iso
-$(BUILD)/loricaos-transformer.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-transformer.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-transformer.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/transformer-isodir,transformer,$(BUILD)/rootfs-transformer.img,$(ESP_SERVER))
 
 check-stories-model:
@@ -532,10 +518,10 @@ $(BUILD)/transformer/first.f32 $(BUILD)/transformer/second.f32: $(BUILD)/transfo
 # Console for interactive stress, benchmark and migration tests.
 .PHONY: diagnostics-iso
 diagnostics-iso: $(BUILD)/loricaos-diagnostics.iso
-$(BUILD)/loricaos-diagnostics.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-diagnostics.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-diagnostics.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-diagnostics.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/diagnostics-isodir,test,$(BUILD)/rootfs-diagnostics.img,$(ESP_SERVER))
 
-$(BUILD)/loricaos-ffsmoke.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-ffsmoke.img $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-ffsmoke.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-ffsmoke.img $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/ffsmoke-isodir,ffsmoke,$(BUILD)/rootfs-ffsmoke.img,$(ESP_SERVER))
 ffsmoke-iso: $(BUILD)/loricaos-ffsmoke.iso
 
@@ -544,7 +530,7 @@ ffsmoke-iso: $(BUILD)/loricaos-ffsmoke.iso
 # session. Auto-boots (timeout 0). Not a release artifact — a soak harness.
 SOAK_SECONDS ?= 600
 $(BUILD)/loricaos-soak.iso: private export SOAK_SECONDS := $(SOAK_SECONDS)
-$(BUILD)/loricaos-soak.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-soak-desktop.img $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) tools/gen-limine-conf.sh
+$(BUILD)/loricaos-soak.iso: $(KERNEL_STRIPPED) $(BUILD)/rootfs-soak-desktop.img $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS)
 	$(call LIMINE_ISO_RULE,$@,$(BUILD)/soak-isodir,soak,$(BUILD)/rootfs-soak-desktop.img,$(ESP_DESKTOP))
 soak-iso: $(BUILD)/loricaos-soak.iso
 .PHONY: soak-test
@@ -733,7 +719,7 @@ session-probe-media: private override IWL_FW = build/session-probes/work/iwlwifi
 session-probe-media: private override SECURE_BOOT_KEY =
 session-probe-media: private override SECURE_BOOT_CERT =
 session-probe-media: export PROBE_MAKE := $(MAKE)
-session-probe-media:
+session-probe-media: $(LIMINE_X86_FILES)
 	@test -x build/limine || { echo 'Need the existing Limine tools from an x86 build' >&2; exit 1; }
 	python3 -B tools/build-session-probes.py "$(LIFECYCLE_DESKTOP)" "$(LUMEN_SRC)" "$(SHELL_SRC)" "$(DOCK_SRC)"
 	$(call SESSION_PROBE_RULE,lumen)
@@ -763,7 +749,7 @@ check-rehearsal-input:
 	@test -d "$$REHEARSAL_PACKAGES" || { echo 'Set REHEARSAL_PACKAGES to a complete x86 image package directory' >&2; exit 2; }
 	@test -z "$${LOCAL_KERNEL+x}$${LOCAL_KERNEL_SHA256+x}" || { echo 'Rehearsal requires a published kernel' >&2; exit 2; }
 
-desktop-rehearsal: check-rehearsal-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_TOOLS) build/lorica-release.db
+desktop-rehearsal: check-rehearsal-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS) $(DESKTOP_TOOLS) build/lorica-release.db
 	python3 tools/desktop_packages.py rehearse "$$REHEARSAL_PACKAGES"
 	cat build/lorica-release.db >> build/desktop-rehearsal/desktop-overlay.db
 	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/desktop-rehearsal/rootfs.img --rehearsal
@@ -775,7 +761,7 @@ desktop-rehearsal: check-rehearsal-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_F
 CREATOR_PACKAGES ?= $(CURDIR)/build/creator/packages
 CREATOR_CC ?= $(MUSL_GCC)
 CREATOR_SYSROOT ?= $(CURDIR)/build/musl-dynamic/usr
-creator-iso: $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_TOOLS) build/lorica-release.db
+creator-iso: $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS) $(DESKTOP_TOOLS) build/lorica-release.db
 	python3 tools/desktop_packages.py creator "$(CREATOR_PACKAGES)"
 	cat build/lorica-release.db >> build/creator/desktop-overlay.db
 	CC="$(CREATOR_CC)" SYSROOT="$(CREATOR_SYSROOT)" MAKE="$(MAKE)" bash tools/assemble-creator.sh "$(CREATOR_PACKAGES)"
@@ -791,7 +777,7 @@ check-candidate-input:
 	@test -n "$$CANDIDATE_PACKAGES" && test -d "$$CANDIDATE_PACKAGES" || \
 	    { echo 'Specify CANDIDATE_PACKAGES=<directory of local .hpkg builds>' >&2; exit 2; }
 
-desktop-candidate: check-candidate-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(LIMINE_BIN) $(DESKTOP_TOOLS) build/lorica-release.db
+desktop-candidate: check-candidate-input $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS) $(DESKTOP_TOOLS) build/lorica-release.db
 	bash tools/fetch-components.sh --candidate "$$CANDIDATE_PACKAGES"
 	cat build/lorica-release.db >> build/desktop-candidate/desktop-overlay.db
 	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/desktop-candidate/rootfs.img --candidate
@@ -846,7 +832,7 @@ $(SCALE_TESTS): scaling-test-%: session-test-media
 # A private, offline test image, never an input to the normal ISO rules.
 .PHONY: catalog-test-media
 catalog-test-media: export CATALOG_PACKAGES := $(CATALOG_PACKAGES)
-catalog-test-media: $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(LIMINE_BIN)
+catalog-test-media: $(ROOTFS_SERVER) $(ESP_SERVER) $(IWL_FW) $(ISO_TOOLS)
 	bash tools/build-catalog-fixture.sh
 	$(call LIMINE_ISO_RULE,build/catalog-test/server.iso,build/catalog-test/isodir,server,build/catalog-test/server.img,$(ESP_SERVER))
 

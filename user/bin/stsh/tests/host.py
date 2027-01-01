@@ -318,7 +318,14 @@ printf bad >missing/file || printf ':restored'
         # Restoration closes descriptors that were initially closed, rather
         # than retaining a redirect or accidentally using another saved fd.
         (self.cwd / "in").write_text("input\n")
-        self.run_sh("true <in; /bin/cat >second", closed=(0,), status=1)
+        # Some cat implementations reopen a closed stdin on /dev/null.
+        # Check the descriptor itself before any runtime could replace it.
+        (self.cwd / "probe.c").write_text(
+            "#include <errno.h>\n#include <fcntl.h>\n"
+            "int main(void) { return !(fcntl(0, F_GETFD) == -1 && errno == EBADF); }\n")
+        subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
+                       ["probe.c", "-o", "probe"], cwd=self.cwd, check=True)
+        self.run_sh("true <in; ./probe >second", closed=(0,))
         self.assertEqual(self.read("second"), "")
         self.run_sh("true <in >first 2>errors; /bin/cat <in >second",
                     closed=(0, 1, 2))

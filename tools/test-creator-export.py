@@ -15,6 +15,7 @@ import time
 import zipfile
 
 from qemu_guest import qemu
+from packed_disk import extract_live
 
 here = Path(__file__).resolve().parent
 layout = runpy.run_path(str(here/"test-volumes.py"))["layout"]
@@ -104,8 +105,7 @@ def exercise(vm, ui, marker):
 def template_bytes(root, iso):
     """Use the templates on the same ISO. A later checkout may have changed."""
     live = root/"live.img"
-    subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract",
-                    "/boot/rootfs.img", live], capture_output=True, check=True, timeout=30)
+    extract_live(iso, live)
     expected = {}
     for leaf in ("main.c", "Makefile"):
         data = subprocess.run(["debugfs", "-R", "cat /usr/share/developer/window/"+leaf, live],

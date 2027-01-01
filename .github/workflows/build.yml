@@ -116,7 +116,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential musl musl-tools nasm \
-            xorriso e2fsprogs dosfstools mtools git curl wget pkg-config qemu-system-x86
+            xorriso e2fsprogs dosfstools gdisk mtools git curl wget pkg-config qemu-system-x86 liblz4-1 python3-pil
           rustup target add x86_64-unknown-linux-musl
       - name: Release consistency checks (disposable media and catalog)
         run: python3 tools/test-release.py
@@ -144,8 +144,9 @@ jobs:
       - name: Test the server root on the pinned PVH kernel
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 xorriso e2fsprogs
-          xorriso -osirrox on -indev build/loricaos-server.iso -extract /boot/rootfs.img build/rootfs-server.img
+          sudo apt-get install -y qemu-system-x86 xorriso e2fsprogs liblz4-1
+          xorriso -osirrox on -indev build/loricaos-server.iso -extract /boot/rootfs.img build/rootfs-module.img
+          python3 tools/build-install-media.py --expand build/rootfs-module.img build/rootfs-server.img
           bash tools/build-microvm-image.sh build/rootfs-server.img
           mkdir build/extracted
           tar -C build/extracted -xzf "build/loricaos-microvm-$(cat VERSION).tar.gz"

@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import tarfile
@@ -15,6 +16,7 @@ import tempfile
 from unittest import TestCase
 
 from desktop_packages import elf_for
+import packed_disk
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -29,6 +31,9 @@ def expected(profile, kernel, recovery, loaders):
         raise ValueError("missing, oversized or incompatible kernel")
     if not recovery or len(recovery) > SIZE - 2*SLOT:
         raise ValueError("missing or oversized recovery")
+    bios = packed_disk.FEATURE in kernel
+    if bios:
+        recovery = packed_disk.pack(recovery)
     slot = kernel.ljust(SLOT, b"\0")
     digest = hashlib.blake2b(slot).hexdigest()
     mode = {"server": "server-installed", "desktop": "installed"}[profile]
@@ -38,12 +43,13 @@ def expected(profile, kernel, recovery, loaders):
                  RECOVERY_HASH=hashlib.blake2b(recovery).hexdigest()))
     files = {"boot/aegis.elf": slot, "boot/aegis.old": slot,
              "boot/recovery.img": recovery, "limine.conf": config}
-    for name in LOADERS:
+    for name in LOADERS + (("limine-bios.sys",) if bios else ()):
         loader = loaders.get(name, b"")
         blank = SIGNATURE + b"0"*128
         if loader.count(SIGNATURE) != 1 or blank not in loader:
             raise ValueError(f"missing or already enrolled loader: {name}")
-        files["EFI/BOOT/" + name] = loader.replace(blank, SIGNATURE + hashlib.blake2b(config).hexdigest().encode())
+        path = ("boot/" if name == "limine-bios.sys" else "EFI/BOOT/") + name
+        files[path] = loader.replace(blank, SIGNATURE + hashlib.blake2b(config).hexdigest().encode())
     if sum(map(len, files.values())) > SIZE:
         raise ValueError("assets exceed ESP size")
     return files
@@ -84,13 +90,34 @@ def inspect(path, profile, kernel, recovery):
         raise ValueError("Limine archive differs from pin")
     with tarfile.open(archive) as tar:
         loaders = {name: tar.extractfile("limine-binary/" + name).read() for name in LOADERS}
-    reference = expected(profile, kernel.read_bytes(), recovery.read_bytes(), loaders)
+    kernel, recovery = kernel.read_bytes(), recovery.read_bytes()
+    bios = packed_disk.FEATURE in kernel
     data = path.read_bytes()
     free = space(data)
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "esp"
         copy.write_bytes(data)
-        files = {name: subprocess.check_output(["mtype", "-i", copy, "::" + name]) for name in reference}
+        def read(name):
+            return subprocess.check_output(["mtype", "-i", copy, "::" + name])
+        # Retain support for the pinned upstream development ESP. For the
+        # x86 build, derive an independent reference from the pinned source
+        # and patches. Never take a loader from the ESP as a build input.
+        if bios or read("EFI/BOOT/BOOTX64.EFI") != expected(
+                profile, kernel, recovery, loaders)["EFI/BOOT/BOOTX64.EFI"]:
+            out = Path(tmp) / "limine"
+            subprocess.run(["bash", TOOLS / "limine-x86/build.sh", out],
+                           env=dict(os.environ, MAKEFLAGS="-j4"), check=True)
+            loaders["BOOTX64.EFI"] = (out / "BOOTX64.EFI").read_bytes()
+            if bios:
+                loaders["limine-bios.sys"] = (out / "limine-bios.sys").read_bytes()
+                stages = runpy.run_path(str(TOOLS / "build-esp.py"))["bios_stages"](out / "limine")
+                reserved = struct.unpack_from("<H", data, 14)[0]
+                if data[512:reserved * 512] != stages:
+                    raise ValueError("incorrect reserved BIOS stages")
+        reference = expected(profile, kernel, recovery, loaders)
+        files = {name: read(name) for name in reference}
+        if bios and packed_disk.unpack(files["boot/recovery.img"]) != recovery:
+            raise ValueError("wrong recovery disk contents")
     verify(files, reference)
     for name, content in files.items():
         print(f"{name} {len(content)} bytes {hashlib.sha256(content).hexdigest()}")

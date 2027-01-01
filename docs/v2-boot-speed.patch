@@ -1,0 +1,565 @@
+diff --git a/citadel-dock/src/main.c b/citadel-dock/src/main.c
+--- a/citadel-dock/src/main.c
++++ b/citadel-dock/src/main.c
+@@ -329,7 +329,7 @@
+     int retries = 0;
+     int retry_hello = 1;
+     for (;;) {
+-        fd = lumen_connect();
++        fd = lumen_connect_wait();
+         if (fd >= 0) break;
+         /* Lumen can disappear after connect but before the hello reply.
+          * Glyph reports that short exchange as EIO. Try once more on a
+@@ -412,6 +412,10 @@
+ {
+     signal(SIGPIPE,SIG_IGN);
+     font_init();
++    /* Decode the pinned artwork while Lumen starts. Layout still uses
++     * the actual panel dimensions and live status on each connection. */
++    int pins = show_installer_item() ? PIN_MAX : PIN_MAX - 1;
++    for (int i = 0; i < pins; ++i) glyph_icon_prepare(launchers[i].invoke, ICON);
+     /* A normal logout closes the compositor socket. A new login should
+      * not spend one of Vigil's crash-restart credits. */
+     while (run() == 0) {
+diff --git a/glyph/lib/glyph/lumen_client.c b/glyph/lib/glyph/lumen_client.c
+--- a/glyph/lib/glyph/lumen_client.c
++++ b/glyph/lib/glyph/lumen_client.c
+@@ -75,7 +75,7 @@
+     return 0;
+ }
+ 
+-int lumen_connect(void)
++static int connect_display(int wait)
+ {
+     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+     if (fd < 0) {
+@@ -83,13 +83,21 @@
+         return -errno;
+     }
+ 
++    /* SO_AEGIS_CONNECT_WAIT is opt-in. Older kernels refuse the option
++     * and the long-lived clients keep their existing backoff. */
++    if (wait) {
++        const unsigned int ms = 5000;
++        wait = setsockopt(fd, SOL_SOCKET, 0x41470001, &ms, sizeof(ms)) == 0;
++    }
+     struct sockaddr_un addr;
+     memset(&addr, 0, sizeof(addr));
+     addr.sun_family = AF_UNIX;
+     strncpy(addr.sun_path, "/run/lumen.sock",
+             sizeof(addr.sun_path) - 1);
+ 
+-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++    while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++        if (wait && errno == ETIMEDOUT) continue;
++        if (wait && errno == EINTR) { close(fd); return -ECONNREFUSED; }
+         int err = errno;
+         /* Silent on ECONNREFUSED (server not yet up — caller will retry).
+          * Surface anything else immediately. */
+@@ -120,6 +128,9 @@
+ 
+     return fd;
+ }
++
++int lumen_connect(void) { return connect_display(0); }
++int lumen_connect_wait(void) { return connect_display(1); }
+ 
+ /* Connect, retrying while the compositor's listener isn't up yet. Aegis
+  * AF_UNIX returns ECONNREFUSED (-111) until lumen's accept() runs, so a
+diff --git a/glyph/lib/glyph/lumen_client.h b/glyph/lib/glyph/lumen_client.h
+--- a/glyph/lib/glyph/lumen_client.h
++++ b/glyph/lib/glyph/lumen_client.h
+@@ -49,6 +49,8 @@
+  * like SET_MENU that can exceed the socket buffer). Returns 0 / -1. */
+ int lumen_write_full(int fd, const void *buf, size_t n);
+ int lumen_connect(void);
++/* Persistent session clients can sleep until the compositor listens. */
++int lumen_connect_wait(void);
+ /* connect(), retrying on ECONNREFUSED (server starting up): 50×100ms = 5s */
+ int lumen_connect_retry(void);
+ lumen_window_t *lumen_window_create(int fd, const char *title, int w, int h);
+diff --git a/lumen-shell/src/main.c b/lumen-shell/src/main.c
+--- a/lumen-shell/src/main.c
++++ b/lumen-shell/src/main.c
+@@ -29,7 +29,7 @@
+ /* Lumen folds CSI arrows into single bytes. Only the explicit Alt+/
+  * gesture starts a keyboard session; a toast never takes input. */
+ enum { KEY_UP = 0xf1, KEY_DOWN, KEY_RIGHT, KEY_LEFT, KEY_MENUS };
+-enum { TOP = BAR_H + 8, GAP = 8, ITEM = 32, SEP = 10, PAD = 8, TIP_H = 28,
++enum { LOGO_EDGE = 22, TOP = BAR_H + 8, GAP = 8, ITEM = 32, SEP = 10, PAD = 8, TIP_H = 28,
+        SYSTEM_W = 336, TRAY_W = 336, CARD_H = 70, HEADER_H = 28, FOOTER_H = 34,
+        HISTORY = 16, PER_PAGE = 4 };
+ enum { SYS_HWMON = 506 };
+@@ -364,7 +364,7 @@
+     draw_rounded_outline(&bar.surface,BAR_MARGIN_SIDE,-radius,span,BAR_H+radius,radius,1,p.line);
+     glyph_rect_t logo = {BAR_MARGIN_SIDE+3,0,38,BAR_H};
+     target(SYSTEM,logo,3,8,0,bar.panel == MENU);
+-    const int mark = 22;
++    const int mark = LOGO_EDGE;
+     glyph_icon_draw(&bar.surface,"LoricaOS","LoricaOS",logo.x+(logo.w-mark)/2,(BAR_H-mark)/2,mark);
+     glyph_ui_box(u,(glyph_rect_t){logo.x+logo.w,BAR_H/2-7,1,14},0,p.line);
+     int x = logo.x+logo.w+4;
+@@ -1222,9 +1222,10 @@
+ {
+     signal(SIGPIPE,SIG_IGN);
+     font_init();
++    glyph_icon_prepare("LoricaOS", LOGO_EDGE);
+     int retries = 0;
+     for (;;) {
+-        int fd = lumen_connect();
++        int fd = lumen_connect_wait();
+         if (fd >= 0) {
+             retries = 0;
+             int rc = run(fd);
+diff --git a/glyph/Makefile b/glyph/Makefile
+--- a/glyph/Makefile
++++ b/glyph/Makefile
+@@ -21,6 +21,11 @@
+ GLYPH_OBJS   = $(addprefix lib/glyph/,   draw.o theme.o window.o font.o \
+                   lumen_client.o glyph_term.o apps.o launch.o icons.o image_load.o brand.o \
+                   glyph_cursor.o layout.o controls.o document.o draft.o recovery.o file_dialog.o network.o media.o)
++# Source builds can provide a verified, unpacked libdeflate tree.
++ifneq ($(LIBDEFLATE),)
++GLYPH_OBJS += $(addprefix $(LIBDEFLATE)/lib/,utils.o deflate_decompress.o zlib_decompress.o adler32.o x86/cpu_features.o)
++lib/glyph/image_load.o: INCLUDES += -DGLYPH_LIBDEFLATE -I$(LIBDEFLATE)
++endif
+ CITADEL_OBJS = lib/citadel/taskbar.o
+ AUDIO_OBJS   = lib/audio/audio.o
+ AUTH_OBJS    = lib/libauth/auth.o
+diff --git a/glyph/lib/glyph/image_load.c b/glyph/lib/glyph/image_load.c
+--- a/glyph/lib/glyph/image_load.c
++++ b/glyph/lib/glyph/image_load.c
+@@ -28,6 +28,28 @@
+ #define STBI_MALLOC(sz)        malloc(sz)
+ #define STBI_REALLOC(p,sz)     realloc(p,sz)
+ #define STBI_FREE(p)           free(p)
++#ifdef GLYPH_LIBDEFLATE
++#include <libdeflate.h>
++#include <libdeflate-notice.h>
++
++/* Optional fast path for non-interlaced 8-bit PNG. The scanline buffer
++ * has a known size. Leave other formats and compatibility fallbacks to
++ * the existing decoder, including all unfiltering and alpha handling. */
++static unsigned char *inflate_png(const unsigned char *src, size_t size, size_t raw_len)
++{
++    struct libdeflate_decompressor *decoder = libdeflate_alloc_decompressor();
++    if (!decoder) return NULL;
++    unsigned char *out = malloc(raw_len);
++    if (out && libdeflate_zlib_decompress(decoder, src, size, out, raw_len, NULL)
++               != LIBDEFLATE_SUCCESS) {
++        free(out);
++        out = NULL;
++    }
++    libdeflate_free_decompressor(decoder);
++    return out;
++}
++#define STBI_PNG_INFLATE inflate_png
++#endif
+ #include "stb_image.h"
+ 
+ /* Read an entire file into a malloc'd buffer. *len gets the size.
+@@ -87,6 +109,13 @@
+     uint32_t *px = (uint32_t *)(void *)rgba;
+     int has_alpha = comp == 2 || comp == 4;
+     long n = (long)w * h;
++#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    if (!icon) {
++        /* RGBA bytes -> 0x00RRGGBB. No second frame or row scratch. */
++        for (long i = 0; i < n; ++i)
++            px[i] = __builtin_bswap32(px[i]) >> 8;
++    } else
++#endif
+     for (long i = 0; i < n; i++) {
+         unsigned char r = rgba[i * 4 + 0];
+         unsigned char g = rgba[i * 4 + 1];
+diff --git a/glyph/lib/glyph/stb_image.h b/glyph/lib/glyph/stb_image.h
+--- a/glyph/lib/glyph/stb_image.h
++++ b/glyph/lib/glyph/stb_image.h
+@@ -4684,6 +4684,15 @@
+    } else {
+       STBI_ASSERT(img_n == 3);
+       for (i=x-1; i >= 0; --i) {
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++         if (i+1 < (int)x) {
++            stbi__uint32 pixel;
++            __builtin_memcpy(&pixel, src+i*3, 4);
++            pixel |= 0xff000000u;
++            __builtin_memcpy(dest+i*4, &pixel, 4);
++            continue;
++         }
++#endif
+          dest[i*4+3] = 255;
+          dest[i*4+2] = src[i*3+2];
+          dest[i*4+1] = src[i*3+1];
+@@ -4757,12 +4766,40 @@
+          memcpy(cur, raw, nk);
+          break;
+       case STBI__F_sub:
+-         memcpy(cur, raw, filter_bytes);
+-         for (k = filter_bytes; k < nk; ++k)
++         k = 0;
++#ifdef STBI_SSE2
++         // RGB8 Sub is three interleaved prefix sums, modulo 256. Pass
++         // the final three bytes to the next chunk, even mid-pixel.
++         if (filter_bytes == 3) {
++            __m128i carry = _mm_setzero_si128();
++            for (; k <= nk-16; k += 16) {
++               __m128i v = _mm_loadu_si128((const __m128i *)(raw+k));
++               v = _mm_add_epi8(v,carry);
++               v = _mm_add_epi8(v,_mm_slli_si128(v,3));
++               v = _mm_add_epi8(v,_mm_slli_si128(v,6));
++               v = _mm_add_epi8(v,_mm_slli_si128(v,12));
++               _mm_storeu_si128((__m128i *)(cur+k),v);
++               carry = _mm_srli_si128(v,13);
++            }
++         }
++#endif
++         if (k == 0) {
++            memcpy(cur, raw, filter_bytes);
++            k = filter_bytes;
++         }
++         for (; k < nk; ++k)
+             cur[k] = STBI__BYTECAST(raw[k] + cur[k-filter_bytes]);
+          break;
+       case STBI__F_up:
+-         for (k = 0; k < nk; ++k)
++         k = 0;
++#ifdef STBI_SSE2
++         for (; k <= nk-16; k += 16) {
++            __m128i v = _mm_loadu_si128((const __m128i *)(raw+k));
++            __m128i up = _mm_loadu_si128((const __m128i *)(prior+k));
++            _mm_storeu_si128((__m128i *)(cur+k),_mm_add_epi8(v,up));
++         }
++#endif
++         for (; k < nk; ++k)
+             cur[k] = STBI__BYTECAST(raw[k] + prior[k]);
+          break;
+       case STBI__F_avg:
+@@ -5204,6 +5241,12 @@
+             // initial guess for decoded data size to avoid unnecessary reallocs
+             bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component
+             raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;
++#ifdef STBI_PNG_INFLATE
++            if (!interlace && !is_iphone && z->depth == 8 &&
++                (size_t)s->img_x * s->img_y <= GLYPH_PIXBUF_MAX_PIXELS)
++               z->expanded = STBI_PNG_INFLATE(z->idata, ioff, raw_len);
++            if (!z->expanded)
++#endif
+             z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !is_iphone);
+             if (z->expanded == NULL) return 0; // zlib should set error
+             STBI_FREE(z->idata); z->idata = NULL;
+diff --git a/glyph/lib/glyph/draw.c b/glyph/lib/glyph/draw.c
+--- a/glyph/lib/glyph/draw.c
++++ b/glyph/lib/glyph/draw.c
+@@ -402,6 +402,19 @@
+     return ((rb >> 8) & 0xff00ff) | ((g >> 8) & 0xff00);
+ }
+ 
++#ifdef __SSE2__
++/* Four independent BGRA pixels. Bias holds the constant contribution
++ * and rounding term for one pixel twice. The final sums fit in 16 bits. */
++static inline __m128i blend4(__m128i src, __m128i weight, __m128i bias)
++{
++    __m128i lo = _mm_unpacklo_epi8(src,_mm_setzero_si128());
++    __m128i hi = _mm_unpackhi_epi8(src,_mm_setzero_si128());
++    lo = _mm_add_epi16(_mm_mullo_epi16(lo,weight),bias);
++    hi = _mm_add_epi16(_mm_mullo_epi16(hi,weight),bias);
++    return _mm_packus_epi16(_mm_srli_epi16(lo,8),_mm_srli_epi16(hi,8));
++}
++#endif
++
+ static unsigned handoff_weight(unsigned ms)
+ {
+     if (ms >= GLYPH_HANDOFF_MS) return 256;
+@@ -460,7 +473,23 @@
+                 tint = 0xffd499;
+             }
+             int end = x+8 < src->w ? x+8 : src->w;
+-            for (int i = x; i < end; ++i) {
++            int i = x;
++#ifdef __SSE2__
++            /* Constant tint per eight-pixel span. Preserve the zero high
++             * byte from cover_mix, including when the backdrop is opaque. */
++            if (end - i == 8 && shade && (!sky || !weight)) {
++                __m128i scale = _mm_set1_epi16(256 - shade);
++                __m128i bias = _mm_unpacklo_epi8(_mm_set1_epi32(tint),_mm_setzero_si128());
++                bias = _mm_mullo_epi16(bias,_mm_set1_epi16(shade));
++                const uint32_t *p = sky ? sky : in;
++                for (; i < end; i += 4) {
++                    __m128i pixel = _mm_loadu_si128((const __m128i *)(p+i));
++                    pixel = _mm_and_si128(pixel,_mm_set1_epi32(0xffffff));
++                    _mm_storeu_si128((__m128i *)(out+i),blend4(pixel,scale,bias));
++                }
++            }
++#endif
++            for (; i < end; ++i) {
+                 uint32_t pixel = sky ? cover_mix(sky[i],in[i],weight) : in[i];
+                 out[i] = shade ? cover_mix(pixel,tint,shade) : pixel;
+             }
+@@ -877,9 +906,29 @@
+     uint32_t crb = color & 0x00FF00FFu;
+     uint32_t cg  = color & 0x0000FF00u;
+ 
++#ifdef __SSE2__
++    unsigned t = a + (a >> 7), u = 256 - t;
++    unsigned ct = glyph_transmission(color) * t + 128;
++    unsigned r = ((color >> 16) & 255)*a + 128;
++    unsigned g0 = ((color >> 8) & 255)*a + 128;
++    unsigned b = (color & 255)*a + 128;
++    __m128i scale = _mm_set_epi16(u,inv,inv,inv,u,inv,inv,inv);
++    __m128i bias = _mm_set_epi16(ct,r,g0,b,ct,r,g0,b);
++#endif
+     for (int j = y; j < y + h; j++) {
+         uint32_t *rowp = &s->buf[j * s->pitch];
+-        for (int i = x; i < x + w; i++) {
++        int i = x;
++#ifdef __SSE2__
++        for (; i <= x+w-4; i += 4) {
++            __m128i px = _mm_loadu_si128((const __m128i *)(rowp+i));
++            /* Transmission 255 encodes zero. Matching zero RGB bytes
++             * are already clear, so the same mask handles all lanes. */
++            __m128i clear = _mm_cmpeq_epi8(px,_mm_set1_epi32(0xff000000));
++            px = _mm_andnot_si128(clear,px);
++            _mm_storeu_si128((__m128i *)(rowp+i),blend4(px,scale,bias));
++        }
++#endif
++        for (; i < x + w; i++) {
+             uint32_t px = rowp[i];
+             uint32_t rb = ((crb * a + (px & 0x00FF00FFu) * inv + 0x00800080u) >> 8)
+                           & 0x00FF00FFu;
+diff --git a/bastion/src/main.c b/bastion/src/main.c
+--- a/bastion/src/main.c
++++ b/bastion/src/main.c
+@@ -325,6 +325,11 @@
+         dprintf(2,"[BASTION] display bind failed: errno=%d\n",errno);
+         return 1;
+     }
++    /* Fork while the greeter is still small. The player never inherits
++     * the framebuffer mapping, fonts or sign-in state. It still waits for
++     * the first present, or EOF if setup fails. */
++    signal(SIGPIPE, SIG_IGN);
++    if (boot) startup_fd = prepare_startup_sound(display);
+     sunrise = boot && strstr(cmd,"splash=sunrise");
+     diagnostics = strstr(cmd,"greeter_diag") != NULL;
+     live = strstr(cmd,"aegis_live=1") != NULL;
+@@ -341,8 +346,6 @@
+         info.width < 320 || info.height < 320 || info.pitch/4 < info.width) return 1;
+     fb = (surface_t){(uint32_t *)(uintptr_t)info.addr,info.width,info.height,info.pitch/4};
+     font_init();
+-    signal(SIGPIPE, SIG_IGN);
+-    if (boot) startup_fd = prepare_startup_sound(display);
+ 
+     int ready = 0;
+     if (*automatic && strlen(automatic) < sizeof(username)) {
+diff --git a/lumen/src/lumen_server.h b/lumen/src/lumen_server.h
+--- a/lumen/src/lumen_server.h
++++ b/lumen/src/lumen_server.h
+@@ -8,6 +8,8 @@
+ 
+ void lumen_pointer_modifiers(uint8_t bits);
+ int lumen_server_init(int bound_fd);
++void lumen_server_greet(compositor_t *comp, int listen_fd);
++int lumen_server_panels_visible(void);
+ int lumen_server_tick(compositor_t *comp, int listen_fd);
+ /* Ask the first unsaved document to resolve its close before session exit. */
+ int lumen_review_changes(compositor_t *comp);
+diff --git a/lumen/src/lumen_server.c b/lumen/src/lumen_server.c
+--- a/lumen/src/lumen_server.c
++++ b/lumen/src/lumen_server.c
+@@ -66,6 +66,7 @@
+ 
+ static lumen_client_t *s_clients[LUMEN_MAX_CLIENTS];
+ static int              s_ncli;
++static int              s_pending = -1;
+ 
+ static void panel_theme(int fd)
+ {
+@@ -1295,6 +1296,10 @@
+ 
+ void lumen_server_disconnect(int reviewed)
+ {
++    if (s_pending >= 0) {
++        close(s_pending);
++        s_pending = -1;
++    }
+     /* Stay out of the event dispatcher during teardown: no new launches,
+      * lock transitions or blocking reads. Never ask a panel to quit. */
+     for (int i = 0; i < s_ncli; ++i) {
+@@ -1476,23 +1481,34 @@
+     dprintf(2,"[LUMEN] force requested attempt=%llu\n",(unsigned long long)child->attempt);
+ }
+ 
+-static void lumen_server_accept_fd(compositor_t *comp, int listen_fd)
+-{
+-    int fd = accept(listen_fd, NULL, NULL);
++/* Both paths use the same credentials and protocol checks. During the
++ * first paint only service a hello that's already readable. Leave a
++ * slower client at the front of the queue for the normal timeout. */
++static void lumen_server_accept(compositor_t *comp, int listen_fd, int early)
++{
++    int fd = s_pending;
++    s_pending = -1;
++    if (fd < 0)
++        fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+     if (fd < 0) {
++        if (early && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+         dprintf(2, "[LUMEN-SRV] accept failed: errno=%d\n", errno);
+         return;
+     }
+     glyph_launch_t *child;
+     int shell;
+-    if (!session_peer(comp,fd,&child,&shell) || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
++    if (!session_peer(comp,fd,&child,&shell)) {
+         close(fd);
+         return;
+     }
++
++    struct pollfd pfd = { .fd = fd, .events = POLLIN };
++    int pr = poll(&pfd, 1, early ? 0 : 500);
++    if (early && (pr == 0 || (pr < 0 && errno == EINTR))) {
++        s_pending = fd;
++        return;
++    }
+     dprintf(2, "[LUMEN-SRV] accepted fd=%d\n", fd);
+-
+-    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+-    int pr = poll(&pfd, 1, 500);
+     if (pr <= 0) {
+         dprintf(2, "[LUMEN-SRV] poll(hello) returned %d errno=%d, closing\n", pr, errno);
+         close(fd);
+@@ -1542,6 +1558,34 @@
+     s_clients[s_ncli++] = cli;
+ }
+ 
++/* Let the two panels prepare their requests during the first paint.
++ * The main loop still handles all window requests. */
++void lumen_server_greet(compositor_t *comp, int listen_fd)
++{
++    for (int i = 0; i < 2 && s_pending < 0; ++i)
++        lumen_server_accept(comp, listen_fd, 1);
++}
++
++/* For the boot timestamp, count a panel only once its first DAMAGE
++ * has revealed the client buffer. Merely creating a window isn't enough. */
++int lumen_server_panels_visible(void)
++{
++    int top = 0, bottom = 0;
++    for (int i = 0; i < s_ncli; i++) {
++        lumen_client_t *cli = s_clients[i];
++        if (!cli->is_shell && !cli->is_panel) continue;
++        for (int j = 0; j < cli->nwindows; j++) {
++            proxy_window_t *p = cli->windows[j];
++            glyph_window_t *w = p->win;
++            if (!w->chromeless || !w->always_on_top || !w->presented ||
++                !w->visible || w->minimized) continue;
++            if (p->anchor == LUMEN_PANEL_TOP) top = 1;
++            if (p->anchor == LUMEN_PANEL_BOTTOM) bottom = 1;
++        }
++    }
++    return top && bottom;
++}
++
+ int lumen_server_init(int fd)
+ {
+     /* Bastion reserved the name before login. Start accepting only after
+@@ -1566,6 +1610,7 @@
+ int lumen_server_tick(compositor_t *comp, int listen_fd)
+ {
+     int dirtied = 0;
++    if (s_pending >= 0) lumen_server_accept(comp, listen_fd, 0);
+     struct pollfd fds[1 + LUMEN_MAX_CLIENTS];
+     for (int i = s_ncli - 1; i >= 0; --i)
+         if (s_clients[i]->fd < 0) lumen_server_hangup(comp,s_clients[i]);
+@@ -1586,6 +1631,6 @@
+         if (r > 0) dirtied = 1;
+     }
+     if (fds[0].revents & POLLIN)
+-        lumen_server_accept_fd(comp,listen_fd);
++        lumen_server_accept(comp, listen_fd, 0);
+     return dirtied;
+ }
+diff --git a/lumen/src/main.c b/lumen/src/main.c
+--- a/lumen/src/main.c
++++ b/lumen/src/main.c
+@@ -686,6 +686,7 @@
+     comp_fit_wallpaper(&comp);
+     comp_load_pins(&comp);
+     boot_mark("lumen-wallpaper");
++    lumen_server_greet(&comp, display);
+     const char *sunrise = getenv("LUMEN_SUNRISE");
+     if (sunrise) {
+         struct timespec ts;
+@@ -727,6 +728,7 @@
+     char pty_buf[512];
+     struct pollfd manager = { .fd = s_resume_fd, .events = POLLIN };
+     int reviewed = 0;
++    int panels_painted = 0;
+ 
+     for (;;) {
+         int activity = 0;
+@@ -1260,6 +1262,10 @@
+             redraw = w->visible && w->presented && w->has_dirty;
+         }
+         if (moved || redraw) comp_present(&comp,redraw);
++        if (!panels_painted && redraw && !comp.blanked && lumen_server_panels_visible()) {
++            boot_mark("lumen-panels");
++            panels_painted = 1;
++        }
+         if (tick) schedule_frame(&animation,now);
+         if (!activity || animation.deadline) {
+             struct pollfd pfds[8 + LUMEN_MAX_CLIENTS + MAX_WINDOWS];
+diff --git a/glyph/lib/glyph/icons.c b/glyph/lib/glyph/icons.c
+--- a/glyph/lib/glyph/icons.c
++++ b/glyph/lib/glyph/icons.c
+@@ -60,7 +60,7 @@
+  * Decodes + scales on the first request and caches the (positive or negative)
+  * result. The returned buffer is owned by the cache — do not free it. */
+ static const uint32_t *
+-icon_png_cached(const char *id, int size)
++icon_png_cached(const char *id, int size, int preload)
+ {
+     char path[128];
+     glyph_pixbuf_t img;
+@@ -90,6 +90,7 @@
+             draw_resample_argb(scaled, size, size, img.px, img.w, img.h);
+     }
+     glyph_pixbuf_free(&img);
++    if (preload && !scaled) return NULL; /* retry at the real draw */
+ 
+     /* Insert into the ring, freeing whatever we evict. */
+     slot = &s_icon_cache[s_icon_cache_next];
+@@ -309,6 +310,11 @@
+     draw_fill_rect(s,x+size*2/5,y+size*2/5,t,size/3,0x465380);
+ }
+ 
++void glyph_icon_prepare(const char *id, int size)
++{
++    if (id && size > 0 && size <= 256) (void)icon_png_cached(id, size, 1);
++}
++
+ void
+ glyph_icon_draw(surface_t *s, const char *id, const char *label,
+                 int x, int y, int size)
+@@ -322,7 +328,7 @@
+     {
+         /* Bound cached bytes even for scaled illustrations on big screens. */
+         int edge = size > 256 ? 256 : size;
+-        const uint32_t *png = icon_png_cached(id, edge);
++        const uint32_t *png = icon_png_cached(id, edge, 0);
+         if (png) {
+             draw_blit_alpha_scaled(s, x, y, size, size, png, edge, edge);
+             return;
+diff --git a/glyph/lib/glyph/icons.h b/glyph/lib/glyph/icons.h
+--- a/glyph/lib/glyph/icons.h
++++ b/glyph/lib/glyph/icons.h
+@@ -22,6 +22,10 @@
+  * Returns a constant bundle id or NULL for an unrecognized title. */
+ const char *glyph_window_icon_id(const char *title);
+ 
++/* Populate the same straight-alpha cache as draw, without a surface.
++ * Misses leave the later lookup and procedural fallback unchanged. */
++void glyph_icon_prepare(const char *id, int size);
++
+ /* Draw the icon for `id` filling the size x size box at (x,y) on s.
+  * label is retained for callers of earlier versions and may be NULL. */
+ void glyph_icon_draw(surface_t *s, const char *id, const char *label,

@@ -1,5 +1,32 @@
 # Stride desktop boot measurements
 
+For live images use the same QEMU machine as the installer. The clock
+starts before launching QEMU and includes firmware, the interactive boot
+window, all loader checks and the desktop. Each sample starts a fresh VM.
+
+```sh
+python3 tools/bench-boot.py desktop.iso -n 10 --require-panels --output live.json
+python3 tools/bench-boot.py creator.iso -n 10 --require-panels --output forge.json
+python3 tools/bench-boot.py server.iso -n 10 --server --output server.json
+python3 tools/test-installer.py desktop.iso --desktop --bios --require-panels \
+    --clean-shutdown --signin-boots 5 --boot-timings disk.json
+```
+
+The default acceleration is TCG with the max CPU model. Both tools also
+accept `--accel kvm` to use the host CPU. The live test defaults to BIOS
+and accepts `--uefi`. The installed test defaults to UEFI and accepts
+`--bios` on [dual-firmware installs](installation.md). The server test waits
+for both SSH and a console prompt. Earlier desktops lack the presentation
+marker. Omit `--require-panels` for those images and compare their ready
+time to `clients_ready` in a new live report. The stricter panel measurement
+also waits for Lumen to present the shell and dock with their client frames.
+
+On installed systems `greeter` and `panels` are raw times since launch.
+`greeter_excluding_input` removes the interval from the unlock prompt to
+submitting the passphrase. `painted_excluding_input` removes that interval
+and the one from the greeter to submitting the account login. Both retain
+all authentication work. `--clean-shutdown` checks guest S5 on every boot.
+
 Use the same QEMU version, firmware, CPU count and disk profile for each side of a comparison. The two commands below run the graphical installer on a new disposable disk and sign in on three disk-only UEFI boots. Provide matching firmware files with `--code` and `--vars` if the local OVMF files are elsewhere.
 
 ```sh
@@ -34,6 +61,14 @@ python3 tools/test-installer.py desktop.iso --desktop --cpus 2 \
 Repeat with `--encrypted` and a separate capture directory to include the unlock scene. For strict speed comparisons use the timing commands above without screenshots or audio recording.
 
 ## Building the preview
+
+The x86 source build applies [the boot speed changes](v2-boot-speed.patch)
+after the workbench patch. The package builder uses temporary copies,
+packs the two bundled wallpapers losslessly and links a pinned libdeflate
+into Glyph. The [loader build](../tools/limine-x86/README.md) and
+[installation format](installation.md#source-and-commit-boundary) are
+versioned separately from the desktop. For local candidates use the
+kernel and its matching `LOCAL_KERNEL_SHA256` as described in the README.
 
 Use a locally built Aegis kernel with the filesystem read cache, sunrise framebuffer and updated HDA driver. The published kernel and component pins are unchanged. For source builds, `tools/build-desktop-packages.sh` applies [the boot changes for Glyph, Lumen and Bastion](v2-boot-components.patch) to temporary copies of the Stride sibling sources. Prebuilt component packages from earlier releases lack these changes. To run the component tests, apply the same patch from the parent of fresh `glyph`, `lumen` and `bastion` source trees at the revisions in `tools/alpha-sources.list`. Run Glyph's `test-brand` and the Lumen and Bastion host tests using the updated Glyph sources.
 

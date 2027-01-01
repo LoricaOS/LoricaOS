@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare the second Limine module. Never install the running live filesystem.
+"""Prepare immutable installation media. Never install the running live filesystem.
 
-ramdisk1: 512-byte LORINST3 descriptor | zlib(8 MiB ESP + compact ext2) | padding
-See user/lib/libinstall/media.c. Limine checks the entire module against
-the existing ESP_HASH. The standalone ESP image remains a normal FAT volume.
+LORINST3 compresses the snapshot with zlib. LORINST4 stores the exact
+snapshot after the descriptor on an indexed disk. Limine authenticates
+both complete modules and libinstall checks the expanded factory digest.
 """
 
 import hashlib
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+import packed_disk
 
 BLOCK = 4096
 ESP_SIZE = 8 * 1024 * 1024
@@ -22,7 +23,10 @@ ESP_SIZE = 8 * 1024 * 1024
 
 def expand(root, image):
     """Restore the zero tail omitted from a live module before disk use."""
-    data = root.read_bytes()
+    return restore(packed_disk.unpack(root.read_bytes()), image)
+
+
+def restore(data, image):
     if len(data) < BLOCK or len(data) % BLOCK:
         raise ValueError("expected whole 4096-byte ext2 blocks")
     blocks = struct.unpack_from("<I", data, 1024 + 4)[0]
@@ -36,12 +40,23 @@ def expand(root, image):
     return blocks
 
 
-def build(root, esp, output):
+def build(root, esp, output, *, indexed=False, raw_live=None):
     if esp.stat().st_size != ESP_SIZE:
         raise ValueError("expected an 8 MiB EFI system partition")
     with tempfile.TemporaryDirectory() as tmp:
         image = Path(tmp) / "install.img"
-        live_blocks = expand(root, image)
+        source = packed_disk.unpack(root.read_bytes())
+        live_blocks = restore(source, image)
+        # Take both views from the same checked bytes, before debugfs
+        # edits the private factory image. The input may itself be indexed.
+        if indexed:
+            live = source.ljust(live_blocks * BLOCK, b"\0")
+        elif raw_live is not None:
+            raw_live.write_bytes(source)
+        # Use the last nonzero block of the expanded image. An extracted
+        # module can occupy far fewer bytes than the files it contains.
+        prefix = len(source.rstrip(b"\0"))
+        del source
         debugfs = os.environ.get("DEBUGFS", "debugfs")
         # Unlinks record deletion times even in the freed inode slots that
         # e2image copies. Use the live filesystem's creation time for every
@@ -84,7 +99,7 @@ def build(root, esp, output):
         # Use the shipped prefix rounded up to MiB, with at least 1 MiB
         # spare. Never relocate account data after recording its offsets.
         mib = 1024 * 1024
-        blocks = min(live_blocks, ((root.stat().st_size + mib - 1) // mib + 1) * (mib // BLOCK))
+        blocks = min(live_blocks, ((prefix + mib - 1) // mib + 1) * (mib // BLOCK))
         if blocks < live_blocks:
             subprocess.run(["e2fsck", "-fn", image], env=env, check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["resize2fs", image, str(blocks)], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -139,24 +154,43 @@ def build(root, esp, output):
         if home is None:
             raise ValueError("factory home not found")
 
-        header = struct.pack("<8s11I", b"LORINST3", blocks, home, *inodes, *offsets, live_blocks)
+        version = b"LORINST4" if indexed else b"LORINST3"
+        header = struct.pack("<8s11I", version, blocks, home, *inodes, *offsets, live_blocks)
         snapshot = esp.read_bytes() + data
         digest = hashlib.sha256(header)
         digest.update(snapshot)
+        descriptor = (header + digest.digest()).ljust(512, b"\0")
+        if indexed:
+            first = packed_disk.pack(live)
+            second = packed_disk.pack(descriptor + snapshot, live)
+            if (packed_disk.unpack(first) != live or
+                    packed_disk.unpack(second, live) != descriptor + snapshot):
+                raise ValueError("indexed module round trip failed")
+            (output.parent / "rootfs.img").write_bytes(first)
+            output.write_bytes(second)
+            return
         packed = zlib.compress(snapshot)
         # ramdisk1 exposes only whole sectors. The stream is self-terminating.
         if len(packed) > len(snapshot):
             raise ValueError("installation image did not compress")
         with output.open("wb") as f:
-            f.write((header + digest.digest()).ljust(512, b"\0"))
+            f.write(descriptor)
             f.write(packed)
             f.write(bytes(-len(packed) % 512))
 
 
+def iso(kernel, root, esp, directory):
+    indexed = packed_disk.FEATURE in kernel.read_bytes()
+    build(root, esp, directory / "esp.img", indexed=indexed, raw_live=directory / "rootfs.img")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit("usage: build-install-media.py ROOTFS ESP OUTPUT | --expand ROOTFS OUTPUT")
-    if sys.argv[1] == "--expand":
+    if len(sys.argv) == 6 and sys.argv[1] == "--iso":
+        iso(*map(Path, sys.argv[2:]))
+    elif len(sys.argv) != 4:
+        sys.exit("usage: build-install-media.py ROOTFS ESP OUTPUT | --expand ROOTFS OUTPUT | "
+                 "--iso KERNEL ROOTFS ESP DIRECTORY")
+    elif sys.argv[1] == "--expand":
         expand(*map(Path, sys.argv[2:]))
     else:
         build(*map(Path, sys.argv[1:]))

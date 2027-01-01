@@ -71,9 +71,26 @@ stage_desktop_component() {
     # this disposable tree even if a parent has its own .git directory.
     local -x GIT_CEILING_DIRECTORIES
     GIT_CEILING_DIRECTORIES=$(cd "$tmp/.." && pwd -P)
+    local paths=(--exclude="$1/tests/*" --exclude="$1/test/*" --exclude="$1/README.md" --include="$1/*")
+    local speed="$REPO/docs/v2-boot-speed.patch"
+    case "$1" in
+        glyph|bastion|lumen|lumen-shell|citadel-dock)
+            if git -C "$tmp" apply --check --reverse "${paths[@]}" "$speed" 2>/dev/null; then
+                return 0
+            fi ;;
+        *) speed= ;;
+    esac
+    if [[ $1 != citadel-dock ]]; then
+        stage_workbench_component "$1"
+    fi
+    if [[ -n $speed ]]; then
+        git -C "$tmp" apply "${paths[@]}" "$speed"
+    fi
+}
+
+stage_workbench_component() {
     local boot="$REPO/docs/v2-boot-components.patch"
     local desktop="$REPO/docs/v2-desktop-polish.patch"
-    local paths=(--exclude="$1/tests/*" --exclude="$1/test/*" --exclude="$1/README.md" --include="$1/*")
     # The handoffs can overlap. An updated sibling may already have
     # one or all of them, so look for the newest applicable state first.
     local workbench="$REPO/docs/v2-workbench.patch"
@@ -105,9 +122,16 @@ stage_desktop_component glyph
 cmp user/lib/glyph/lumen_proto.h "$tmp/glyph/lib/glyph/lumen_proto.h" ||
     { echo 'Setup and Glyph protocol headers differ' >&2; exit 1; }
 "$make" -s -C "$tmp/glyph" clean
-"$make" -s -C "$tmp/glyph" artifact MUSL_CC="$cc" AR="$ar -D"
-# Repack the SDK tree before publishing its checksum. gzip -n suppresses
-# both the original filename and the compression timestamp.
+inflate=
+sdk_flags=()
+if [[ $arch == x86_64 && -f $REPO/PRERELEASE && $sdk == 2.0.0 ]]; then
+    bash tools/stage-libdeflate.sh "$tmp/libdeflate"
+    # Forge links this same SDK with the default musl compiler, including
+    # on hosts configured to build position-independent executables.
+    inflate=../libdeflate
+    sdk_flags+=("CFLAGS=${CFLAGS:--O2 -Wall} -fPIC")
+fi
+"$make" -s -C "$tmp/glyph" artifact MUSL_CC="$cc" AR="$ar -D" LIBDEFLATE="$inflate" "${sdk_flags[@]}"
 dist=$tmp/glyph/dist
 TAR_OPTIONS="$archive_options" tar --format=ustar -C "$dist" -cf - "glyph-$sdk" |
     gzip -n > "$dist/glyph-$sdk.tar.gz"
@@ -121,7 +145,10 @@ for id in $ids; do
     for tree in assets pkg; do
         if [[ -d $sources/$id/$tree ]]; then cp -R "$sources/$id/$tree" "$dest/"; fi
     done
-    case "$id" in lumen|bastion|lumen-editor|lumen-terminal|lumen-filemanager|lumen-settings|lumen-shell|lumen-tunes|lumen-video|lumen-sysmon) stage_desktop_component "$id" ;; esac
+    case "$id" in lumen|bastion|citadel-dock|lumen-editor|lumen-terminal|lumen-filemanager|lumen-settings|lumen-shell|lumen-tunes|lumen-video|lumen-sysmon) stage_desktop_component "$id" ;; esac
+    if [[ $id == lumen && -n $inflate ]]; then
+        python3 tools/pack-wallpaper.py "$dest/assets/afterglow.png" "$dest/assets/dawn.png"
+    fi
     cp -R "$tmp/glyph/dist/glyph-$sdk" "$dest/toolkit"
     flags=()
     if [[ $id == lumen-netman ]]; then

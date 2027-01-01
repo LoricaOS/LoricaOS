@@ -106,10 +106,12 @@ static int copy_verified(const char *name, uint64_t lba, unsigned bs, unsigned c
 int install_copy(const install_target_t *t, const install_media_t *m, const char *password,
                  install_progress_t *p)
 {
-    p->image_bytes = m->root_sectors * SECTOR + ESP_SIZE_BYTES +
-                     (password ? CRYPT_SECTORS * SECTOR : 0);
     root_io_t root = { .progress = p };
     const install_blkdev_t *d = &t->disk;
+    int bios = m->bios && d->block_size == SECTOR;
+    p->image_bytes = m->root_sectors * SECTOR + ESP_SIZE_BYTES +
+                     (password ? CRYPT_SECTORS * SECTOR : 0) +
+                     (bios ? BIOS_STAGE_SECTORS * SECTOR : 0);
     uint64_t sectors = install_root_sectors(d->block_count, d->block_size);
     unsigned char header[CRYPT_SECTORS * SECTOR] = {0};
     int rc = -1;
@@ -128,7 +130,7 @@ int install_copy(const install_target_t *t, const install_media_t *m, const char
         }
         progress(p, 100);
     }
-    if (install_write_gpt(d->name, d->block_count, d->block_size, p)) goto done;
+    if (install_write_gpt(d->name, d->block_count, d->block_size, bios, p)) goto done;
     if (check_partition(d, root.name, sectors)) {
         install_error(p, "The new system partition did not match the planned layout.");
         goto done;
@@ -160,10 +162,20 @@ int install_copy(const install_target_t *t, const install_media_t *m, const char
     install_step(p, "Installing and verifying UEFI boot files");
     if (copy_verified(d->name, ESP_ALIGN_BYTES / d->block_size, d->block_size,
                       m->bytes, ESP_SIZE_BYTES, NULL, p)) goto done;
+    if (bios) {
+        install_step(p, "Installing and verifying BIOS boot files");
+        if (copy_verified(d->name, BIOS_LBA, SECTOR, m->bios + SECTOR,
+                          BIOS_STAGE_SECTORS * SECTOR, NULL, p)) goto done;
+        if (syscall(SYS_sync) < 0 || install_bios_mbr(d->name, d->block_count, m->bios)) {
+            install_error(p, "Could not flush or verify the BIOS boot record.");
+            goto done;
+        }
+    }
     if (syscall(SYS_sync) < 0) {
         install_error(p, "Disk cache flush failed. Installation could not be verified.");
         goto done;
     }
+    p->bios_installed = bios;
     rc = 0;
 done:
     install_wipe(&root, sizeof(root));

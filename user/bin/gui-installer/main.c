@@ -238,7 +238,8 @@ static void review(void)
     install_size(size, sizeof(size), t->disk.block_count * t->disk.block_size);
     snprintf(disk, sizeof(disk), "%s  /  %s%s", t->disk.name, size,
              t->existing ? "  /  Existing LoricaOS" : "");
-    heading("Review installation", "Check the disk name and size. Booting requires UEFI.");
+    heading("Review installation", t->bios ? "Check the disk name and size. Boot with UEFI or BIOS."
+                                           : "Check the disk name and size. UEFI is required.");
     row(94, "Erase entire disk", disk);
     row(118, "Partition layout", ui.account.journaled ?
         "GPT   /   8 MiB EFI   /   ext3 up to 2 TiB" :
@@ -308,7 +309,8 @@ static void render(void)
             else {
                 char size[32];
                 install_size(size, sizeof(size), ui.progress.filesystem_bytes);
-                scene_complete(u, ui.disks[ui.selected].disk.name, size, ui.encrypted, ui.login);
+                scene_complete(u, ui.disks[ui.selected].disk.name, size, ui.encrypted, ui.login,
+                               ui.progress.bios_installed);
             }
             scene_buttons(u, BACK, NEXT, ui.page == SUCCESS);
             if (ui.page==WELCOME)

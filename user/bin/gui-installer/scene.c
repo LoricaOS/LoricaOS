@@ -106,7 +106,7 @@ void scene_welcome(glyph_ui_t *u, const char *version)
 {
     title(u,version,"Welcome to","LoricaOS");
     glyph_ui_text(u,(glyph_rect_t){u->width/12,u->height/2+52,u->width/2,28},18,GLYPH_LEFT,
-                  "You’ll need UEFI and a disk you can erase.",0xe5e8ff);
+                  "You’ll need a disk you can erase.",0xe5e8ff);
 }
 
 void scene_install(glyph_ui_t *u, const char *step, int percent)
@@ -126,7 +126,8 @@ void scene_install(glyph_ui_t *u, const char *step, int percent)
                   "Keep this computer powered on until Setup finishes.",0xe5e8ff);
 }
 
-void scene_complete(glyph_ui_t *u, const char *disk, const char *size, int encrypted, const char *login)
+void scene_complete(glyph_ui_t *u, const char *disk, const char *size, int encrypted,
+                    const char *login, int bios)
 {
     title(u,"INSTALLATION COMPLETE","Welcome","home.");
     char line[120];
@@ -134,7 +135,8 @@ void scene_complete(glyph_ui_t *u, const char *disk, const char *size, int encry
     int x = u->width/12, y = u->height/2 + 46, w = u->width/2;
     glyph_ui_text(u,(glyph_rect_t){x,y,w,27},18,GLYPH_LEFT,line,0xffffff);
     glyph_ui_text(u,(glyph_rect_t){x,y+28,w,27},18,GLYPH_LEFT,
-                  "Remove the live media and boot this disk in UEFI mode.",0xffffff);
+                  bios ? "Remove the live media and boot this disk with UEFI or BIOS."
+                       : "Remove the live media and boot this disk in UEFI mode.",0xffffff);
     if (encrypted) {
         y += 28;
         glyph_ui_text(u,(glyph_rect_t){x,y+28,w,27},17,GLYPH_LEFT,

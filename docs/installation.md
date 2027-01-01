@@ -51,10 +51,17 @@ not an ISO with only one of the installer binaries replaced.
    incomplete disk. Keep the live media attached and address the reported
    error. Choose **Start over** or run `installer` again to rescan disks and
    reenter your details. Setup cannot roll back a partial installation.
-6. After success, remove the ISO, boot the disk in UEFI mode and sign in
-   with the username shown on the completion screen. BIOS can boot
-   the live ISO, but the installed disk requires UEFI. The desktop starts
-   at the greeter and the server at text login.
+6. After success, remove the ISO and boot the disk in a mode shown on
+   the completion screen. Sign in with the username displayed there.
+   The desktop starts at the greeter and the server at text login.
+
+UEFI works for all installs. An unsigned x86-64 build with an indexed
+boot module also supports BIOS on targets with 512-byte logical sectors.
+The installer writes both boot paths to the same disk. The firmware
+chooses one. Signed media, native 4 KiB sectors and earlier media produce
+UEFI-only installs. Keep UEFI enabled for Secure Boot. BIOS does not
+provide a firmware signature chain. Installing a kernel on an existing
+UEFI-only disk does not create a BIOS Boot partition.
 
 The live desktop plays *The Far Shore* on repeat while Setup is open.
 Click the top-right music control to mute or resume. You can also press
@@ -62,7 +69,7 @@ Click the top-right music control to mute or resume. You can also press
 works without audio hardware. Closing the wizard stops playback.
 
 The sunrise and progress bar follow the bytes Setup has written and
-verified for the system, optional encryption header and UEFI image.
+verified for the system, optional encryption header and boot files.
 They can pause during preparation or filesystem growth. The last 1%
 waits for a successful final disk flush.
 
@@ -148,32 +155,42 @@ and [catalog qualification boundaries](desktop-distribution.md).
 
 `make desktop-iso`, `make desktop-dev-iso` and `make server-iso` produce
 an installable second Limine module. The standalone ESP used for updates
-and recovery remains exactly 8 MiB. The live ISO's `/boot/esp.img` is:
+and recovery remains exactly 8 MiB. The builder selects a representation
+using the NUL-terminated `Aegis:boot:AEGISRD1` marker in the kernel.
 
-| Bytes | Contents |
-| --- | --- |
-| First 512 bytes | `LORINST3`, little-endian template metadata, SHA-256 and zero padding |
-| Payload | One zlib stream: unchanged 8 MiB FAT ESP followed by the compact factory ext2 image |
-| Last 0–511 bytes | Zero padding to the next 512-byte sector |
+| Kernel | ISO `/boot/rootfs.img` | ISO `/boot/esp.img` |
+| --- | --- | --- |
+| Earlier | Raw live ext2 prefix | `LORINST3` descriptor, one zlib stream containing the ESP and factory ext2, zero padding to a sector |
+| Indexed | `AEGISRD1` live disk | `AEGISRD1` disk containing a `LORINST4` descriptor, ESP and factory ext2 |
 
-After the eight-byte magic come eleven 32-bit fields: the factory count of
-4 KiB blocks, the `/home/live` directory-entry offset, four inode offsets
-and four data offsets for passwd, shadow, group and the admin credential,
-and the original live block count. All offsets are bytes relative to the
+An indexed disk has a directory of 64 KiB chunks. Each chunk is stored
+verbatim, zero-filled, LZ4-compressed, or shared with the first module.
+Sharing always uses immutable original bytes. The kernel gives each
+ramdisk independent writes, even if the live filesystem changes before
+Setup runs. Use `tools/install_media.py` to read an extracted pair.
+`python3 tools/build-install-media.py --expand rootfs.img disk.img` creates
+a full ext2 image from either live format.
+
+Both descriptors occupy 512 bytes. The eight-byte magic precedes eleven
+little-endian 32-bit fields giving the factory count of 4 KiB blocks,
+the `/home/live` directory-entry offset, four inode offsets and four
+data offsets for passwd, shadow, group and the admin credential, and
+the original live block count. All offsets are bytes relative to the
 start of ext2. The digest covers the 52-byte descriptor prefix, then the
-**expanded** ESP and factory root, in that order. This is an internal
-consistency check, not a signature. Limine's existing module hash covers
-the whole packed file. The kernel passes it to userland as `ramdisk1`.
+**expanded** ESP and factory root, in that order. It is followed by
+zero padding. Setup checks that SHA-256 digest for internal consistency.
+Limine verifies the complete stored bytes of both modules against the
+boot configuration. The kernel exposes the template as `ramdisk1`.
 
 The image builder uses `debugfs` on a copy, strips live-only files and
-autologin, and uses `resize2fs` to shrink the **filesystem**, not truncate
-its data. The target is the live module's stored length rounded up to MiB
+autologin, and uses `resize2fs` to shrink the filesystem. The target
+is the expanded live ext2 prefix through its last nonzero byte rounded up to MiB
 plus one MiB, capped at its original logical size. It checks ext2 before
 shrinking, locates the one-block account files and home **after** resizing
-and runs `e2fsck -fn` on the finished template. Normal boot does not
-decompress this module. Only Setup reads it, in 64 KiB chunks, directly
-into its private staging copy. The
-declared live geometry must match `ramdisk0` (at most 128 MiB); the
+and runs `e2fsck -fn` on the finished template. The kernel decodes
+indexed blocks on demand. Setup reads the factory image into a private
+staging copy in 64 KiB chunks. The declared live geometry must match
+`ramdisk0` (at most 128 MiB). The
 factory filesystem must fit inside that bound. Target selection still
 requires room for the original live geometry. Setup checks the stream end,
 expanded size, padding, digest and account layout before personalizing
@@ -192,7 +209,7 @@ media identity. **Do not hot-swap disks**: identical disk metadata is not a
 unique hardware identity. The installer excludes ISO9660 media and only
 offers disk names the pinned kernel probes at boot. It rejects a target
 behind a higher-priority LoricaOS root. Disconnect other system disks when
-possible; the kernel's root selection is independent of the UEFI boot order.
+possible. The kernel selects its root independently of the UEFI boot order.
 
 The installer checks GPT writes by reading them back, requires exactly the
 expected 512-byte logical root device after rescan (`p1`, because Aegis
@@ -201,8 +218,17 @@ optional encryption header, grows ext2 with checked metadata writes, adds
 the optional system journal, then copies and verifies the ESP. The grow step marks its work in progress,
 checks the new groups and sparse backups, then publishes the larger
 geometry last. It requests cache flushes before and after publication.
-Verification detects I/O failures, not loss
-of power or firmware that fails to persist acknowledged writes. As before,
+On a BIOS-capable target, a third GPT entry reserves LBAs 64–2047
+before the ESP. The installer copies 128 sectors of Limine's second
+stage from the FAT16 reserved area, verifies those writes, flushes,
+then publishes the 440-byte executable prefix in the protective MBR.
+The ESP still starts at 1 MiB and the system partition at 9 MiB.
+The ESP holds both complete 3 MiB kernel slots, the EFI loaders,
+the BIOS loader and a losslessly packed standalone recovery disk.
+The boot configuration covers the padded slots and stored recovery bytes.
+
+Verification detects I/O failures. Power loss or firmware that fails
+to persist acknowledged writes can still leave an incomplete disk. As before,
 growing into free space does not securely erase prior disk contents.
 
 ## Repeatable tests
@@ -242,6 +268,7 @@ python3 tools/test-installer.py build/loricaos-server.iso --large-disk
 python3 tools/test-installer.py build/loricaos-server.iso --lifecycle --nvme4k
 python3 tools/test-installer.py build/loricaos-server.iso --lifecycle --encrypted
 python3 tools/test-installer.py build/loricaos-desktop.iso --lifecycle --desktop
+python3 tools/test-installer.py build/loricaos-desktop.iso --desktop --bios --encrypted --clean-shutdown --require-panels
 python3 tools/test-installer.py build/loricaos-desktop.iso --desktop --audio --captures build/setup-captures
 python3 tools/test-installer.py build/loricaos-desktop.iso --lifecycle --desktop --settings --documents
 python3 tools/test-installer.py build/loricaos-desktop.iso --lifecycle --desktop --encrypted

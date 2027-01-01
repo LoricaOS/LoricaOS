@@ -50,11 +50,15 @@ int main(void)
      * ed25519 SECRET host key restrictively (not world-readable). */
     umask(077);
 
-    /* Ensure ed25519 host keys exist (first boot generates them). Done before
-     * the SIGCHLD handler is installed so this waitpid() is unambiguous.
-     * tinysshd-makekey is idempotent enough for our purposes; failure (keys
-     * present) is harmless. */
-    {
+    /* tinysshd-makekey always starts with mkdir and fails on an existing
+     * directory. Avoid forking it just to report a fatal error on every
+     * repeat boot. Only check file metadata here. Missing, incomplete or
+     * inaccessible installations still take the original setup path.
+     * tinysshd itself always loads the host keys for each connection. */
+    struct stat st;
+    if (lstat(SSHKEYDIR, &st) || !S_ISDIR(st.st_mode) ||
+        lstat(SSHKEYDIR "/ed25519.pk", &st) || !S_ISREG(st.st_mode) || !st.st_size ||
+        lstat(SSHKEYDIR "/.ed25519.sk", &st) || !S_ISREG(st.st_mode) || !st.st_size) {
         pid_t kp = fork();
         if (kp == 0) {
             char *kargv[] = { "tinysshd-makekey", SSHKEYDIR, NULL };

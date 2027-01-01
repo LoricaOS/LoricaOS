@@ -104,15 +104,16 @@ prof_ms(void)
     return (unsigned long)ts.tv_sec * 1000UL + (unsigned long)(ts.tv_nsec / 1000000L);
 }
 
+static int write_all(int fd, const char *buf, size_t len);
+
 static void
 vigil_log(const char *msg)
 {
     if (s_quiet) return;
-    char ts[24];
-    int n = snprintf(ts, sizeof(ts), "[%lu ms] vigil: ", prof_ms());
-    write(1, ts, (size_t)n);
-    write(1, msg, strlen(msg));
-    write(1, "\n", 1);
+    /* One console write per line, including the longest service filename. */
+    char line[320];
+    int n = snprintf(line, sizeof(line), "[%lu ms] vigil: %s\n", prof_ms(), msg);
+    if (n > 0 && (size_t)n < sizeof(line)) write_all(1, line, (size_t)n);
 }
 
 /* prof_mark — a boot-profiling milestone that prints even under `quiet`, so a
@@ -122,7 +123,7 @@ prof_mark(const char *phase)
 {
     char b[96];
     int n = snprintf(b, sizeof(b), "[PROF] %lu ms %s\n", prof_ms(), phase);
-    write(1, b, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(b)) write_all(1, b, (size_t)n);
 }
 
 static void handle_usr1(int sig) { (void)sig; s_got_usr1 = 1; }
@@ -332,7 +333,7 @@ diagnostics_init(void)
     if (stat(VIGIL_LOG, &st) == 0 &&
         rename(VIGIL_LOG, VIGIL_PREVIOUS_LOG) != 0) {
         static const char msg[] = "[VIGIL-ERROR] cannot rotate persistent log\n";
-        write(2, msg, sizeof(msg) - 1);
+        write_all(2, msg, sizeof(msg) - 1);
         fresh_log = 0;  /* preserve the old log instead of truncating it */
     }
 
@@ -397,8 +398,8 @@ service_error(service_t *s, const char *detail)
         persistent_log("error", "vigil", "error limit reached; later errors are console-only");
         s_error_count++;
     }
-    write(2, "[VIGIL-ERROR] ", 14);
-    write(2, line, (size_t)n);
+    write_all(2, "[VIGIL-ERROR] ", 14);
+    write_all(2, line, (size_t)n);
 }
 
 static int
@@ -876,13 +877,9 @@ process_cmd(void)
     if (strncmp(cmd, "status", 6) == 0) {
         char msg[160];
         for (i = 0; i < s_nsvc; i++) {
-            /* name is at most 63 chars; format the fixed parts separately */
-            write(1, "vigil: service ", 15);
-            write(1, s_svcs[i].name, strlen(s_svcs[i].name));
-            snprintf(msg, sizeof(msg), " pid=%d restarts=%d",
-                     (int)s_svcs[i].pid, s_svcs[i].restarts);
-            write(1, msg, strlen(msg));
-            write(1, "\n", 1);
+            int n = snprintf(msg, sizeof(msg), "vigil: service %s pid=%d restarts=%d\n",
+                             s_svcs[i].name, (int)s_svcs[i].pid, s_svcs[i].restarts);
+            if (n > 0 && (size_t)n < sizeof(msg)) write_all(1, msg, (size_t)n);
         }
         return;
     }
@@ -981,7 +978,7 @@ run_first_boot_setup(void)
          * configure closes the window at the first boot, as intended.
          * (audit 2026-08-01, A9-H2.) */
         int fd = open("/etc/aegis/configured", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { write(fd, "1\n", 2); close(fd); sync(); }
+        if (fd >= 0) { write_all(fd, "1\n", 2); close(fd); sync(); }
         return;
     }
     vigil_log("first boot: Configure LoricaOS");
@@ -1015,10 +1012,8 @@ main(void)
      * owns its own identity, so init sets it here — uname()/Settings/the shell
      * prompt all then report this. strlen, not a literal count: this call used
      * to pass 7 for "loricaos" and every prompt read "loricao". */
-    {
-        static const char host[] = "lorica";
-        sethostname(host, strlen(host));
-    }
+    static const char host[] = "lorica";
+    int hostname_failed = sethostname(host, strlen(host)) < 0;
 
     /* Detect boot mode + quiet flag from kernel command line BEFORE any output */
     {
@@ -1044,6 +1039,7 @@ main(void)
             is_live = 1;
 
         vigil_log("starting");
+        if (hostname_failed) vigil_log("cannot set hostname");
 
         char msg[80] = "boot mode: ";
         size_t ml = strlen(msg);
@@ -1074,7 +1070,7 @@ main(void)
         char pidbuf[32];
         int n = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
         int fd = open(VIGIL_PID_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { write(fd, pidbuf, (size_t)n); close(fd); }
+        if (fd >= 0) { write_all(fd, pidbuf, (size_t)n); close(fd); }
     }
 
     /* First boot on the Pi: set up the account before login (and before the

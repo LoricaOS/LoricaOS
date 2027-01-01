@@ -1,0 +1,900 @@
+diff --git a/common/common.mk b/common/common.mk
+--- a/common/common.mk
++++ b/common/common.mk
+@@ -14,6 +14,10 @@
+ E9_OUTPUT := false
+ 
+ override S2CFLAGS := -Os
++# Inline word copies in the BIOS disk and page allocator hot paths.
++$(call MKESCAPE,$(BUILDDIR))/common/lib/part.s2.o \
++$(call MKESCAPE,$(BUILDDIR))/common/drivers/disk.s2.o \
++$(call MKESCAPE,$(BUILDDIR))/common/mm/pmm.s2.o: override S2CFLAGS += -mstringop-strategy=unrolled_loop
+ 
+ override BASE_CFLAGS := $(CFLAGS_FOR_TARGET)
+ 
+@@ -198,9 +202,12 @@
+     --gc-sections
+ 
+ ifeq ($(TARGET),bios)
++    # Exclude temporary DWARF paths from the two matching GNU build IDs.
++    # The shipped boot stages are flat binaries with no debug sections.
+     override LDFLAGS_FOR_TARGET += \
+         -m elf_i386 \
+         -static \
++        --strip-debug \
+         --build-id=sha1
+ endif
+ 
+diff --git a/common/crypt/blake2b.c b/common/crypt/blake2b.c
+--- a/common/crypt/blake2b.c
++++ b/common/crypt/blake2b.c
+@@ -40,13 +40,19 @@
+ };
+ 
+ struct blake2b_state {
+-    uint64_t h[8];
++    _Alignas(8) uint64_t h[8];
+     uint64_t t[2];
+     uint64_t f[2];
+     uint8_t buf[BLAKE2B_BLOCK_BYTES];
+     size_t buf_len;
+     uint8_t last_node;
+ };
++
++// The long-mode worker shares only h, t and f with the i386 caller.
++_Static_assert(offsetof(struct blake2b_state, h) == 0 &&
++               offsetof(struct blake2b_state, t) == 64 &&
++               offsetof(struct blake2b_state, f) == 80 &&
++               offsetof(struct blake2b_state, buf) == 96, "BLAKE2b state prefix");
+ 
+ struct blake2b_param {
+     uint8_t digest_length;
+@@ -66,7 +72,7 @@
+ // Safe unaligned load/store helpers for architectures with strict alignment (ARM64, RISC-V)
+ static inline uint64_t load64_le(const void *src) {
+     uint64_t val;
+-    memcpy(&val, src, sizeof(val));
++    __builtin_memcpy(&val, src, sizeof(val));
+     return val;
+ }
+ 
+@@ -165,6 +171,10 @@
+     }
+ }
+ 
++#if defined (BIOS) && defined (__i386__)
++void (*blake2b_blocks)(void *, const void *, size_t);
++#endif
++
+ static void blake2b_update(struct blake2b_state *state, const void *in, size_t in_len) {
+     if (in_len == 0) {
+         return;
+@@ -183,6 +193,17 @@
+         in += fill;
+         in_len -= fill;
+ 
++#if defined (BIOS) && defined (__i386__)
++        // Keep the final block here even for exact multiples. Bound each
++        // interval with interrupts masked to the normal high-copy size.
++        while (blake2b_blocks != NULL && in_len >= 32768) {
++            size_t bytes = (in_len - 1) & ~(size_t)(BLAKE2B_BLOCK_BYTES - 1);
++            if (bytes > 0x100000) bytes = 0x100000;
++            blake2b_blocks(state, in, bytes);
++            in += bytes;
++            in_len -= bytes;
++        }
++#endif
+         while (in_len > BLAKE2B_BLOCK_BYTES) {
+             blake2b_increment_counter(state, BLAKE2B_BLOCK_BYTES);
+             blake2b_compress(state, in);
+diff --git a/common/crypt/blake2b.h b/common/crypt/blake2b.h
+--- a/common/crypt/blake2b.h
++++ b/common/crypt/blake2b.h
+@@ -7,6 +7,10 @@
+ 
+ void blake2b(void *out, const void *in, size_t in_len);
+ 
++#if defined (BIOS) && defined (__i386__)
++extern void (*blake2b_blocks)(void *, const void *, size_t);
++#endif
++
+ struct file_handle;
+ struct file_handle * blake2b_open(struct file_handle * source);
+ bool blake2b_check_hash(struct file_handle *fd, void* reference_hash);
+diff --git a/common/fs/iso9660.s2.c b/common/fs/iso9660.s2.c
+--- a/common/fs/iso9660.s2.c
++++ b/common/fs/iso9660.s2.c
+@@ -141,6 +141,10 @@
+     struct iso9660_primary_volume pv;
+     iso9660_find_PVD(&pv, vol);
+ 
++#ifdef HAVE_VOLUME_AHEAD
++    if (pv.LBA_size.little == ISO9660_SECTOR_SIZE)
++        vol->iso_size = (uint64_t)pv.space_size.little * ISO9660_SECTOR_SIZE;
++#endif
+     *root_size = pv.root.extent_size.little;
+ 
+     // Validate root directory size to prevent memory exhaustion, and require
+@@ -347,6 +351,16 @@
+ 
+ static uint64_t iso9660_read(struct file_handle *handle, void *buf, uint64_t loc, uint64_t count);
+ static void iso9660_close(struct file_handle *file);
++
++#ifdef HAVE_VOLUME_AHEAD
++bool iso9660_in_cache(struct file_handle *fh, size_t cached) {
++    if (fh->read != (void *)iso9660_read) return false;
++    struct iso9660_file_handle *f = fh->fd;
++    if (f->extent_count != 1 || fh->size != f->extents[0].size) return false;
++    uint64_t off = (uint64_t)f->extents[0].LBA * ISO9660_SECTOR_SIZE;
++    return off < cached && fh->size <= cached - off;
++}
++#endif
+ 
+ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
+     char buf[6];
+diff --git a/common/lib/getchar.c b/common/lib/getchar.c
+--- a/common/lib/getchar.c
++++ b/common/lib/getchar.c
+@@ -1,6 +1,7 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ #include <lib/getchar.h>
++#include <lib/uri.h>
+ #include <lib/libc.h>
+ #include <lib/misc.h>
+ #include <lib/term.h>
+@@ -8,6 +9,7 @@
+ #include <menu.h>
+ #if defined (BIOS)
+ #  include <lib/real.h>
++#  include <lib/part.h>
+ #elif defined (UEFI)
+ #  include <efi.h>
+ #endif
+@@ -283,17 +285,32 @@
+     // keyboard-only waits.
+     bool aux_poll = mouse_present();
+ 
+-    if (!serial && !aux_poll) {
++    uint32_t start = mmind(0x46c);
++    // A fractional silent timeout should last the requested number of
++    // milliseconds, independent of the phase of the 18 Hz BIOS clock.
++    // Start before the PIT2 calibration. Keep the separate BIOS tick
++    // counter as a sanity check and fallback for an unreliable TSC.
++    uint64_t epoch = 0, duration = 0;
++    if (quiet && mouse_mode == MOUSE_MODE_NO_MOVES && milliseconds >= 100 && milliseconds < 1000) {
++        epoch = rdtsc();
++        bios_finish_clock();
++        if (tsc_freq && tsc_freq <= UINT64_MAX / 1000)
++            duration = (tsc_freq * milliseconds + 999) / 1000;
++    }
++    bool warming = quiet && mouse_mode == MOUSE_MODE_NO_MOVES &&
++                   volume_ahead_start(boot_volume);
++    if (!serial && !aux_poll && !warming && !duration) {
+         return _pit_sleep_and_quit_on_keypress(ticks, 0);
+     }
+ 
+-    uint32_t start = mmind(0x46c);
+     uint32_t elapsed = 0;
+ 
+     for (;;) {
+-        uint32_t remaining = ticks - elapsed;
+-        int ret = _pit_sleep_and_quit_on_keypress(serial && remaining > 1 ? 1 : remaining,
+-                                                  aux_poll);
++        uint32_t remaining = elapsed < ticks ? ticks - elapsed : 0;
++        // Check the same keyboard, mouse, serial and timer sources
++        // before every read. Poll once more after the last transfer.
++        uint32_t wait = (warming || duration) ? 0 : (serial && remaining > 1 ? 1 : remaining);
++        int ret = _pit_sleep_and_quit_on_keypress(wait, aux_poll);
+ 
+         if (ret == PIT_SLEEP_AUX_BREAK) {
+             int ev = mouse_process_pending();
+@@ -318,9 +335,14 @@
+         uint32_t now = mmind(0x46c);
+         elapsed = now >= start ? now - start
+                 : now + (uint32_t)(BDA_TICKS_PER_DAY - start);
+-        if (elapsed >= ticks) {
+-            return 0;
+-        }
++        if (duration) {
++            uint64_t clock = rdtsc();
++            if (clock < epoch || elapsed > ticks) duration = 0;
++            else if (elapsed + 1 >= ticks && clock - epoch >= duration) return 0;
++        }
++        if (!duration && elapsed >= ticks) return 0;
++        if (warming)
++            warming = volume_ahead_next() || uri_ahead_next();
+     }
+ }
+ 
+diff --git a/common/lib/part.h b/common/lib/part.h
+--- a/common/lib/part.h
++++ b/common/lib/part.h
+@@ -8,6 +8,10 @@
+ #if defined (UEFI)
+ #  include <efi.h>
+ #  include <crypt/blake2b.h>
++#endif
++
++#if defined (BIOS) || (defined (UEFI) && defined (__x86_64__))
++#  define HAVE_VOLUME_AHEAD
+ #endif
+ 
+ #define NO_PARTITION  (-1)
+@@ -35,6 +39,9 @@
+ 
+     int index;
+ 
++#ifdef HAVE_VOLUME_AHEAD
++    uint64_t iso_size;
++#endif
+     bool is_optical;
+     bool pxe;
+ 
+@@ -60,6 +67,13 @@
+     bool fslabel_valid;
+     char *fslabel;
+ };
++
++#ifdef HAVE_VOLUME_AHEAD
++bool volume_ahead_start(struct volume *vol);
++bool volume_ahead_next(void);
++size_t volume_ahead_cached(struct volume *v);
++void volume_ahead_stop(void);
++#endif
+ 
+ bool is_valid_mbr(struct volume *volume);
+ 
+diff --git a/common/lib/part.s2.c b/common/lib/part.s2.c
+--- a/common/lib/part.s2.c
++++ b/common/lib/part.s2.c
+@@ -65,6 +65,88 @@
+     return true;
+ }
+ 
++#ifdef HAVE_VOLUME_AHEAD
++// Read ahead from the boot ISO or its dedicated EFI System Partition
++// during the quiet menu. Read from the selected volume alone. Leave all
++// authentication decisions and TPM measurements in the normal loader.
++static struct volume *ahead_disk;
++static uint8_t *ahead;
++static size_t ahead_size, ahead_valid;
++
++bool volume_ahead_start(struct volume *v) {
++    static const struct guid esp = {
++        0xc12a7328, 0xf81f, 0x11d2, {0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b}
++    };
++    if (ahead || !v || v->pxe || !v->fastest_xfer_size) return false;
++    uint64_t size;
++    if (v->is_optical && !v->first_sect && v->sector_size == 2048 && v->iso_size) {
++        size = v->iso_size;
++    } else if (!v->is_optical && v->partition && v->sector_size == 512
++           && v->part_type_guid_valid && !memcmp(&v->part_type_guid, &esp, sizeof(esp))
++           && v->sect_count && v->sect_count <= 65536) {
++        size = v->sect_count * 512;
++    } else {
++        return false;
++    }
++#if defined (UEFI)
++    if (!v->block_io || !v->block_io->Media
++     || (v->is_optical && !v->block_io->Media->ReadOnly)
++     || v->block_io->Media->IoAlign > (uint32_t)v->sector_size) return false;
++#endif
++    if (size > 32 * 1024 * 1024) size = 32 * 1024 * 1024;
++    if (v->sect_count < size / 512 || v->first_sect > UINT64_MAX - size / 512)
++        return false;
++    // Optional cache: use a large low-memory span only, leaving at least
++    // 256 MiB contiguous for the regular loader allocations.
++    for (size_t i = 0; i < memmap_entries; i++) {
++        if (memmap[i].type != MEMMAP_USABLE || memmap[i].base < 0x100000
++         || memmap[i].base >= 0x100000000) continue;
++        uint64_t max = 0x100000000 - memmap[i].base;
++        uint64_t len = memmap[i].length < max ? memmap[i].length : max;
++        if (len < 2 * size + 256 * 1024 * 1024 + 4096) continue;
++        ahead = ext_mem_alloc(size);
++        ahead_disk = v;
++        ahead_size = size;
++        ahead_valid = 0;
++        return true;
++    }
++    return false;
++}
++
++// Only a fully resident boot volume can serve speculative file reads.
++size_t volume_ahead_cached(struct volume *v) {
++    if (!v || v != ahead_disk || !ahead_valid) return 0;
++    uint64_t bytes = v->is_optical ? v->iso_size : v->sect_count * 512;
++    return ahead_valid == bytes ? ahead_valid : 0;
++}
++
++void volume_ahead_stop(void) {
++    if (ahead) pmm_free(ahead, ahead_size);
++    ahead = NULL;
++    ahead_disk = NULL;
++    ahead_valid = ahead_size = 0;
++}
++
++bool volume_ahead_next(void) {
++    struct volume *v = ahead_disk;
++    if (!v || ahead_valid == ahead_size) return false;
++    size_t bs = v->sector_size;
++    size_t n = (ahead_size - ahead_valid) / bs;
++    if (n > v->fastest_xfer_size) n = v->fastest_xfer_size;
++#if defined (UEFI)
++    if (n > 64) n = 64;
++#endif
++    uint64_t block = v->first_sect / (bs / 512) + ahead_valid / bs;
++    if (disk_read_sectors(v, ahead + ahead_valid, block, n) != DISK_SUCCESS) {
++        volume_ahead_stop();
++        return false;
++    }
++    ahead_valid += n * bs;
++    // Poll input and account for elapsed ticks even on the final read.
++    return true;
++}
++#endif
++
+ bool volume_read(struct volume *volume, void *buffer, uint64_t loc, uint64_t count) {
+     if (volume->pxe) {
+         panic(false, "Attempted volume_read() on pxe");
+@@ -86,6 +168,13 @@
+     uint64_t block_size = volume->fastest_xfer_size * volume->sector_size;
+ 
+     uint64_t progress = 0;
++#ifdef HAVE_VOLUME_AHEAD
++    if (volume == ahead_disk && loc < ahead_valid) {
++        progress = ahead_valid - loc;
++        if (progress > count) progress = count;
++        memcpy(buffer, ahead + (size_t)loc, progress);
++    }
++#endif
+     while (progress < count) {
+         uint64_t block = (loc + progress) / block_size;
+ 
+diff --git a/common/lib/sleep.asm_bios_ia32 b/common/lib/sleep.asm_bios_ia32
+--- a/common/lib/sleep.asm_bios_ia32
++++ b/common/lib/sleep.asm_bios_ia32
+@@ -73,10 +73,14 @@
+     mov byte [.scan], 0
+     mov byte [.aux_hit], 0
+ 
++    ; A zero budget polls the usual keyboard and mouse sources once.
++    test edx, edx
++    jz .poll
+   .loop:
+     cmp dword [int_08_ticks_counter], edx
+     je .done
+ 
++  .poll:
+     cmp byte [.aux_poll], 0
+     je .no_aux
+     in al, 0x64
+@@ -95,8 +99,12 @@
+     pop edx
+     pop ecx
+ 
+-    jz .loop
++    jnz .keypress
++    test edx, edx
++    jnz .loop
++    jmp .done
+ 
++  .keypress:
+     ; on keypress
+     xor ax, ax
+     int 0x16
+diff --git a/common/menu.c b/common/menu.c
+--- a/common/menu.c
++++ b/common/menu.c
+@@ -16,6 +16,7 @@
+ #include <lib/gterm.h>
+ #include <lib/getchar.h>
+ #include <lib/uri.h>
++#include <lib/part.h>
+ #include <mm/pmm.h>
+ #include <drivers/vbe.h>
+ #include <drivers/vga_textmode.h>
+@@ -1967,6 +1968,9 @@
+     if (skip_timeout == false) {
+         print("\n\n");
+         print_entry_comment(selected_menu_entry, terms[0]->rows - 3);
++#ifdef HAVE_VOLUME_AHEAD
++        if (quiet) uri_ahead_select(selected_menu_entry->body);
++#endif
+         while (timeout_ms != 0) {
+             char timeout_buf[24];
+             uint64_t sleep_ms = timeout_ms % 1000;
+@@ -1988,6 +1992,9 @@
+             // Mouse movement only moves the pointer, it doesn't change selection;
+             // or stop the timeout.
+             if ((c = pit_sleep_ms_and_quit_on_input(sleep_ms, false))) {
++#ifdef HAVE_VOLUME_AHEAD
++                uri_ahead_stop();
++#endif
+                 skip_timeout = true;
+                 if (c == GETCHAR_MOUSE) {
+                     // Drop the click.
+@@ -2211,6 +2218,9 @@
+ }
+ 
+ noreturn void boot(char *config) {
++#if defined (BIOS)
++    bios_finish_clock();
++#endif
+     // Kill the mouse so no packets pile up.
+     mouse_deinit();
+ 
+@@ -2238,6 +2248,9 @@
+         panic(true, "Boot protocol not specified for this entry");
+     }
+ 
++#ifdef HAVE_VOLUME_AHEAD
++    if (strcmp(proto, "limine")) uri_ahead_stop();
++#endif
+     if (!strcmp(proto, "limine")) {
+         limine_load(config, cmdline);
+     } else if (!strcmp(proto, "linux")) {
+diff --git a/common/protos/limine.c b/common/protos/limine.c
+--- a/common/protos/limine.c
++++ b/common/protos/limine.c
+@@ -28,6 +28,7 @@
+ #include <sys/iommu.h>
+ #include <sys/idt.h>
+ #include <fs/file.h>
++#include <crypt/blake2b.h>
+ #include <mm/pmm.h>
+ #include <pxe/tftp.h>
+ #include <drivers/edid.h>
+@@ -144,7 +145,7 @@
+     return pagemap;
+ }
+ 
+-void limine_memcpy_64_asm(int paging_mode, void *pagemap, uint64_t dst, uint64_t src, size_t count);
++void limine_memcpy_64_asm(int paging_mode, void *pagemap, uint64_t dst, uint64_t src, size_t count, bool hash);
+ 
+ static void limine_ensure_identity_map(pagemap_t *out) {
+     static bool identity_map_ready = false;
+@@ -160,14 +161,35 @@
+ static void limine_memcpy_to_64(uint64_t dst, void *src, size_t count) {
+     pagemap_t identity_map;
+     limine_ensure_identity_map(&identity_map);
+-    limine_memcpy_64_asm(paging_mode, identity_map.top_level, dst, (uint64_t)(uintptr_t)src, count);
++    limine_memcpy_64_asm(paging_mode, identity_map.top_level, dst, (uint64_t)(uintptr_t)src, count, false);
+ }
+ 
+ static void limine_memcpy_from_64(void *dst, uint64_t src, size_t count) {
+     pagemap_t identity_map;
+     limine_ensure_identity_map(&identity_map);
+-    limine_memcpy_64_asm(paging_mode, identity_map.top_level, (uint64_t)(uintptr_t)dst, src, count);
++    limine_memcpy_64_asm(paging_mode, identity_map.top_level, (uint64_t)(uintptr_t)dst, src, count, false);
+ }
++
++#if defined (BIOS)
++// The i386 stream filter only receives low pointers, including the bounce
++// buffer used for high-memory modules. Keep its four-level map independent
++// of the paging mode the kernel may request later.
++static void limine_hash_blocks(void *state, const void *src, size_t bytes) {
++    static pagemap_t low;
++    if (!low.top_level) {
++        low = new_pagemap(PAGING_MODE_X86_64_4LVL);
++        map_pages(low, 0, 0, VMM_FLAG_WRITE, 0x100000000);
++    }
++    limine_memcpy_64_asm(PAGING_MODE_X86_64_4LVL, low.top_level,
++                         (uintptr_t)state, (uintptr_t)src, bytes, true);
++}
++
++void limine_enable_hash(void) {
++    uint32_t eax, ebx, ecx, edx;
++    if (cpuid(0x80000001, 0, &eax, &ebx, &ecx, &edx) && (edx & (1u << 29)))
++        blake2b_blocks = limine_hash_blocks;
++}
++#endif
+ #endif
+ 
+ static pagemap_t build_pagemap(int base_revision,
+@@ -479,6 +501,10 @@
+     }
+ #endif
+ 
++#if defined (BIOS) && defined (__i386__)
++    limine_enable_hash();
++#endif
++
+     char *kernel_path = config_get_value(config, 0, "PATH");
+     if (kernel_path == NULL) {
+         kernel_path = config_get_value(config, 0, "KERNEL_PATH");
+@@ -1327,6 +1353,13 @@
+ 
+     module_request->response = reported_addr(module_response);
+ FEAT_END
++
++#if defined (BIOS)
++    blake2b_blocks = NULL;
++#endif
++#ifdef HAVE_VOLUME_AHEAD
++    uri_ahead_stop();
++#endif
+ 
+     // Device tree blob feature
+ FEAT_START
+diff --git a/common/protos/limine_asm.asm_ia32 b/common/protos/limine_asm.asm_ia32
+--- a/common/protos/limine_asm.asm_ia32
++++ b/common/protos/limine_asm.asm_ia32
+@@ -50,7 +50,7 @@
+ 
+ section .text
+ 
+-; void limine_memcpy_64_asm(int paging_mode, void *pagemap, uint64_t dst, uint64_t src, size_t count);
++; void limine_memcpy_64_asm(int paging_mode, void *pagemap, uint64_t dst, uint64_t src, size_t count, bool hash);
+ ;
+ ; Both endpoints are 64-bit-wide. Low-memory callers cast pointers
+ ; through (uint64_t)(uintptr_t). Identity mapping makes low addresses
+@@ -180,11 +180,30 @@
+     mov gs, eax
+     mov ss, eax
+ 
++    ; Zero-extend the 32-bit stack and frame before using the 64-bit ABI.
++    mov ebp, ebp
++    mov esp, esp
+     mov rdi, qword [rbp+16]
+     mov rsi, qword [rbp+24]
+     mov ecx, dword [rbp+32]
+ 
++%ifndef UEFI
++    cmp byte [rbp+36], 0
++    je .copy
++    ; System V AMD64 arguments: rdi=state, rsi=input, edx=bytes.
++    ; r12 survives the call and restores the original i386 stack.
++    mov edx, ecx
++    mov r12, rsp
++    and rsp, -16
++    call .hash_blocks
++    mov rsp, r12
++    jmp .restore
++  .hash_blocks:
++    incbin "hash_blocks.bin"
++  .copy:
++%endif
+     rep movsb
++  .restore:
+ 
+     ; Restore old GDT
+ %ifdef UEFI
+diff --git a/common/fs/iso9660.h b/common/fs/iso9660.h
+--- a/common/fs/iso9660.h
++++ b/common/fs/iso9660.h
+@@ -5,6 +5,10 @@
+ #include <lib/part.h>
+ #include <fs/file.h>
+ 
++#ifdef HAVE_VOLUME_AHEAD
++bool iso9660_in_cache(struct file_handle *fh, size_t cached);
++#endif
++
+ struct file_handle *iso9660_open(struct volume *vol, const char *path);
+ 
+ #endif
+diff --git a/common/protos/limine.h b/common/protos/limine.h
+--- a/common/protos/limine.h
++++ b/common/protos/limine.h
+@@ -3,6 +3,10 @@
+ 
+ #include <stdnoreturn.h>
+ 
++#if defined (BIOS) && defined (__i386__)
++void limine_enable_hash(void);
++#endif
++
+ noreturn void limine_load(char *config, char *cmdline);
+ 
+ #endif
+diff --git a/common/lib/uri.c b/common/lib/uri.c
+--- a/common/lib/uri.c
++++ b/common/lib/uri.c
+@@ -6,6 +6,8 @@
+ #include <lib/libc.h>
+ #include <lib/config.h>
+ #include <fs/file.h>
++#include <fs/iso9660.h>
++#include <protos/limine.h>
+ #include <mm/pmm.h>
+ #include <lib/print.h>
+ #include <pxe/tftp.h>
+@@ -256,6 +258,79 @@
+     *out_addr = (uintptr_t)ret;
+ }
+ 
++#ifdef HAVE_VOLUME_AHEAD
++// Start the normal hash filter for the first optical module or installed
++// kernel while the menu timer runs. No verdict is cached. uri_open continues the same
++// sequential stream in the same reserved pages, then performs the normal
++// full digest check. TPM measurements still occur in the protocol loader.
++static struct {
++    char name[256];
++    uint32_t type;
++    struct file_handle *raw, *filter;
++    void *buf;
++    size_t used;
++} pending;
++
++void uri_ahead_select(const char *config) {
++    char *proto = config_get_value(config, 0, "PROTOCOL");
++    if (!proto || strcmp(proto, "limine")) return;
++    if (!boot_volume || boot_volume->pxe) return;
++    bool optical = boot_volume->is_optical;
++    char *name = config_get_value(config, 0, optical ? "MODULE_PATH" : "PATH");
++    if (!name || strncmp(name, "boot():/boot/", 13) || strlen(name) >= sizeof(pending.name))
++        return;
++    char *hash = strchr(name, '#');
++    if (!hash || hash <= name + 13 || strlen(hash + 1) != 128) return;
++    for (char *p = name + 13; p < hash; ++p)
++        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
++              (*p >= '0' && *p <= '9') || *p == '.' || *p == '-' || *p == '_')) return;
++    pending.type = optical ? MEMMAP_KERNEL_AND_MODULES : MEMMAP_BOOTLOADER_RECLAIMABLE;
++    strcpy(pending.name, name);
++}
++
++void uri_ahead_stop(void) {
++    if (pending.filter) {
++        uri_release_range((uintptr_t)pending.buf, pending.raw->size);
++        fclose(pending.filter);
++    }
++    memset(&pending, 0, sizeof(pending));
++    volume_ahead_stop();
++}
++
++bool uri_ahead_next(void) {
++    if (!pending.name[0]) return false;
++    if (!pending.filter) {
++        size_t cached = volume_ahead_cached(boot_volume);
++        if (!cached) return false;
++        char path[sizeof(pending.name)];
++        strcpy(path, pending.name + 8);
++        *strchr(path, '#') = 0;
++        struct file_handle *raw = uri_boot_dispatch("", path);
++        if (!raw || raw->vol != boot_volume || raw->size < 65536 ||
++            raw->size > cached || (boot_volume->is_optical && !iso9660_in_cache(raw, cached))) {
++            if (raw) fclose(raw);
++            return false;
++        }
++#if defined (BIOS)
++        limine_enable_hash();
++#endif
++        pending.raw = raw;
++        pending.filter = blake2b_open(raw);
++        pending.buf = ext_mem_alloc_type_aligned(raw->size, pending.type, 4096);
++        return true;
++    }
++    size_t left = pending.raw->size - pending.used;
++    if (!left) return false;
++    size_t n = left < 131072 ? left : 131072;
++    if (fread(pending.filter, (uint8_t *)pending.buf + pending.used, pending.used, n) != n) {
++        uri_ahead_stop();
++        return false;
++    }
++    pending.used += n;
++    return true;
++}
++#endif
++
+ struct file_handle *uri_open(char *uri, uint32_t type, bool allow_high_mem
+ #if defined (__i386__)
+     , void (*memcpy_to_64)(uint64_t dst, void *src, size_t count)
+@@ -269,6 +344,9 @@
+ #endif
+ 
+     struct file_handle *raw;
++    struct file_handle *started = NULL;
++    void *reserved = NULL;
++    size_t used = 0;
+ 
+     char *resource = NULL, *root = NULL, *path = NULL, *hash = NULL;
+     if (!uri_resolve(uri, &resource, &root, &path, &hash)) {
+@@ -289,7 +367,19 @@
+     } else if (!strcmp(resource, "odd")) {
+         raw = uri_odd_dispatch(root, path);
+     } else if (!strcmp(resource, "boot")) {
+-        raw = uri_boot_dispatch(root, path);
++#ifdef HAVE_VOLUME_AHEAD
++        if (hash && !gz_compressed && pending.filter && type == pending.type &&
++            pending.raw->vol == boot_volume && !strcmp(uri, pending.name)) {
++            raw = pending.raw;
++            started = pending.filter;
++            reserved = pending.buf;
++            used = pending.used;
++            memset(&pending, 0, sizeof(pending));
++        } else
++#endif
++        {
++            raw = uri_boot_dispatch(root, path);
++        }
+     } else if (!strcmp(resource, "guid")) {
+         raw = uri_guid_dispatch(root, path);
+     } else if (!strcmp(resource, "uuid")) {
+@@ -338,7 +428,7 @@
+     struct file_handle *top = raw;
+     struct file_handle *hash_fh = NULL;
+     if (hash != NULL) {
+-        hash_fh = blake2b_open(top);
++        hash_fh = started ? started : blake2b_open(top);
+         top = hash_fh;
+     }
+     if (gz_compressed) {
+@@ -355,7 +445,12 @@
+     if (!gz_compressed) {
+         // Size is authoritative. Single up-front allocation, one copy.
+         uint64_t sz = top->size;
+-        uri_alloc(sz, type, allow_high_mem, &buf_low, &buf_addr);
++        if (started) {
++            buf_low = reserved;
++            buf_addr = (uintptr_t)buf_low;
++        } else {
++            uri_alloc(sz, type, allow_high_mem, &buf_low, &buf_addr);
++        }
+         is_high = (buf_low == NULL);
+ 
+ #if defined (__i386__)
+@@ -375,9 +470,9 @@
+ #endif
+         {
+             // In-place fill.
+-            if (sz > 0) {
+-                uint64_t got = fread(top, buf_low, 0, sz);
+-                if (got != sz) {
++            if (sz > used) {
++                uint64_t got = fread(top, (uint8_t *)buf_low + used, used, sz - used);
++                if (got != sz - used) {
+                     panic(false, "uri: short read from non-gzip stream");
+                 }
+             }
+diff --git a/common/lib/uri.h b/common/lib/uri.h
+--- a/common/lib/uri.h
++++ b/common/lib/uri.h
+@@ -5,6 +5,12 @@
+ #include <fs/file.h>
+ 
+ bool uri_resolve(char *uri, char **resource, char **root, char **path, char **hash);
++
++#ifdef HAVE_VOLUME_AHEAD
++void uri_ahead_select(const char *config);
++bool uri_ahead_next(void);
++void uri_ahead_stop(void);
++#endif
+ 
+ // uri_open resolves the URI, verifies the blake2b hash (if present) and
+ // gzip-decodes (if the resource is prefixed with `$`) in a single streaming
+diff --git a/common/entry.s2.c b/common/entry.s2.c
+--- a/common/entry.s2.c
++++ b/common/entry.s2.c
+@@ -81,14 +81,24 @@
+     BOOTED_FROM_CD = 2
+ };
+ 
++static uint64_t entry_ticks;
++static bool clock_ready;
++
++void bios_finish_clock(void) {
++    if (clock_ready) return;
++    if (!tsc_freq) calibrate_tsc();
++    usec_at_bootloader_entry = tsc_to_usec(entry_ticks);
++    clock_ready = true;
++}
++
+ noreturn void entry(uint8_t boot_drive, int boot_from) {
+     // XXX DO NOT MOVE A20 ENABLE CALL
+     if (!a20_enable()) {
+         panic(false, "Could not enable A20 line");
+     }
+ 
+-    calibrate_tsc();
+-    uint64_t usec_at_entry = rdtsc_usec();
++    entry_ticks = rdtsc();
++    tsc_freq = tsc_freq_arch();
+ 
+     init_e820();
+     init_memmap();
+@@ -127,7 +137,6 @@
+ 
+     term_fallback();
+ 
+-    usec_at_bootloader_entry = usec_at_entry;
+     stage3_common();
+ }
+ 
+diff --git a/common/drivers/vbe.c b/common/drivers/vbe.c
+--- a/common/drivers/vbe.c
++++ b/common/drivers/vbe.c
+@@ -146,6 +146,7 @@
+ #define VBE_MAX_MODES 512
+ 
+ struct fb_info *vbe_get_mode_list(size_t *count) {
++    *count = 0;
+     struct vbe_info_struct vbe_info;
+     if (!get_vbe_info(&vbe_info)) {
+         return NULL;
+@@ -154,35 +155,16 @@
+     uint16_t *vid_modes = (uint16_t *)rm_desegment(vbe_info.vid_modes_seg,
+                                                    vbe_info.vid_modes_off);
+ 
++    // Bound storage by the BIOS mode-number list. One INT 10h per mode
++    // is enough to validate and describe it. Keep only successful results.
+     size_t modes_count = 0;
+-    for (size_t i = 0; i < VBE_MAX_MODES && vid_modes[i] != 0xffff; i++) {
+-        struct vbe_mode_info_struct vbe_mode_info;
+-        if (!get_vbe_mode_info(&vbe_mode_info, vid_modes[i])) {
+-            continue;
+-        }
+-
+-        // We only support RGB for now
+-        if (vbe_mode_info.memory_model != 0x06)
+-            continue;
+-        // We only support linear modes
+-        if (!(vbe_mode_info.mode_attributes & (1 << 7)))
+-            continue;
+-
+-        uint16_t pitch = (vbe_info.version_maj < 3)
+-                       ? vbe_mode_info.bytes_per_scanline
+-                       : vbe_mode_info.lin_bytes_per_scanline;
+-        uint16_t bytes_per_pixel = vbe_mode_info.bpp / 8;
+-        if (bytes_per_pixel == 0
+-         || pitch % bytes_per_pixel != 0
+-         || pitch < (uint32_t)vbe_mode_info.res_x * bytes_per_pixel)
+-            continue;
+-
++    while (modes_count < VBE_MAX_MODES && vid_modes[modes_count] != 0xffff)
+         modes_count++;
+-    }
++    if (!modes_count) return NULL;
+ 
+     struct fb_info *ret = ext_mem_alloc_counted(modes_count, sizeof(struct fb_info));
+-
+-    for (size_t i = 0, j = 0; i < VBE_MAX_MODES && vid_modes[i] != 0xffff; i++) {
++    size_t j = 0;
++    for (size_t i = 0; i < modes_count; i++) {
+         struct vbe_mode_info_struct vbe_mode_info;
+         if (!get_vbe_mode_info(&vbe_mode_info, vid_modes[i])) {
+             continue;
+@@ -231,7 +213,7 @@
+         j++;
+     }
+ 
+-    *count = modes_count;
++    *count = j;
+ 
+     return ret;
+ }
+diff --git a/common/sys/cpu.h b/common/sys/cpu.h
+--- a/common/sys/cpu.h
++++ b/common/sys/cpu.h
+@@ -524,9 +524,11 @@
+ 
+ extern uint64_t tsc_freq;
+ void calibrate_tsc(void);
+-
+-static inline uint64_t rdtsc_usec(void) {
+-    uint64_t exec_ticks = rdtsc();
++#if defined (BIOS)
++void bios_finish_clock(void);
++#endif
++
++static inline uint64_t tsc_to_usec(uint64_t exec_ticks) {
+     if (tsc_freq == 0) {
+         return 0;
+     }
+@@ -534,7 +536,16 @@
+          + exec_ticks % tsc_freq * 1000000 / tsc_freq;
+ }
+ 
++static inline uint64_t rdtsc_usec(void) {
++    return tsc_to_usec(rdtsc());
++}
++
+ static inline void stall(uint64_t us) {
++#if defined (BIOS)
++    // The serial keyboard and PS/2 mouse can need an accurate short
++    // delay before the first menu wait.
++    if (!tsc_freq) bios_finish_clock();
++#endif
+     uint64_t ticks = (tsc_freq * us + 999999) / 1000000;
+     uint64_t next_stop = rdtsc() + ticks;
+     while (rdtsc() < next_stop);

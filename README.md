@@ -45,9 +45,10 @@ closed on any mismatch. So the order matters:
 
 ## Build
 
-Use x86-64 Linux, GNU make 4.3+, GCC, `musl-gcc`, `nasm`, `xorriso`, `mtools`,
-`dosfstools`, `e2fsprogs`, Python 3.11+, Rust with the `x86_64-unknown-linux-musl`
-target, Git, curl and wget. Build in a path without spaces. The normal desktop
+Use x86-64 Linux, GNU make 4.3+, GCC, binutils, `musl-gcc`, `nasm`, `xorriso`,
+`mtools`, `dosfstools`, `e2fsprogs`, `gdisk` (for `sgdisk`), liblz4,
+Python 3.11+ with Pillow, Rust with the `x86_64-unknown-linux-musl` target,
+Git, curl, xz and wget. Build in a path without spaces. The normal desktop
 target requires **published** packages matching `GLYPH_VERSION`; the existing
 1.x lock is deliberately rejected, not silently mixed with v2 Setup.
 
@@ -61,7 +62,10 @@ make clean
 
 The kernel can be cached at `vendor/aegis-<KERNEL_VERSION>.elf`. Setup uses
 the checksum-pinned `references/zlib-1.4.tar.gz` for its private decoder.
-Other dependencies still require downloads unless separately provisioned.
+The [x86 loader](tools/limine-x86/README.md) builds from a pinned release
+archive. The source desktop also fetches a pinned libdeflate archive. Both
+are cached under `vendor/`. See [boot measurements](docs/v2-boot-timing.md)
+for full desktop and installed disk tests.
 
 Normal x86-64 images omit the test programs, their policies and Vigil
 services. Use `make selftest-iso` for the capability suite, `make soak-iso`
@@ -131,7 +135,10 @@ On the live desktop open **Install LoricaOS** or press Ctrl+Alt+I.
 Setup opens full screen and plays *The Far Shore*. Choose **Mute music**
 in the upper right for a quiet installation. Setup supplies the fixed live
 administrator password automatically. The console `installer` still asks
-for it. Both use the same disk writer. The installed system requires **UEFI**.
+for it. Both use the same disk writer. All installs support UEFI. On
+unsigned x86-64 development media with a matching kernel, Setup can also
+install a BIOS loader on 512-byte logical sector disks. Check the boot
+modes shown by Setup before ejecting the ISO.
 
 This is a whole-disk install, not a dual-boot or partition editor. Back up
 the disk first. Check its name and capacity, then type its exact name at

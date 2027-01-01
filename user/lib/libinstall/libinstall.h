@@ -24,6 +24,7 @@ typedef struct {
     int existing;             /* a LoricaOS root was enumerated */
     const char *unavailable;  /* NULL if eligible, otherwise a display reason */
     uint32_t signature;       /* detect changed partition metadata at commit */
+    int bios;                 /* media and target both support BIOS in addition to UEFI */
 } install_target_t;
 
 typedef struct {
@@ -45,6 +46,7 @@ typedef struct {
     /* Bytes written AND read back from the root image, optional unlock
      * header and EFI partition. Phase callbacks continue to serve the CLI. */
     uint64_t verified_bytes, image_bytes;
+    int bios_installed;       /* set only after the boot record is verified and flushed */
 } install_progress_t;
 
 int install_list_blkdevs(install_blkdev_t *out, int max);

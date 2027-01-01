@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 from statistics import median
 import struct
@@ -113,6 +114,26 @@ def check_disk(directory, disk, sector, encrypted, desktop, *, decrypt=False):
         assert efi * sector == 1 << 20 and last + 1 == start and start * sector == 9 << 20
         assert (end + 2) * sector + len(entries) == size
         assert len({bytes(header[56:72]), entries[16:32], entries[144:160]}) == 3
+        # The verified ESP carries the matching BIOS stages on unsigned
+        # indexed media. Compare both installed copies independently of
+        # which firmware this particular test is about to use.
+        f.seek(0)
+        mbr = f.read(512)
+        assert mbr[450] == 0xee and mbr[510:] == b"\x55\xaa"
+        f.seek(1 << 20)
+        esp = f.read(130 * 512)
+        if sector == 512 and esp[952:960] == b"LORBIOS1":
+            assert struct.unpack_from("<H", esp, 14)[0] == 130
+            assert struct.unpack_from("<II", esp, 960) == (64,128)
+            assert entries[256:272] == b"Hah!IdontNeedEFI"
+            assert struct.unpack_from("<QQ", entries, 288) == (64, 2047)
+            assert len({bytes(header[56:72]), entries[16:32], entries[144:160],
+                        entries[272:288]}) == 4
+            assert any(mbr[:440]) and mbr[:440] == esp[512:952]
+            f.seek(64 * 512)
+            assert any(esp[1024:]) and f.read(65536) == esp[1024:]
+        else:
+            assert not any(entries[256:384]) and not any(mbr[:440])
         f.seek(start * sector)
         assert (f.read(8) == b"LORICRY1") == encrypted
         if encrypted and not decrypt:
@@ -169,7 +190,8 @@ def boot(directory, args, live, *, network_profile=False, power=False):
             command += ["-drive", "if=none,id=keep,file=keep.raw,format=raw",
                         "-device", other + ",drive=keep"]
         command += ["-cdrom", str(args.iso.resolve()), "-boot", "order=d"]
-    if not live or getattr(args, "live_uefi", False):
+    uefi = getattr(args, "live_uefi", False) if live else not getattr(args, "bios", False)
+    if uefi:
         # Keep installed boots independent of any boot entries created by the ISO.
         variables = "live-vars.fd" if live else "vars.fd"
         if live:
@@ -180,7 +202,8 @@ def boot(directory, args, live, *, network_profile=False, power=False):
     if not live and network_profile:
         command += ["-netdev", "user,id=lan,restrict=on,ipv6=off",
                     "-device", "e1000,netdev=lan,id=card,mac=52:54:00:12:34:56"]
-    return qemu(directory, name, command, power=power, cpus=getattr(args, "cpus", 2))
+    return qemu(directory, name, command, power=power, cpus=getattr(args, "cpus", 2),
+                accel=getattr(args, "accel", None))
 
 
 def digest(path):
@@ -391,7 +414,7 @@ def review(vm, args, target):
             vm.keys("ret")
         vm.expect("Erase disk      " + target, 5)
         if args.lifecycle:
-            vm.expect("UEFI required", 5)
+            vm.expect("UEFI ", 5)
             vm.expect("2 TiB", 5)
             if args.encrypted:
                 vm.expect("original account password", 5)
@@ -598,6 +621,10 @@ def timed_sign_in(vm, args, target, password):
     }
     if args.encrypted:
         markers.update(prompt=b"Unlock LoricaOS root:", unlocked=b"[CRYPT] OK: encrypted root unlocked")
+    if getattr(args, "bios", False):
+        del markers["firmware_start_efi"]
+    if getattr(args, "require_panels", False):
+        markers["panels"] = b"ms lumen-panels"
 
     def elapsed():
         return round((time.monotonic() - vm.started) * 1000)
@@ -632,6 +659,8 @@ def timed_sign_in(vm, args, target, password):
             # expect alone misses the earlier line when the dock is last.
             if markers["shell"] not in vm.log.read_bytes():
                 vm.expect("[SHELL] ready", 150)
+            if "panels" in markers and markers["panels"] not in vm.log.read_bytes():
+                vm.expect("ms lumen-panels", 150)
         finally:
             stop.set()
             vm.poll_interval = interval
@@ -642,12 +671,28 @@ def timed_sign_in(vm, args, target, password):
     result.update(inputs)
     result["desktop"] = max(result[key] for key in ("ready", "dock", "shell"))
     result["login_to_desktop"] = result["desktop"] - result["login_submit"]
+    if "panels" in result:
+        result["login_to_painted"] = max(result["panels"], result["desktop"]) - result["login_submit"]
     if args.encrypted:
         result["unlock_to_greeter"] = result["greeter"] - result["unlock_submit"]
+        result["unlock_input"] = result["unlock_submit"] - result["prompt"]
+    # Retain raw launch times and explicitly account for both input windows.
+    # Enter, authentication, key derivation and all I/O stay in the totals.
+    result["login_input"] = result["login_submit"] - result["greeter"]
+    result["greeter_excluding_input"] = result["greeter"] - result.get("unlock_input", 0)
+    if "panels" in result:
+        result["painted_excluding_input"] = (result["greeter_excluding_input"] +
+                                              result["login_to_painted"])
     return result
 
 
 def compare_boot_times(before, after, limit=None):
+    if before.get("accel", "tcg") != after.get("accel", "tcg"):
+        raise ValueError("Boot timing profiles differ for acceleration")
+    if before.get("firmware", "uefi") != after.get("firmware", "uefi"):
+        raise ValueError("Boot timing profiles differ for firmware")
+    if before.get("clean_shutdown", False) != after.get("clean_shutdown", False):
+        raise ValueError("Boot timing profiles differ for shutdown")
     for key in ("units", "clock", "cpus", "encrypted", "journal", "nvme4k"):
         if before[key] != after[key]:
             raise ValueError(f"Boot timing profiles differ for {key}")
@@ -666,6 +711,25 @@ def compare_boot_times(before, after, limit=None):
             failed.append(label)
     if failed:
         raise RuntimeError(f"Boot regression above {limit}% for " + ", ".join(failed))
+
+
+def shutdown_desktop(vm, directory):
+    """Power down through the guest after timing, keeping repeat boots clean."""
+    power = runpy.run_path(str(Path(__file__).with_name("test-power.py")))
+    with power["observe"](directory) as control:
+        ui = power["Desktop"](vm, None)
+        time.sleep(.7)
+        vm.keys("esc")
+        ui.click(30, 17)
+        ui.click(100, 366)
+        vm.expect("[LUMEN] confirm shutdown", 10)
+        control.arm()
+        vm.keys("tab", "ret")
+        vm.expect("[LUMEN] dispatch shutdown", 10)
+        vm.expect("[POWER] all children reaped", 20)
+        vm.expect("[POWER] synced; requesting shutdown attempt=1", 20)
+        vm.expect("[AEGIS] System halted.", 10)
+        control.expect("shutdown")
 
 
 def settings_session(vm, args, first):
@@ -1006,8 +1070,10 @@ def run(args, directory):
             for i in range(160):
                 f.write(bytes([i + 1]) * (1 << 20))
         untouched[other] = digest(other)
-    (directory / "code.fd").write_bytes(args.code.read_bytes())
-    (directory / "vars.fd").write_bytes(args.vars.read_bytes())
+    firmware = "bios" if getattr(args, "bios", False) else "uefi"
+    if firmware == "uefi" or getattr(args, "live_uefi", False):
+        (directory / "code.fd").write_bytes(args.code.read_bytes())
+        (directory / "vars.fd").write_bytes(args.vars.read_bytes())
     target = "nvme0" if args.nvme4k else "vblk0"
     with boot(directory, args, True) as vm:
         try:
@@ -1039,8 +1105,9 @@ def run(args, directory):
             offline_recovery(directory, args)
             journal_fixture(directory, args, False)
     timings = []
+    clean = getattr(args, "clean_shutdown", False)
     for attempt in range(1,args.signin_boots+1):
-        with boot(directory, args, False, network_profile=args.network_profile) as vm:
+        with boot(directory, args, False, network_profile=args.network_profile, power=clean) as vm:
             try:
                 if args.boot_timings:
                     result = timed_sign_in(vm, args, target, "testpass")
@@ -1067,6 +1134,10 @@ def run(args, directory):
                         time.sleep(4 if args.encrypted else .7)
                     interrupt(vm, "replay sync", "sync && sleep 30",
                               settle=5 if args.encrypted else .65, console=not args.desktop)
+                if clean:
+                    if b"was not cleanly unmounted" in vm.log.read_bytes():
+                        raise RuntimeError("Unclean filesystem in clean boot series")
+                    shutdown_desktop(vm, directory)
                 print(f"sign-in: disk-only boot {attempt}/{args.signin_boots} PASS")
             finally:
                 if args.captures:
@@ -1079,14 +1150,17 @@ def run(args, directory):
             assert file_bytes(saved, "etc/resolv.conf") == b"nameserver 10.0.2.3\n"
             print("network: stopped-disk profile and DNS bytes PASS")
     if args.boot_timings:
-        report = dict(units="ms", clock="host monotonic", cpus=args.cpus,
+        qemu_version = subprocess.check_output(["qemu-system-x86_64", "--version"],
+                                               text=True).splitlines()[0]
+        report = dict(units="ms", clock="host monotonic", cpus=args.cpus, firmware=firmware,
+                      accel=getattr(args, "accel", "tcg"), qemu=qemu_version, sha256=digest(args.iso).hex(),
                       encrypted=args.encrypted, journal=args.journal, nvme4k=args.nvme4k,
-                      boots=timings)
+                      clean_shutdown=clean, boots=timings)
         args.boot_timings.write_text(json.dumps(report, indent=2) + "\n")
         if args.boot_baseline:
             compare_boot_times(json.loads(args.boot_baseline.read_text()), report,
                                args.boot_regression_pct)
-    print("installer: PASS (installation, disk-only UEFI boot and new account sign-in)")
+    print(f"installer: PASS (installation, disk-only {firmware.upper()} boot and new account sign-in)")
     if args.replay == "boot":
         journal_fixture(directory, args, False)
     if args.lifecycle:
@@ -1111,9 +1185,13 @@ if __name__ == "__main__":
     parser.add_argument("iso", type=Path)
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--live-uefi", action="store_true",
-                        help="boot the live ISO under OVMF UEFI (default BIOS), then the disk under UEFI")
+                        help="boot the live ISO under OVMF UEFI (default BIOS), independently of --bios")
+    parser.add_argument("--bios", action="store_true",
+                        help="boot the installed 512-byte-sector disk with the default PC BIOS")
     parser.add_argument("--cpus", type=int, choices=(1, 2), default=2,
                         help="virtual CPUs for both live and installed boots (default 2)")
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg",
+                        help="both live and installed guests use TCG/max or KVM/host")
     parser.add_argument("--audio", action="store_true",
                         help="capture installer sound through QEMU HDA and verify PCM output")
     parser.add_argument("--startup-chime", action="store_true",
@@ -1133,9 +1211,13 @@ if __name__ == "__main__":
                         help="stage a pending journal for boot replay or server-only offline recovery")
     parser.add_argument("--signin-boots", type=int, default=1, metavar="N",
                         help="require N consecutive disk-only sign-ins on the same installation")
+    parser.add_argument("--clean-shutdown", action="store_true",
+                        help="shut down in the desktop after each timed sign-in and verify guest S5")
+    parser.add_argument("--require-panels", action="store_true",
+                        help="also time the first presentation of both panels (new desktop builds)")
     parser.add_argument("--boot-timings", type=Path, metavar="FILE",
                         help="write installed --desktop boot times as JSON, in host milliseconds "
-                             "from QEMU launch, for each --signin-boots trial (requires UEFI serial output)")
+                             "from QEMU launch, for each --signin-boots trial")
     parser.add_argument("--boot-baseline", type=Path, metavar="FILE",
                         help="compare --boot-timings against an earlier JSON report on the same host "
                              "and profile, using median launch-to-greeter and login-to-desktop times")
@@ -1165,6 +1247,11 @@ if __name__ == "__main__":
                      "Use --journal --replay offline on server or --desktop --journal --replay boot on desktop.")
     if options.boot_timings and (not options.desktop or options.lifecycle):
         parser.error("--boot-timings requires --desktop without --lifecycle")
+    if options.require_panels and not options.boot_timings:
+        parser.error("--require-panels needs --boot-timings")
+    if options.clean_shutdown and (not options.boot_timings or options.network_profile or
+                                   options.jobs or options.replay or options.catalog_desktop):
+        parser.error("--clean-shutdown requires a standalone --boot-timings run")
     if options.boot_baseline and (not options.boot_timings or not options.boot_baseline.is_file()
                                   or options.boot_baseline.resolve() == options.boot_timings.resolve()):
         parser.error("--boot-baseline requires an existing report and a distinct --boot-timings file")
@@ -1197,7 +1284,10 @@ if __name__ == "__main__":
         parser.error("--documents needs --desktop --lifecycle and plaintext offline inspection")
     if options.session and not options.desktop:
         parser.error("--session requires --desktop")
-    if not all(p.is_file() for p in (options.iso, options.code, options.vars)):
+    if options.bios and options.nvme4k:
+        parser.error("native 4 KiB disks require UEFI")
+    if not options.iso.is_file() or ((not options.bios or options.live_uefi) and
+                                     not all(p.is_file() for p in (options.code, options.vars))):
         parser.error("expected a live ISO and regular UEFI --code and --vars files")
     if options.expect_kernel_change and not options.catalog_desktop:
         parser.error("--expect-kernel-change requires --catalog-desktop")

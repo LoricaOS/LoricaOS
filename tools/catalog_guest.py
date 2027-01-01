@@ -4,6 +4,7 @@ import subprocess
 import time
 
 from desktop_packages import inventory
+from packed_disk import extract_live
 
 
 def file_bytes(image, path):
@@ -26,9 +27,7 @@ def database(image):
 
 def compare_desktop(directory, iso, installed):
     reference = directory / "desktop.img"
-    subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso,
-                    "-extract", "/boot/rootfs.img", reference], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    extract_live(iso, reference)
     expected = database(reference)
     actual = database(installed)
     assert actual.keys() == set(inventory()) | {"desktop", "loricaos-release"}, actual.keys()

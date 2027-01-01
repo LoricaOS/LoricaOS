@@ -15,9 +15,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import zlib
 
 from catalog_guest import file_bytes
+from install_media import install_snapshot, read_modules
 from desktop_packages import (FONTS, TOOLS, check_font_paths, fields, fingerprint, inventory,
                               read_package, rehearsal, release_manifest, sdk_identity, validate)
 
@@ -35,37 +35,6 @@ def checksum(path, sums):
         raise ValueError(f"{path.name}: missing, duplicate or wrong checksum ({digest})")
     print(f"{path.name}: {path.stat().st_size} bytes, {digest}")
     return {"file": path.name, "size": path.stat().st_size, "sha256": digest}
-
-
-def install_snapshot(module, live_blocks=None):
-    """Validate the same bounded, sector-padded stream as libinstall."""
-    esp = 8 << 20
-    header = module[:512]
-    data = module[512:]
-    if len(header) != 512 or header[:8] != b"LORINST3" or any(header[84:]):
-        raise ValueError("missing installation template")
-    blocks, = struct.unpack_from("<I", header, 8)
-    expected_live, = struct.unpack_from("<I", header, 48)
-    if live_blocks is not None and expected_live != live_blocks:
-        raise ValueError("live and installation root sizes differ")
-    size = esp + blocks * 4096
-    if not 0 < blocks <= expected_live <= 32768 or not data or len(data) % 512 or len(data) > size:
-        raise ValueError("invalid installation template size")
-    stream = zlib.decompressobj()
-    try:
-        expanded = stream.decompress(data, size + 1)
-    except zlib.error as exc:
-        raise ValueError("invalid compressed installation template") from exc
-    if (len(expanded) != size or not stream.eof or
-            len(stream.unused_data) >= 512 or any(stream.unused_data)):
-        raise ValueError("invalid installation stream length or padding")
-    digest = hashlib.sha256(header[:52])
-    digest.update(expanded)
-    if digest.digest() != header[52:84]:
-        raise ValueError("installation template checksum mismatch")
-    if struct.unpack_from("<I", expanded, esp + 1028)[0] != blocks:
-        raise ValueError("factory filesystem size differs from descriptor")
-    return expanded[:esp], expanded[esp:]
 
 
 def trust_anchor():
@@ -175,10 +144,8 @@ def check_iso(iso, desktop, version, kernel, pins):
         hashes = [row.split()[2:] for row in lock if row.split()[:2] == [kernel, "aegis.elf"]]
         if hashes != [[sha(elf)]]:
             issues.append(f"kernel {sha(elf)} does not match the unique aegis.elf {kernel} pin")
-        with (work / "live").open("rb") as live:
-            live.seek(1028)
-            live_blocks = int.from_bytes(live.read(4), "little")
-        esp, template = install_snapshot((work / "module").read_bytes(), live_blocks)
+        root, esp, template = read_modules(work / "live", work / "module")
+        (work / "expanded-live").write_bytes(root)
         if struct.unpack_from("<H", template, 1024 + 206)[0] != 127:
             issues.append("factory image lacks the 2 TiB ext2 descriptor reserve")
         (work / "esp").write_bytes(esp)
@@ -187,7 +154,7 @@ def check_iso(iso, desktop, version, kernel, pins):
             data = subprocess.check_output(["mtype", "-i", work / "esp", "::boot/" + slot])
             if len(elf) > 3 << 20 or data != elf.ljust(3 << 20, b"\0"):
                 issues.append(f"ESP {slot} differs from boot kernel")
-        live, db = check_root(work / "live", desktop, version, kernel, elf, pins)
+        live, db = check_root(work / "expanded-live", desktop, version, kernel, elf, pins)
         installed, records = check_root(work / "template", desktop, version, kernel, elf, pins)
         for msg in dict.fromkeys(live + installed):
             where = "live + template" if msg in live and msg in installed else (
@@ -313,10 +280,13 @@ def base_inputs():
     if filename != f"coreutils-{version}.hpkg":
         raise ValueError("coreutils version and checksum file disagree")
     limine, bundle = (TOOLS / "limine/VERSION").read_text().splitlines()[0].split()
-    if not all(re.fullmatch("[a-f0-9]{64}", digest) for digest in (core, bundle)):
+    version_x86, source = (TOOLS / "limine-x86/VERSION").read_text().split()
+    if version_x86 != limine:
+        raise ValueError("Limine source and binary releases differ")
+    if not all(re.fullmatch("[a-f0-9]{64}", digest) for digest in (core, bundle, source)):
         raise ValueError("invalid coreutils or Limine checksum")
     return {"coreutils": {"version": version, "sha256": core},
-            "limine": {"version": limine, "sha256": bundle}}
+            "limine": {"version": limine, "sha256": bundle, "source_sha256": source}}
 
 
 def main():

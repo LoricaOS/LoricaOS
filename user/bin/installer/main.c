@@ -173,7 +173,7 @@ int main(int argc, char **argv)
     }
     puts("\n  LoricaOS  /  Installation\n"
          "  ------------------------------------------------------------\n"
-         "  Requires UEFI. Only the disk you confirm will be erased.\n"
+         "  Only the disk you confirm will be erased.\n"
          "  Press Esc to cancel before installation starts.\n"
          "\n  1 / 4    Choose a disk");
     install_target_t target;
@@ -186,13 +186,14 @@ int main(int argc, char **argv)
     printf("\n  3 / 4    Review and confirm\n"
            "  ------------------------------------------------------------\n"
            "  Erase disk      %s  (%s)%s\n"
-           "  Boot            UEFI required, GPT with 8 MiB EFI partition\n"
+           "  Boot            %s, GPT with 8 MiB EFI partition\n"
            "  Filesystem      %s up to 2 TiB; excess space is unused\n"
            "  Account         %s\n"
            "  Administrator   %s\n"
            "  Encryption      %s\n\n"
            "  ALL DATA ON %s WILL BE LOST. This cannot be undone.\n",
            target.disk.name, size, target.existing ? "  Existing LoricaOS" : "",
+           target.bios ? "UEFI or BIOS" : "UEFI required",
            a.journaled ? "ext3 (journaled)" : "ext2",
            a.username, a.admin[0] ? "Separate password" : "Account password",
            a.encrypted ? "On - keep the original account password for boot" : "Off",
@@ -214,8 +215,8 @@ int main(int argc, char **argv)
     }
     install_size(size, sizeof(size), progress.filesystem_bytes);
     printf("\n  Installation complete on %s. System filesystem: %s.\n"
-           "  Remove the live media, then boot this disk in UEFI mode.\n",
-           target.disk.name, size);
+           "  Remove the live media, then boot this disk %s.\n",
+           target.disk.name, size, progress.bios_installed ? "with UEFI or BIOS" : "in UEFI mode");
     if (encrypted) puts("  Unlock the disk with your original account password.");
     printf("  Sign in as %s.\n", login);
     return 0;

@@ -37,7 +37,8 @@ class Release(unittest.TestCase):
             return result.stdout
 
         (work / "tools").mkdir()
-        for name in ("check-release.py", "desktop_packages.py", "catalog_guest.py"):
+        for name in ("check-release.py", "desktop_packages.py", "catalog_guest.py",
+                     "install_media.py", "packed_disk.py"):
             shutil.copyfile(TOOLS / name, work / "tools" / name)
         write("VERSION", "2\n")
         write("KERNEL_VERSION", "1\n")
@@ -47,6 +48,7 @@ class Release(unittest.TestCase):
         write("COREUTILS_VERSION", "1\n")
         write("tools/coreutils.sha256", f"{sha(b'base')}  coreutils-1.hpkg\n")
         write("tools/limine/VERSION", f"v1 {sha(b'limine')}\n")
+        write("tools/limine-x86/VERSION", f"v1 {sha(b'source')}\n")
         elf = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e" + bytes(45)
         write("tools/kernel.sha256", f"1 aegis.elf {sha(elf)}\n")
         write("iso/boot/aegis.elf", elf)
@@ -163,6 +165,7 @@ class Release(unittest.TestCase):
         self.assertEqual(report["glyph"]["lumen_proto_sha256"], sha(wire))
         self.assertEqual(report["glyph"]["lumen_protocol"], 2)
         self.assertEqual(report["build_pins"]["coreutils"]["sha256"], sha(b"base"))
+        self.assertEqual(report["build_pins"]["limine"]["source_sha256"], sha(b"source"))
         for name, dest in (("lumen", "lumen.hpkg"), ("desktop", "desktop_2_x86_64.hpkg")):
             shutil.copyfile(work / f"pool/{name[0]}/{name}/{name}_2_x86_64.hpkg", work / dest)
         local = [*cmd[:6], "--sums", "sums", "--rehearsal-packages", ".", "--sdk", "sdk.tar.gz"]

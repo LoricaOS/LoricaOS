@@ -139,14 +139,18 @@ static int project(void *opaque, uint32_t type, const void *weights,
     for (size_t first = 0; first < rows;) {
         CHECK(cursor < uploads);
         struct resident *tile = &cache[cursor++];
-        CHECK(tile->k == k && tile->n <= rows - first);
+        CHECK(tile->k == k && k <= FF && tile->n <= rows - first);
         for (size_t j = 0; j < tile->n; j++) {
-            float row[FF];
-            if (tile->format != 1)
-                CHECK(!lc_dequantize(type, (const uint8_t *)tile->data + j*stride, row, k));
             float sum = 0;
-            for (size_t i = 0; i < k; i++)
-                sum += x[i] * (tile->format == 1 ? ((float *)tile->data)[i*tile->n+j] : row[i]);
+            if (tile->format == 1) {
+                const float *column = (const float *)tile->data + j;
+                for (size_t i = 0; i < k; i++)
+                    sum += x[i] * column[i*tile->n];
+            } else {
+                float row[FF];
+                CHECK(!lc_dequantize(type, (const uint8_t *)tile->data + j*stride, row, k));
+                for (size_t i = 0; i < k; i++) sum += x[i] * row[i];
+            }
             out[first+j] = sum;
         }
         first += tile->n;

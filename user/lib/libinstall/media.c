@@ -19,24 +19,53 @@ typedef struct {
     uint32_t live_blocks;
     unsigned char digest[32], reserved[428];
 } media_header_t;
-_Static_assert(sizeof(media_header_t) == SECTOR, "LORINST3 descriptor must fit one sector");
+_Static_assert(sizeof(media_header_t) == SECTOR, "media descriptor must fit one sector");
 
 static int read_header(uint64_t sectors, media_header_t *h)
 {
     if (sectors < 2 || li_blkdev_io("ramdisk1", 0, 1, h, 0) ||
-        memcmp(h->magic, "LORINST3", 8) || !h->blocks ||
+        (memcmp(h->magic, "LORINST3", 8) && memcmp(h->magic, "LORINST4", 8)) || !h->blocks ||
         h->blocks > h->live_blocks || h->live_blocks > 32768 ||
         sectors - 1 > (ESP_SIZE_BYTES + h->blocks * BLOCK) / SECTOR)
+        return -1;
+    if (h->magic[7] == '4' && sectors - 1 != (ESP_SIZE_BYTES + h->blocks * BLOCK) / SECTOR)
         return -1;
     for (size_t i = 0; i < sizeof(h->reserved); ++i)
         if (h->reserved[i]) return -1;
     return 0;
 }
 
-uint64_t install_media_live_sectors(uint64_t sectors)
+/* New unsigned x86 templates carry the BIOS loader in the FAT16 reserved
+ * area. Accept only the fixed build layout. Neither offsets nor transfer
+ * sizes are chosen by the media. Return -1 for inconsistent metadata. */
+static int bios_layout(const unsigned char *esp)
+{
+    unsigned reserved = esp[14] | ((unsigned)esp[15] << 8);
+    const unsigned char *tag = esp + SECTOR + MBR_CODE_BYTES;
+    int marker = !memcmp(tag, "LORBIOS1", 8);
+    if (!marker && reserved < 2 + BIOS_STAGE_SECTORS) return 0;
+    uint32_t lba, count;
+    memcpy(&lba, tag + 8, sizeof(lba));
+    memcpy(&count, tag + 12, sizeof(count));
+    if (reserved != 2 + BIOS_STAGE_SECTORS || !marker ||
+        lba != BIOS_LBA || count != BIOS_STAGE_SECTORS ||
+        esp[11] != 0 || esp[12] != 2) return -1;
+    return 1;
+}
+
+uint64_t install_media_live_sectors(uint64_t sectors, int *bios)
 {
     media_header_t h;
-    return read_header(sectors, &h) ? 0 : h.live_blocks * (BLOCK / SECTOR);
+    *bios = 0;
+    if (read_header(sectors, &h)) return 0;
+    if (h.magic[7] == '4') {
+        /* Preview only. Commit repeats this against the full verified ESP. */
+        unsigned char esp[2 * SECTOR];
+        if (li_blkdev_io("ramdisk1", 1, 2, esp, 0)) return 0;
+        *bios = bios_layout(esp);
+        if (*bios < 0) return 0;
+    }
+    return h.live_blocks * (BLOCK / SECTOR);
 }
 
 /* Inflate directly into the bounded staging copy, not a second full buffer.
@@ -153,7 +182,14 @@ int install_load_media(install_media_t *m, const install_account_t *a, install_p
     size_t size = ESP_SIZE_BYTES + m->root_sectors * SECTOR;
     m->bytes = malloc(size);
     if (!m->bytes) return install_error(p, "Not enough memory to stage the system image.");
-    if (unpack(sectors, m->bytes, size))
+    if (h.magic[7] == '4') {
+        /* The indexed disk already expands blocks from its private snapshot. */
+        for (size_t off = 0; off < size; off += TRANSFER) {
+            size_t n = size - off < TRANSFER ? size - off : TRANSFER;
+            if (li_blkdev_io("ramdisk1", 1 + off / SECTOR, n / SECTOR, m->bytes + off, 0))
+                return install_error(p, "Could not read the installation media.");
+        }
+    } else if (unpack(sectors, m->bytes, size))
         return install_error(p, "Could not unpack the installation media.");
 
     /* Check the exact expanded snapshot before personalization or disk I/O. */
@@ -165,5 +201,9 @@ int install_load_media(install_media_t *m, const install_account_t *a, install_p
     br_sha256_out(&ctx, digest);
     if (memcmp(digest, h.digest, sizeof(digest)))
         return install_error(p, "Media verification failed. Recreate the live ISO.");
+    int bios = h.magic[7] == '4' ? bios_layout(m->bytes) : 0;
+    if (bios < 0)
+        return install_error(p, "Invalid BIOS boot files. Recreate the live ISO.");
+    m->bios = bios ? m->bytes + SECTOR : NULL;
     return personalize(m->bytes + ESP_SIZE_BYTES, &h, a, p);
 }

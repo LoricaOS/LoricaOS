@@ -14,12 +14,12 @@ import subprocess
 import tempfile
 
 from catalog_guest import file_bytes
+from install_media import read_modules
 
 
 TOOLS = Path(__file__).resolve().parent
 OUT = TOOLS.parent / "build/session-probes/work"
 expand = runpy.run_path(str(TOOLS / "build-install-media.py"))["expand"]
-snapshot = runpy.run_path(str(TOOLS / "check-release.py"))["install_snapshot"]
 
 
 def run(*command, **kwargs):
@@ -140,9 +140,10 @@ def main():
             command.extend(["-extract", "/boot/" + name, dest])
         run(*command, cwd=tmp)
         # Use only the raw ESP, not the installation template, on the probes.
-        esp, _ = snapshot((Path(tmp) / "module").read_bytes())
+        root, esp, _ = read_modules(Path(tmp) / "base.img", Path(tmp) / "module")
+        (OUT / "base.img").write_bytes(root)
         (OUT / "esp.img").write_bytes(esp)
-        for dest in ("base.img", "aegis.elf", "iwlwifi.ucode"):
+        for dest in ("aegis.elf", "iwlwifi.ucode"):
             (OUT / dest).write_bytes((Path(tmp) / dest).read_bytes())
     if (file_bytes(OUT / "base.img", "etc/aegis/autologin") != b"live\n"
             or file_bytes(OUT / "base.img", "etc/aegis/update/aegis.elf") != (OUT / "aegis.elf").read_bytes()):

@@ -46,11 +46,12 @@ int install_targets(install_target_t out[INSTALL_MAX_DEVICES], const char **erro
         return -1;
     }
     uint64_t sectors = 0, media = 0;
+    int bios = 0;
     for (int i = 0; i < n; ++i) {
         if (!strcmp(list[i].name, "ramdisk0") && list[i].block_size == SECTOR)
             sectors = list[i].block_count;
         if (!strcmp(list[i].name, "ramdisk1") && list[i].block_size == SECTOR)
-            media = install_media_live_sectors(list[i].block_count);
+            media = install_media_live_sectors(list[i].block_count, &bios);
     }
     if (!sectors || media != sectors) {
         *error = "Boot the current LoricaOS installation ISO.";
@@ -62,6 +63,7 @@ int install_targets(install_target_t out[INSTALL_MAX_DEVICES], const char **erro
             if (strcmp(list[i].name, boot_disks[k])) continue;
             install_target_t *t = &out[count++];
             *t = (install_target_t){ .disk = list[i], .existing = install_has_root(list, n, list[i].name) };
+            t->bios = bios && list[i].block_size == SECTOR;
             if (earlier_root)
                 t->unavailable = "Disconnect the other LoricaOS disk first";
             else if (!t->existing && n == INSTALL_MAX_DEVICES)
@@ -111,6 +113,7 @@ int install_run_all(const install_target_t *t, const char *typed, install_accoun
     install_progress_t silent = {0};
     if (!p) p = &silent;
     p->writes_started = 0;
+    p->bios_installed = 0;
     p->filesystem_bytes = 0;
     p->verified_bytes = p->image_bytes = 0;
     int rc = -1, locked = 0;
@@ -142,7 +145,8 @@ int install_run_all(const install_target_t *t, const char *typed, install_accoun
         const install_target_t *v = &disks[i];
         if (!strcmp(d->name, v->disk.name) && !v->unavailable &&
             v->disk.block_count == d->block_count && v->disk.block_size == d->block_size &&
-            v->existing == t->existing && v->signature == t->signature) ++found;
+            v->existing == t->existing && v->signature == t->signature &&
+            v->bios == t->bios && v->bios == (media.bios && d->block_size == SECTOR)) ++found;
     }
     uint64_t available = install_root_sectors(d->block_count, d->block_size);
     media.journaled=a->journaled;

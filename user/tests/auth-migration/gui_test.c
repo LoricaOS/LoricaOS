@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
+#include <fcntl.h>
 #include <lumen_client.h>
 #include "libinstall.h"
 #include "admin_targets.h"
@@ -26,6 +27,8 @@ void installer_music_start(void) { ++starts; music = 1; }
 void installer_music_stop(void) { ++stops; music = -1; }
 void installer_music_toggle(void) { music = !music; }
 int installer_music_state(void) { return music; }
+int installer_music_channel(int channel) { (void)channel; return 0; }
+int installer_music_test(void) { return 0; }
 void lumen_window_destroy(lumen_window_t *win) { assert(win && stops); ++destroyed; }
 static int test_close(int fd) { assert(fd == 42); ++closed; return 0; }
 
@@ -34,6 +37,27 @@ static int test_close(int fd) { assert(fd == 42); ++closed; return 0; }
 #include "../../bin/gui-installer/main.c"
 #undef main
 #undef close
+
+/* Render the real hardware panel without probing host devices or /proc. */
+static int inventories;
+int install_list_blkdevs(install_blkdev_t *dev, int max)
+{
+    assert(max >= 2);
+    ++inventories;
+    dev[0] = (install_blkdev_t){ .name = "vblk0" };
+    dev[1] = (install_blkdev_t){ .name = "vblk0p1" };
+    return 2;
+}
+static long no_hardware(long number, ...) { (void)number; return -1; }
+static FILE *no_property(const char *path, const char *mode)
+{ assert(!strncmp(path, "/proc/", 6) && !strcmp(mode, "r")); return NULL; }
+#define syscall no_hardware
+#define fopen no_property
+#define open(...) (-1)
+#include "../../bin/gui-installer/hardware.c"
+#undef open
+#undef fopen
+#undef syscall
 
 int lumen_connect_retry(void) { assert(entered && queried && ready == 1); ++connected; return 42; }
 lumen_window_t *lumen_window_create_ex(int fd, const char *title, int w, int h, unsigned flags)
@@ -107,10 +131,19 @@ int main(void)
     assert(wizard_main(1, av) == 0 && entered == 3 && queried == 2 && connected == 1);
     assert(starts == 1 && stops == 1 && destroyed == 1 && closed == 1);
 
-    /* Reuse the fake framebuffer for navigation without a second launch. */
+    /* The fake window survives exit, but the wizard freed its scene. */
+    scene_init(&ui.screen);
     ui.page = DISK;
     back();
     assert(ui.page == WELCOME);
+    music = 1;
+    key('h');
+    assert(ui.hardware && ui.form.focus == HW_CLOSE && !music && inventories == 1);
+    render();
+    key('f');
+    assert(inventories == 2 && !commits);
+    key(27);
+    assert(!ui.hardware && ui.page == WELCOME && music && ui.form.focus == NEXT);
     key('\r');
     assert(ui.page == DISK && ui.dirty && entered == 3);
     render();
@@ -159,5 +192,6 @@ int main(void)
     activate(NEXT);
     assert(ui.page == DISK && !ui.erase[0] && !ui.account.password[0] && !ui.account.journaled);
 
+    scene_free();
     puts("GUI: authorization, selection, confirmation and failure reset passed");
 }

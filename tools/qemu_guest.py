@@ -71,9 +71,12 @@ class Guest:
 
 
 @contextlib.contextmanager
-def qemu(directory, name, options, *, stderr=None, power=False, ram_mib=1536, cpus=2):
+def qemu(directory, name, options, *, stderr=None, power=False, ram_mib=1536, cpus=2,
+         accel=None):
     """Run in a fresh per-test directory. The caller supplies all boot media."""
-    command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max",
+    acceleration = ["-accel", accel] if accel else []
+    command = ["qemu-system-x86_64", "-machine", "q35", *acceleration,
+               "-cpu", "host" if accel == "kvm" else "max",
                "-m", f"{ram_mib}M", "-smp", str(cpus), "-vga", "std", "-nic", "none",
                "-object", "rng-random,id=rng0,filename=/dev/urandom",
                "-device", "virtio-rng-pci,rng=rng0", *options]

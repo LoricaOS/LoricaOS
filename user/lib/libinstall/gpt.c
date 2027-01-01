@@ -96,19 +96,27 @@ static int write_block(const char *devname, unsigned long long lba,
            memcmp(check, s_blkbuf, block_size) ? -1 : 0;
 }
 
-/* ── Public: install_write_gpt ──────────────────────────────────────── */
+/* Publish the code only once every payload has passed readback. Preserve
+ * the protective partition entry and signature generated for THIS disk. */
+int install_bios_mbr(const char *name, uint64_t blocks, const unsigned char *bios)
+{
+    unsigned char sector[SECTOR];
+    write_protective_mbr(sector, blocks);
+    memcpy(sector, bios, MBR_CODE_BYTES);
+    return write_block(name, 0, sector, SECTOR, SECTOR);
+}
 
 int install_write_gpt(const char *devname, uint64_t disk_blocks,
-                      uint32_t block_size, install_progress_t *p)
+                      uint32_t block_size, int bios, install_progress_t *p)
 {
     static unsigned char sector[512];
     static unsigned char entries[GPT_ENTRIES_BYTES];
-    unsigned char ids[3][16];
-    if (!install_root_sectors(disk_blocks, block_size))
+    unsigned char ids[4][16];
+    if (!install_root_sectors(disk_blocks, block_size) || (bios && block_size != SECTOR))
         return install_error(p, "Invalid disk size or sector format.");
     if (getrandom(ids, sizeof(ids), 0) != sizeof(ids))
         return install_error(p, "Could not generate disk identifiers.");
-    for (int i = 0; i < 3; ++i) make_guid(ids[i]);
+    for (int i = 0; i < 4; ++i) make_guid(ids[i]);
 
     /* All LBA values in native block_size units */
     unsigned long long esp_start    = ESP_ALIGN_BYTES / block_size;
@@ -152,6 +160,19 @@ int install_write_gpt(const char *devname, uint64_t disk_blocks,
         memcpy(&entries[128+40], &e, 8);
     }
 
+    if (bios) {
+        /* Standard BIOS Boot GUID 21686148-6449-6E6F-744E-656564454649.
+         * Use only the gap between the GPT and the fixed 1 MiB ESP start.
+         * The existing ESP and root retain their entries and exact sizes. */
+        _Static_assert(BIOS_LBA >= 2 + GPT_ENTRIES_BYTES / SECTOR, "BIOS overlaps GPT");
+        _Static_assert(BIOS_LBA + BIOS_STAGE_SECTORS <= ESP_ALIGN_BYTES / SECTOR,
+                       "BIOS overlaps ESP");
+        uint64_t s = BIOS_LBA, e = esp_start - 1;
+        memcpy(entries + 256, "Hah!IdontNeedEFI", 16);
+        memcpy(entries + 256 + 16, ids[3], 16);
+        memcpy(entries + 256 + 32, &s, 8);
+        memcpy(entries + 256 + 40, &e, 8);
+    }
     unsigned int entry_crc = crc32_calc(entries, 128 * 128);
 
     /* ── Primary GPT header (LBA 1) ─────────────────────────────────── */

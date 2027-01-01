@@ -16,6 +16,7 @@ from unittest import TestCase
 
 from catalog_guest import compare_desktop, database, file_bytes
 from desktop_packages import fields
+from install_media import read_modules
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -55,10 +56,11 @@ def extract(iso, profile, recovery, directory):
     kernel = directory / "aegis.elf"
     module = directory / "module"
     subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso.resolve(),
-                    "-extract", "/boot/aegis.elf", kernel, "-extract", "/boot/esp.img", module],
+                    "-extract", "/boot/aegis.elf", kernel, "-extract", "/boot/esp.img", module,
+                    "-extract", "/boot/rootfs.img", directory / "live"],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     esp, root = directory / "esp", directory / "root"
-    boot, template = release["install_snapshot"](module.read_bytes())
+    _, boot, template = read_modules(directory / "live", module)
     esp.write_bytes(boot)
     root.write_bytes(template)
     assets["inspect"](esp, profile, kernel, recovery)
