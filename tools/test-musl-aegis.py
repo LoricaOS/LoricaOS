@@ -170,8 +170,10 @@ static sigset_t test_all_signals;
         (root / "posix_spawn.c").write_bytes(patched["src/process/posix_spawn.c"])
         executable = root / "test"
         cmd = shlex.split(os.environ.get("CC", "cc"))
+        # Model musl's C99 source with GNU host extensions. GCC 15 defaults
+        # to C23, where int (*)() no longer means unspecified parameters.
         # Upstream deliberately uses i-32<3U to test musl's internal signals.
-        cmd += ["-O2", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
+        cmd += ["-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
                 "-I" + str(root),
                 str(TOOLS / "musl-spawn-test.c"), "-o", str(executable)]
         subprocess.run(cmd, check=True)

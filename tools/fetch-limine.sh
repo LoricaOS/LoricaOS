@@ -17,6 +17,7 @@ ARCHIVE="vendor/limine-$VER.tar.xz"
 FILES="BOOTX64.EFI BOOTIA32.EFI BOOTAA64.EFI limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin limine-bios-hdd.h limine.c LICENSE"
 
 if [ ! -f "$ARCHIVE" ]; then
+    mkdir -p vendor
     echo "[fetch-limine] downloading Limine $VER"
     echo "[fetch-limine]   $URL"
     curl -fsSL "$URL" -o "$ARCHIVE.tmp" || { rm -f "$ARCHIVE.tmp"; exit 1; }

@@ -23,9 +23,11 @@ The Pi 5 job checks compilation only.
 ## Local x86 run
 
 Start in a clean checkout with the [build prerequisites](../../README.md#build).
-Use Ubuntu 24.04 x86-64, the distribution GCC 13 and binutils, GCC 14 for
+Use Ubuntu 24.04 x86-64, `gcc-13=13.3.0-6ubuntu2~24.04.2`, binutils, GCC 14 for
 Aegis, the AArch64 GNU cross toolchain, Python with kconfiglib 14.1.0, QEMU
-and Rust 1.93.1 with the musl target. Use the same `SOURCE_DATE_EPOCH` for
+and Rust 1.93.1 with the musl target. The x86 ELF files include the full
+Ubuntu GCC revision in `.comment`, which is covered by the payload lock.
+Use the same `SOURCE_DATE_EPOCH` for
 comparisons. It defaults to the OS commit timestamp.
 
 ```bash
@@ -39,6 +41,7 @@ export CXX_TOOLCHAIN_PREFIX="$work/cxx" CXX_TOOLCHAIN_CACHE="$work/xtc"
 make -j"$(nproc)" build-musl build/ffmpeg-install/lib/libavformat.a
 OUT="$PREVIEW_PACKAGES" bash tools/build-desktop-packages.sh x86_64 image
 make test desktop-test
+python3 -B tools/test-musl-aegis.py references/musl-1.2.5.tar.gz
 bash tools/test-determinism.sh
 ```
 

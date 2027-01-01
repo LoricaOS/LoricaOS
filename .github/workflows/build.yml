@@ -148,9 +148,13 @@ jobs:
           fi
       - name: Install toolchain
         run: |
+          # The compiler's full Ubuntu revision is part of the pinned ELF
+          # payloads. The runner's preinstalled GCC can lag noble-updates.
+          gcc_revision=13.3.0-6ubuntu2~24.04.2
           sudo apt-get update
-          sudo apt-get install -y build-essential musl musl-tools nasm \
+          sudo apt-get install -y build-essential "gcc-13=$gcc_revision" musl musl-tools nasm \
             xorriso e2fsprogs dosfstools gdisk mtools git curl wget pkg-config qemu-system-x86 liblz4-1 python3-pil
+          gcc --version | grep -F "Ubuntu $gcc_revision)"
           rustup toolchain install 1.93.1 --profile minimal --target x86_64-unknown-linux-musl
           echo 'RUSTUP_TOOLCHAIN=1.93.1' >> "$GITHUB_ENV"
       - name: Release consistency checks (disposable media and catalog)
@@ -166,7 +170,9 @@ jobs:
           tar -xOzf "$RUNNER_TEMP/packages/$sdk.tar.gz" "$sdk/include/lumen_proto.h" | cmp - user/lib/glyph/lumen_proto.h
           echo "PREVIEW_PACKAGES=$RUNNER_TEMP/packages" >> "$GITHUB_ENV"
       - name: Build + boot-test desktop, server, and capability ISOs
-        run: make test desktop-test
+        run: |
+          make test desktop-test
+          python3 -B tools/test-musl-aegis.py references/musl-1.2.5.tar.gz
       - name: Check reproducible media and stage the tested images
         run: |
           bash tools/test-determinism.sh
