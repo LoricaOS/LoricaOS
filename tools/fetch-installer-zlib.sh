@@ -9,7 +9,9 @@ mkdir -p build references
 tmp=$(mktemp -d build/installer-zlib.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 if [ ! -f "$archive" ]; then
-    curl -fsSL --retry 2 "https://zlib.net/zlib-$version.tar.gz" -o "$tmp/download"
+    # Fetch the maintainer's release tarball, not a generated source snapshot.
+    url="https://github.com/madler/zlib/releases/download/v$version/zlib-$version.tar.gz"
+    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url" -o "$tmp/download"
     echo "$digest  $tmp/download" | sha256sum -c -
     mv "$tmp/download" "$archive"
 else

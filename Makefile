@@ -398,7 +398,10 @@ define LIMINE_ISO_RULE
 	# Optical x86 boot volume: only the two enrolled (optionally signed)
 	# loaders, not Limine's multi-architecture FAT image. Keep the root
 	# EFI directory for firmware that reads ISO9660 directly.
-	$(MTOOLS_ENV) mformat -C -N 0x4c4f5242 -i $(2)/boot/limine/uefi-boot.img -T 2048 -h 16 -s 63 -c 1 ::
+	# mformat -C in mtools 4.0.43 leaves variable data in the final free
+	# sector. Size the fresh image with zeroes before formatting it in place.
+	truncate -s 1M $(2)/boot/limine/uefi-boot.img
+	$(MTOOLS_ENV) mformat -N 0x4c4f5242 -i $(2)/boot/limine/uefi-boot.img -T 2048 -h 16 -s 63 -c 1 ::
 	$(MTOOLS_ENV) mmd -i $(2)/boot/limine/uefi-boot.img ::EFI ::EFI/BOOT
 	$(MTOOLS_ENV) mcopy -i $(2)/boot/limine/uefi-boot.img $(2)/EFI/BOOT/BOOTIA32.EFI $(2)/EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/
 	# Explicit ISO paths (highest weight first) keep LBA order independent

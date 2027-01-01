@@ -142,6 +142,18 @@ debugfs_run() {
     fi
 }
 
+# debugfs write inherits the source file's permissions, including group
+# write on a shared checkout. Assign guest modes in the same transaction.
+write_regular() {
+    local src=$1 dest=$2 mode=${3:-0100644}
+    case "$dest" in
+        # Keep credentials owner-only in addition to the kernel AUTH gate.
+        /etc/shadow|/etc/aegis/admin|/etc/aegis/update/aegis.elf) mode=0100600 ;;
+    esac
+    debugfs_run "write $src $dest
+set_inode_field $dest mode $mode"
+}
+
 # Track which directories we've already created
 declare -A CREATED_DIRS
 
@@ -220,10 +232,10 @@ for SK in "${SKELETONS[@]}"; do
         if [[ "$rel" == "/etc/motd" || "$rel" == "/etc/lorica-version" ]]; then
             SUBST_TMP="$(mktemp)"
             sed "s/__LORICA_VERSION__/${LORICA_VERSION:-untracked}/g" "$file" > "$SUBST_TMP"
-            debugfs_run "write $SUBST_TMP $rel"
+            write_regular "$SUBST_TMP" "$rel" 0100600
             rm -f "$SUBST_TMP"
         else
-            debugfs_run "write $file $rel"
+            write_regular "$file" "$rel"
         fi
     done < <(find "$SK" -type f -print0 | sort -z)
 done
@@ -238,9 +250,6 @@ echo "[rootfs] Installing binaries from manifest..."
 STRIP_TOOL="$(command -v x86_64-linux-gnu-strip || command -v strip || true)"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
-
-CMDS=""
-CHMOD_CMDS=""
 
 while IFS= read -r line; do
     # Strip comments and blank lines
@@ -275,13 +284,10 @@ while IFS= read -r line; do
         fi
     fi
 
-    # Queue the write
-    debugfs_run "write $write_src $dest"
-
-    # Auto-chmod executables in /bin, /lib and /apps bundles
-    if [[ "$dest" == /bin/* || "$dest" == /lib/* || "$dest" == /apps/* ]]; then
-        CHMOD_CMDS+="set_inode_field $dest mode 0100755\n"
-    fi
+    case "$dest" in
+        /bin/*|/lib/*|/apps/*) write_regular "$write_src" "$dest" 0100755 ;;
+        *) write_regular "$write_src" "$dest" ;;
+    esac
 done < <(cat "${MANIFESTS[@]}")
 
 # /lib/libc.so is a symlink to the dynamic linker — one copy on disk instead
@@ -291,21 +297,6 @@ done < <(cat "${MANIFESTS[@]}")
 # anything that does open /lib/libc.so. Target is < 60 chars → debugfs
 # creates a fast symlink, which ext2_read_symlink_target handles.
 debugfs_run "symlink /lib/libc.so /lib/ld-musl-x86_64.so.1"
-
-# Defense-in-depth: the admin-elevation credential hash is owner-only (0600).
-# The real protection is the kernel CAP_KIND_AUTH read-gate (vfs.c / sys_file.c,
-# inode recorded as s_admin_ino in ext2.c), which survives a bad file mode; this
-# 0600 is belt-and-suspenders so a non-AUTH reader is denied even before the
-# gate. Only added if the file was actually written into the image.
-if [[ -e rootfs/etc/aegis/admin ]]; then
-    CHMOD_CMDS+="set_inode_field /etc/aegis/admin mode 0100600\n"
-fi
-
-# Batch chmod
-if [[ -n "$CHMOD_CMDS" ]]; then
-    echo "[rootfs] Setting permissions..."
-    printf "$CHMOD_CMDS" | "$DEBUGFS" -w "$ROOTFS_IMG" >/dev/null 2>&1
-fi
 
 # ── Optional graphical assets (DESKTOP profile only) ─────────────────────────
 # Logo/wallpaper raws and TTF fonts exist only for the GUI greeter + Glyph text
@@ -318,14 +309,14 @@ if [[ "$WANT_ASSETS" == 1 ]]; then
     for raw_file in "$WALLPAPER_RAW" "$LOGO_RAW"; do
         if [[ -n "$raw_file" && -f "$raw_file" && -s "$raw_file" ]]; then
             name="$(basename "$raw_file")"
-            debugfs_run "write $raw_file /usr/share/$name"
+            write_regular "$raw_file" "/usr/share/$name"
         fi
     done
 
     ensure_dir "/usr/share/fonts"
     for ttf in assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf; do
         [[ -s "$ttf" ]] || { echo "[rootfs] missing $ttf" >&2; exit 1; }
-        debugfs_run "write $ttf /usr/share/fonts/${ttf##*/}"
+        write_regular "$ttf" "/usr/share/fonts/${ttf##*/}"
     done
 fi
 
@@ -338,7 +329,7 @@ fi
 # A server image skips this, so its `herald list` is empty.
 if [[ "$PROFILE" == desktop && -f build/pkgs/herald-db ]]; then
     ensure_dir "/etc/aegis/herald"
-    debugfs_run "write build/pkgs/herald-db /etc/aegis/herald/db"
+    write_regular build/pkgs/herald-db /etc/aegis/herald/db
     echo "[rootfs] seeded herald db ($(grep -c . build/pkgs/herald-db) packages)"
 fi
 

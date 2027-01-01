@@ -29,7 +29,7 @@ fixture() {
         cd "$dir"
         # Only boot metadata and filesystem contents are under test.
         cp /bin/true build/aegis-stripped.elf
-        printf 'build/aegis-stripped.elf /bin/installer\n' >rootfs.manifest
+        printf 'build/aegis-stripped.elf /bin/installer\nbuild/data /etc/data\n' >rootfs.manifest
         for name in lorica-recover startup-chime gui-installer disk-utility ipconfig; do
             mkdir -p "user/bin/$name"
             cp /bin/true "user/bin/$name/$name.elf"
@@ -45,7 +45,23 @@ media: $(EFI_TOOLS) $(LIMINE_X86_FILES)
 	$(call LIMINE_ISO_RULE,build/$(FORMAT)/test.iso,build/$(FORMAT)/tree,live,build/live.img,build/$(FORMAT)/esp.img)
 MAKE
         umask "$mask"
+        # Vary the inputs too. A recipe that resets umask still sees the
+        # permissions of files created before the recipe ran.
+        printf 'fixture\n' >build/data
+        if [[ $mask == 077 ]]; then
+            chmod -R go-rwx rootfs
+        else
+            chmod 0664 rootfs/etc/aegis/caps.d/vigil
+        fi
         make -s fixture IWL_FW=
+        for fs in build/rootfs-server.img build/live.img; do
+            for private in /etc/shadow /etc/aegis/admin; do
+                debugfs -R "stat $private" "$fs" | grep -E 'Type: +regular +Mode: +0600 '
+            done
+            for data in /etc/data /etc/aegis/caps.d/vigil; do
+                debugfs -R "stat $data" "$fs" | grep -E 'Type: +regular +Mode: +0644 '
+            done
+        done
         for format in plain indexed; do
             if [[ $format == indexed ]]; then
                 # Advertise the same feature the real kernel uses to opt in.
@@ -55,8 +71,11 @@ MAKE
             make -s media FORMAT="$format" IWL_FW=
             python3 -B tools/test-boot-assets.py --esp "build/$format/esp.img" --profile desktop \
                 --kernel build/aegis-stripped.elf --recovery build/recovery-rootfs.img
+            optical="build/$format/tree/boot/limine/uefi-boot.img"
+            fsck.fat -n "$optical"
+            tail -c 512 "$optical" | cmp -n 512 - /dev/zero
             for loader in BOOTIA32.EFI BOOTX64.EFI; do
-                mtype -i "build/$format/tree/boot/limine/uefi-boot.img" "::EFI/BOOT/$loader" |
+                mtype -i "$optical" "::EFI/BOOT/$loader" |
                     cmp - "build/$format/tree/EFI/BOOT/$loader"
             done
         done
