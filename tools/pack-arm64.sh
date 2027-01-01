@@ -3,9 +3,11 @@
 # boot-only ISO mounts a separate writable disk for persistence tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/build-env.sh
+ext2_build_env
 case "${1:-}" in
-    server) mode=text; size=64M ;;
-    desktop) mode=graphical; size=${ROOTFS_SIZE:-128M} ;;
+    server) mode=text; size=64M; uuid=dcbfc7ca-e7ca-55ca-b7e5-72906cd8821f ;;
+    desktop) mode=graphical; size=${ROOTFS_SIZE:-128M}; uuid=5e576b41-b9d0-5131-9697-36abc0abb9db ;;
     *) echo "usage: $0 server|desktop OUTPUT.iso" >&2; exit 2 ;;
 esac
 iso=${2:?missing output ISO}
@@ -19,20 +21,24 @@ for path in bin/vigil bin/stsh bin/login bin/herald bin/curl bin/cat bin/sync; d
 done
 chmod 0600 "$stage/etc/shadow" "$stage/etc/aegis/admin"
 rm -f "$image"
-"${MKE2FS:-mke2fs}" -q -t ext2 -b 4096 -i 32768 -d "$stage" -L aegis-arm64 "$image" "$size"
-# mke2fs -d preserves the host UID. Fix ownership inside the image, not by
-# running package builders as root. All staging paths are controlled here.
+"${MKE2FS:-mke2fs}" -q -t ext2 -b 4096 -i 32768 -d "$stage" -L aegis-arm64 \
+    -U "$uuid" -E hash_seed=45a0ebad-373c-543b-8732-3cfe1b4b4e1a "$image" "$size"
+# mke2fs -d copies staging ownership and inode times. Normalize both in
+# the image so separate checkouts produce identical, root-owned files.
 python3 - "$stage" "$image" <<'PY'
 import os, subprocess, sys
 from pathlib import Path
 stage = Path(sys.argv[1])
 commands = []
-for entry in stage.rglob("*"):
-    name = "/" + entry.relative_to(stage).as_posix()
+epoch = os.environ["SOURCE_DATE_EPOCH"]
+for entry in [stage, *sorted(stage.rglob("*"))]:
+    name = "/" if entry == stage else "/" + entry.relative_to(stage).as_posix()
     if any(c in name for c in '"\n\r\\'):
         sys.exit(f"Unsupported ext2 staging path: {name!r}")
     for field in ("uid", "gid"):
         commands.append(f'sif "{name}" {field} 0\n')
+    for field in ("atime", "ctime", "mtime", "crtime"):
+        commands.append(f'sif "{name}" {field} @{epoch}\n')
 # debugfs returns success even for failed commands; its banner is the
 # only expected stderr output. Verify the resulting image below too.
 debugfs = os.environ.get("DEBUGFS", "debugfs")
@@ -50,6 +56,7 @@ bash tools/fetch-limine.sh
 cp tools/limine/limine-uefi-cd.bin "$tree/boot/limine/"
 cp tools/limine/BOOTAA64.EFI "$tree/EFI/BOOT/"
 
+stamp=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M%S00)
 pack() {
     cat > "$tree/boot/limine/limine.conf" <<EOF
 timeout: 0
@@ -62,7 +69,8 @@ EOF
     if [[ -f $tree/boot/rootfs.img ]]; then
         echo '    module_path: boot():/boot/rootfs.img' >> "$tree/boot/limine/limine.conf"
     fi
-    xorriso -as mkisofs -quiet -R -r -J --efi-boot boot/limine/limine-uefi-cd.bin \
+    xorriso -as mkisofs -quiet -R -r -J --modification-date="$stamp" --set_all_file_dates "$stamp" \
+        --efi-boot boot/limine/limine-uefi-cd.bin \
         -efi-boot-part --efi-boot-image --protective-msdos-label "$tree" -o "$2"
     echo "[arm64] $2"
 }

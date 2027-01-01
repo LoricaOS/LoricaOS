@@ -613,6 +613,22 @@ $(BUILD)/rootfs-soak-desktop.img: $(BUILD)/rootfs-soak.img $(DESKTOP_INPUTS)
 
 rootfs: $(ROOTFS_DESKTOP) $(ROOTFS_SERVER)
 
+# A source alpha needs the entire matching desktop, including the meta-package.
+# Keep this image out of the distribution, candidate and rehearsal paths.
+ifneq ($(origin PREVIEW_PACKAGES),undefined)
+TEST_DESKTOP := $(BUILD)/desktop-preview/desktop.iso
+.PHONY: $(TEST_DESKTOP)
+$(TEST_DESKTOP): $(ROOTFS_SERVER) $(ESP_DESKTOP) $(IWL_FW) $(ISO_TOOLS) $(DESKTOP_TOOLS) build/lorica-release.db
+	@test -s PRERELEASE && test -n "$$PREVIEW_KERNEL_DIR" && test -d "$$PREVIEW_PACKAGES" || \
+	    { echo 'Preview requires PRERELEASE, PREVIEW_KERNEL_DIR and PREVIEW_PACKAGES' >&2; exit 2; }
+	python3 tools/desktop_packages.py preview "$$PREVIEW_PACKAGES"
+	cat build/lorica-release.db >> build/desktop-preview/desktop-overlay.db
+	AUTOLOGIN=live bash tools/assemble-desktop-rootfs.sh build/desktop-preview/rootfs.img --preview
+	$(call LIMINE_ISO_RULE,$@,build/desktop-preview/isodir,live,build/desktop-preview/rootfs.img,$(ESP_DESKTOP))
+else
+TEST_DESKTOP := $(BUILD)/loricaos-desktop.iso
+endif
+
 # ── Tests ───────────────────────────────────────────────────────────────────
 # (1) boot the live ISO → GUI greeter ("[BASTION] greeter ready") = kernel +
 #     userland + display stack all up.
@@ -622,17 +638,17 @@ rootfs: $(ROOTFS_DESKTOP) $(ROOTFS_SERVER)
 # (2) server  ISO  -> text console login ("[SERVERTEST] ...") + NO graphical
 #     binaries present.
 # (3) selftest ISO -> "[CAPTEST] ALL PASS" (userland capability model).
-test: desktop-iso server-iso $(BUILD)/loricaos-test.iso
-	bash tools/ostest.sh $(BUILD)/loricaos-desktop.iso
+test: $(TEST_DESKTOP) server-iso $(BUILD)/loricaos-test.iso
+	bash tools/ostest.sh $(TEST_DESKTOP)
 	bash tools/servertest.sh $(BUILD)/loricaos-server.iso
 	bash tools/selftest.sh $(BUILD)/loricaos-test.iso
 
 # Exercise client actions and the desktop workflow on fresh diskless boots.
 .PHONY: desktop-test
-desktop-test: desktop-iso
-	python3 -B tools/test-desktop.py $(BUILD)/loricaos-desktop.iso --launcher --windows
-	python3 -B tools/test-afterglow.py $(BUILD)/loricaos-desktop.iso
-	python3 -B tools/test-workspace.py $(BUILD)/loricaos-desktop.iso
+desktop-test: $(TEST_DESKTOP)
+	python3 -B tools/test-desktop.py $(TEST_DESKTOP) --launcher --windows
+	python3 -B tools/test-afterglow.py $(TEST_DESKTOP)
+	python3 -B tools/test-workspace.py $(TEST_DESKTOP)
 
 # Qualify existing artifacts, not a fresh rebuild that might change the
 # kernel or component inputs. Keep the slow encrypted guests out of `test`.

@@ -1,7 +1,7 @@
 name: build
 
 # Builds the LoricaOS images for both architectures and both profiles:
-#   x86-64 : desktop.iso + server.iso   (fetches published components/kernel)
+#   x86-64 : desktop.iso + server.iso (locked releases or a verified preview)
 #   arm64  : desktop and server (pinned kernel, source-built userland)
 #   pi5    : separate native kernel build, not a board test
 # Both image builds validate real package payloads against one inventory.
@@ -17,22 +17,17 @@ jobs:
   # ── 1:1 parity gate (fast, deterministic) ──────────────────────────────
   parity:
     runs-on: ubuntu-latest
-    outputs:
-      source_alpha: ${{ steps.identity.outputs.source_alpha }}
     steps:
       - uses: actions/checkout@v4
       - name: Check source tag against the package version and optional alpha identifier
-        id: identity
-        if: github.ref_type == 'tag'
         run: |
           expected="v$(cat VERSION)"
           if [[ -e PRERELEASE ]]; then
             suffix=$(cat PRERELEASE)
             [[ $suffix =~ ^alpha\.[1-9][0-9]*$ ]]
             expected="$expected-$suffix"
-            echo 'source_alpha=true' >> "$GITHUB_OUTPUT"
           fi
-          test "$GITHUB_REF_NAME" = "$expected"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "$expected"; fi
       - name: Desktop and catalog package plans
         run: bash tools/check-desktop-parity.sh
       - name: Desktop candidate isolation (offline)
@@ -81,62 +76,119 @@ jobs:
           python3 -B tools/test-update-policy.py
           sudo bash tools/test-herald-state.sh
 
-  # Source alphas use matching development trees, never the stable package
-  # lock or published kernel. Check the actual app handoffs without signing.
-  alpha:
+  # Resolve one input set for all platforms. PRERELEASE selects the alpha
+  # source lock on branches and tags alike. All image jobs run in both modes.
+  dependencies:
     needs: parity
-    if: needs.parity.outputs.source_alpha == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify the tagged sources and replay the app handoffs
-        run: python3 -B tools/check-alpha.py "$RUNNER_TEMP/sources"
+      - name: Check published assets and SDK declarations for a distribution build
+        if: hashFiles('PRERELEASE') == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/desktop-cohort.py --check-protocol
+      - name: Install the Aegis preview toolchains
+        if: hashFiles('PRERELEASE') != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc-14 nasm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3-venv
+          python3 -m venv "$RUNNER_TEMP/kconfig"
+          "$RUNNER_TEMP/kconfig/bin/pip" install --quiet kconfiglib==14.1.0
+          echo "$RUNNER_TEMP/kconfig/bin" >> "$GITHUB_PATH"
+      - name: Verify exact tags, SDK declarations and app handoffs, then check the kernel artifacts
+        run: bash tools/ci/prepare-inputs.sh "$RUNNER_TEMP/resolved"
+      - id: pack
+        name: Preserve executable bits and pin the job handoff
+        shell: bash
+        run: |
+          source tools/build-env.sh
+          TAR_OPTIONS="$archive_options" tar --exclude=.git -C "$RUNNER_TEMP/resolved" -cf - . |
+            gzip -n > "$RUNNER_TEMP/inputs.tar.gz"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/inputs.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-inputs
+          path: ${{ runner.temp }}/inputs.tar.gz
+          if-no-files-found: error
 
   # ── x86-64: desktop + server ISOs ──────────────────────────────────────
   x86:
     runs-on: ubuntu-24.04
-    needs: parity
-    if: needs.parity.outputs.source_alpha != 'true'
+    needs: dependencies
     env:
       CXX_TOOLCHAIN_PREFIX: ${{ github.workspace }}/build/aegis-cxx
       CXX_TOOLCHAIN_CACHE: ${{ github.workspace }}/build/xtc
     steps:
-      - uses: actions/checkout@v4
-      - name: Check release identity and all published SDK declarations
+      - *checkout
+      - &download
+        uses: actions/download-artifact@v4
+        with:
+          name: build-inputs
+          path: ${{ runner.temp }}
+      - &unpack
+        name: Verify and unpack this run's inputs
         env:
-          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.dependencies.outputs.digest }}
         run: |
-          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$(cat VERSION)"; fi
-          python3 tools/desktop-cohort.py --check-protocol
+          [[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  $RUNNER_TEMP/inputs.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/resolved"
+          tar -C "$RUNNER_TEMP/resolved" -xzf "$RUNNER_TEMP/inputs.tar.gz"
+          echo "COMPONENT_ROOT=$RUNNER_TEMP/resolved/sources" >> "$GITHUB_ENV"
+          if [[ -f PRERELEASE ]]; then
+            echo "PREVIEW_KERNEL_DIR=$RUNNER_TEMP/resolved/kernels" >> "$GITHUB_ENV"
+          fi
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential musl musl-tools nasm \
             xorriso e2fsprogs dosfstools gdisk mtools git curl wget pkg-config qemu-system-x86 liblz4-1 python3-pil
-          rustup target add x86_64-unknown-linux-musl
+          rustup toolchain install 1.93.1 --profile minimal --target x86_64-unknown-linux-musl
+          echo 'RUSTUP_TOOLCHAIN=1.93.1' >> "$GITHUB_ENV"
       - name: Release consistency checks (disposable media and catalog)
         run: python3 tools/test-release.py
+      - name: Build the preview SDK and full desktop from the verified source tags
+        if: hashFiles('PRERELEASE') != ''
+        shell: bash
+        run: |
+          make -j"$(nproc)" build-musl build/ffmpeg-install/lib/libavformat.a
+          OUT="$RUNNER_TEMP/packages" bash tools/build-desktop-packages.sh x86_64 image
+          sdk=glyph-$(cat GLYPH_VERSION)
+          tar -xOzf "$RUNNER_TEMP/packages/$sdk.tar.gz" "$sdk/VERSION" | cmp - GLYPH_VERSION
+          tar -xOzf "$RUNNER_TEMP/packages/$sdk.tar.gz" "$sdk/include/lumen_proto.h" | cmp - user/lib/glyph/lumen_proto.h
+          echo "PREVIEW_PACKAGES=$RUNNER_TEMP/packages" >> "$GITHUB_ENV"
       - name: Build + boot-test desktop, server, and capability ISOs
-        # `make` fetches the kernel (tools/fetch-kernel.sh), components
-        # (tools/fetch-components.sh) and Limine (tools/fetch-limine.sh).
         run: make test desktop-test
+      - name: Check reproducible media and stage the tested images
+        run: |
+          bash tools/test-determinism.sh
+          mkdir "$RUNNER_TEMP/media"
+          desktop=build/loricaos-desktop.iso
+          if [[ -f PRERELEASE ]]; then desktop=build/desktop-preview/desktop.iso; fi
+          cp "$desktop" "$RUNNER_TEMP/media/loricaos-desktop.iso"
+          cp build/loricaos-server.iso build/lorica-release "$RUNNER_TEMP/media/"
+          cp "$RUNNER_TEMP/resolved/sources.txt" "$RUNNER_TEMP/media/"
       - uses: actions/upload-artifact@v4
         with:
           name: loricaos-x86
-          path: |
-            build/loricaos-desktop.iso
-            build/loricaos-server.iso
+          path: ${{ runner.temp }}/media/
           if-no-files-found: error
 
   microvm:
     runs-on: ubuntu-24.04
-    needs: x86
+    needs: [dependencies, x86]
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - *download
+      - *unpack
       - uses: actions/download-artifact@v4
         with:
           name: loricaos-x86
@@ -148,44 +200,46 @@ jobs:
           xorriso -osirrox on -indev build/loricaos-server.iso -extract /boot/rootfs.img build/rootfs-module.img
           python3 tools/build-install-media.py --expand build/rootfs-module.img build/rootfs-server.img
           bash tools/build-microvm-image.sh build/rootfs-server.img
+          bundle="build/loricaos-microvm-$(cat VERSION).tar.gz"
+          cp "$bundle" "$RUNNER_TEMP/first.tar.gz"
+          bash tools/build-microvm-image.sh build/rootfs-server.img
+          cmp "$bundle" "$RUNNER_TEMP/first.tar.gz"
           mkdir build/extracted
-          tar -C build/extracted -xzf "build/loricaos-microvm-$(cat VERSION).tar.gz"
+          tar -C build/extracted -xzf "$bundle"
           python3 tools/test-platform.py microvm build/extracted
 
   arm64:
     runs-on: ubuntu-24.04
-    needs: parity
-    if: needs.parity.outputs.source_alpha != 'true'
+    needs: dependencies
     steps:
-      - uses: actions/checkout@v4          # loricaos itself
-      - name: Set source dir
-        run: echo "SRC=${{ runner.temp }}/src" >> "$GITHUB_ENV"
+      - *checkout
+      - *download
+      - *unpack
       - name: Install aarch64 cross toolchain + image tools
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            build-essential nasm xorriso e2fsprogs git curl wget qemu-system-arm qemu-efi-aarch64
-      - name: Fetch source mirrors and record the revisions tested
+            build-essential nasm xorriso e2fsprogs git curl wget qemu-system-arm qemu-efi-aarch64 qemu-user
+      - name: Build both profiles without root and exercise live images
+        shell: bash
         run: |
-          mkdir -p "$SRC"
-          desktop=$(python3 tools/desktop_packages.py list)
-          git clone --depth 1 --branch "v$(cat COREUTILS_VERSION)" https://github.com/LoricaOS/coreutils.git "$SRC/coreutils"
-          git -C "$SRC/coreutils" apply "$GITHUB_WORKSPACE/docs/coreutils-pass10.patch"
-          for r in glyph $desktop; do
-            git clone --depth 1 "https://github.com/LoricaOS/$r.git" "$SRC/$r"
-          done
-          for r in coreutils glyph $desktop; do
-            echo "$r $(git -C "$SRC/$r" rev-parse HEAD)"
-          done | tee sources.txt
-          sha256sum docs/coreutils-pass10.patch >> sources.txt
-      - name: Build both profiles without root; exercise live images
-        run: |
-          COMPONENT_ROOT="$SRC" COREUTILS="$SRC/coreutils" OUT="$PWD/build/arm64-images" \
+          cp "$RUNNER_TEMP/resolved/sources.txt" .
+          COREUTILS="$COMPONENT_ROOT/coreutils" OUT="$PWD/build/arm64-images" \
             bash tools/build-arm64-release.sh
+          curl=build/arm64-server/rootfs/bin/curl
+          cmp "$curl" build/arm64-desktop/rootfs/bin/curl
+          qemu-aarch64 "$curl" --version | grep -F BearSSL
+          qemu-aarch64 "$curl" --fail --silent --show-error "file://$PWD/VERSION" | cmp - VERSION
           for p in server desktop; do
+            iso="build/arm64-images/loricaos-$(cat VERSION)-arm64-$p.iso"
+            cp "build/arm64-$p/boot.iso" "$RUNNER_TEMP/boot.iso"
+            cp "build/arm64-$p/rootfs.ext2" "$RUNNER_TEMP/rootfs.ext2"
+            bash tools/pack-arm64.sh "$p" "$RUNNER_TEMP/repacked.iso"
+            cmp "$iso" "$RUNNER_TEMP/repacked.iso"
+            cmp "build/arm64-$p/boot.iso" "$RUNNER_TEMP/boot.iso"
+            cmp "build/arm64-$p/rootfs.ext2" "$RUNNER_TEMP/rootfs.ext2"
             python3 tools/test-platform.py "arm64-$p" "build/arm64-$p" \
-              --firmware /usr/share/AAVMF/AAVMF_CODE.fd \
-              --live "build/arm64-images/loricaos-$(cat VERSION)-arm64-$p.iso"
+              --firmware /usr/share/AAVMF/AAVMF_CODE.fd --live "$iso"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -199,15 +253,17 @@ jobs:
 
   pi5:
     runs-on: ubuntu-24.04
-    needs: parity
-    if: needs.parity.outputs.source_alpha != 'true'
+    needs: dependencies
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - *download
+      - *unpack
       - name: Build the separate native Pi kernel (compile only)
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3-venv
-          git clone --depth 1 --branch "v$(cat KERNEL_VERSION)" https://github.com/LoricaOS/Aegis.git aegis
+          mkdir aegis
+          tar -C aegis -xf "$RUNNER_TEMP/resolved/aegis.tar"
           python3 -m venv /tmp/kcvenv
           /tmp/kcvenv/bin/pip install --quiet kconfiglib==14.1.0
           cd aegis

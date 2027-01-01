@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 trap 'echo "local-kernel: failed at line $LINENO" >&2' ERR
-unset LOCAL_KERNEL LOCAL_KERNEL_SHA256
+unset LOCAL_KERNEL LOCAL_KERNEL_SHA256 PREVIEW_KERNEL_DIR
 mkdir -p "$TMP/repo/tools" "$TMP/repo/vendor" "$TMP/bin" "$TMP/inputs"
 cp "$ROOT/tools/"{build-env,fetch-kernel}.sh "$TMP/repo/tools/"
 cp "$ROOT/Makefile" "$ROOT/VERSION" "$TMP/repo/"
@@ -160,6 +160,49 @@ rm vendor/aegis-test-release.elf
 printf 'tampered download\n' > "$TEST_RELEASE"
 expect_fail make build/consumer
 [ "$(wc -l < "$TEST_CURL_LOG")" -eq 2 ]
+
+# A prerelease never writes the distribution marker or falls back to
+# unverified or published bytes. Test the three artifacts independently.
+mkdir tools/ci
+printf 'alpha.1\n' > PRERELEASE
+printf '2.0.0\n' > KERNEL_VERSION
+cp KERNEL_VERSION MICROVM_KERNEL_VERSION
+rev=1234567890123456789012345678901234567890
+echo "$rev 2.0.0 alpha.2" > tools/ci/aegis
+export PREVIEW_KERNEL_DIR="$TMP/inputs"
+cp "$FIRST" "$TMP/inputs/aegis.elf"
+cp "$SECOND" "$TMP/inputs/aegis-microvm.elf"
+cp "$TMP/inputs/arm64.elf" "$TMP/inputs/aegis-arm64.elf"
+(cd "$TMP/inputs" && sha256sum aegis*.elf) > tools/ci/kernels.sha256
+for target in x86_64 arm64 microvm; do
+    suffix=-$target
+    if [[ $target == x86_64 ]]; then suffix=; fi
+    artifact="aegis$suffix.elf"
+    bash tools/fetch-kernel.sh 2.0.0 "build/$target/kernel" "$target"
+    cmp "build/$target/kernel" "$TMP/inputs/$artifact"
+    grep -Fx "source=Aegis/$rev/$artifact" "build/$target/.kernel-local"
+    test ! -e "build/$target/.kernel-version"
+done
+make --no-print-directory build/consumer
+cmp "$FIRST" build/consumer
+grep -Fx "local-${H1:0:16}" build/kernel-identity
+cp build/.kernel-local "$TMP/previous.provenance"
+expect_fail make build/consumer LOCAL_KERNEL="$FIRST" LOCAL_KERNEL_SHA256="$H1"
+expect_fail make build/consumer PREVIEW_KERNEL_DIR=
+expect_fail bash tools/fetch-kernel.sh 1.6.0 build/aegis-stripped.elf
+mv PRERELEASE saved
+expect_fail make build/consumer
+mv saved PRERELEASE
+cp "$SECOND" "$TMP/inputs/aegis.elf"
+expect_fail make build/consumer
+cp "$FIRST" "$TMP/inputs/aegis-arm64.elf"
+(cd "$TMP/inputs" && sha256sum aegis*.elf) > tools/ci/kernels.sha256
+expect_fail bash tools/fetch-kernel.sh 2.0.0 build/aegis-stripped.elf arm64
+cp "$FIRST" "$TMP/inputs/aegis.elf"
+(cd "$TMP/inputs" && sha256sum aegis*.elf) > tools/ci/kernels.sha256
+echo "$H1  aegis.elf" >> tools/ci/kernels.sha256
+expect_fail make build/consumer
+test "$(wc -l < "$TEST_CURL_LOG")" -eq 2
 if find build -name '*.tmp.*' | grep -q .; then
     fail "staging files leaked"
 fi

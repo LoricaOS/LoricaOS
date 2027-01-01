@@ -45,6 +45,34 @@ class Packages(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return dp.collect([("lumen-shell", self.package(), "1", pin)], "x86_64")
 
+    def test_preview_uses_its_own_complete_payload_lock(self):
+        tools = self.root / "tools"
+        (tools / "ci").mkdir(parents=True)
+        (self.root / "VERSION").write_text("1\n")
+        marker = self.root / "PRERELEASE"
+        stable = tools / "components.list"
+        stable.write_text(f"lumen-shell 0 {'0' * 64}\n")
+        preview = tools / "ci/components.list"
+        pin = dp.fingerprint(self.files)
+        preview.write_text(f"lumen-shell 1 {pin}\n")
+        with patch.object(dp, "TOOLS", tools), patch.object(dp, "LOCK", stable):
+            with self.assertRaisesRegex(ValueError, "prerelease"):
+                list(dp.preview(self.root))
+            marker.write_text("alpha.1\n")
+            self.assertEqual(list(dp.preview(self.root)), [
+                ("lumen-shell", self.root / "lumen-shell.hpkg", "1", pin),
+                ("desktop", self.root / "desktop_1_x86_64.hpkg", "1", None)])
+            self.package()
+            preview.write_text(f"lumen-shell 1 {'0' * 64}\n")
+            with self.assertRaisesRegex(ValueError, "FINGERPRINT MISMATCH"):
+                dp.collect(dp.preview(self.root), "x86_64")
+            preview.write_text(stable.read_text())
+            with self.assertRaisesRegex(ValueError, "preview version"):
+                list(dp.preview(self.root))
+            preview.write_text(f"lumen 1 {pin}\n")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                list(dp.preview(self.root))
+
     def test_manifest_checked_even_when_payload_pin_matches(self):
         pin = dp.fingerprint(self.files)
         self.verify(pin)

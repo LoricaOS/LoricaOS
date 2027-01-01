@@ -45,6 +45,10 @@ closed on any mismatch. So the order matters:
 
 ## Build
 
+For current `main` with `PRERELEASE` present, follow the
+[CI preview build](tools/ci/README.md). It verifies the 2.0 sources, kernel
+images and desktop payloads separately from the stable distribution pins.
+
 Use x86-64 Linux, GNU make 4.3+, GCC, binutils, `musl-gcc`, `nasm`, `xorriso`,
 `mtools`, `dosfstools`, `e2fsprogs`, `gdisk` (for `sgdisk`), liblz4,
 Python 3.11+ with Pillow, Rust with the `x86_64-unknown-linux-musl` target,

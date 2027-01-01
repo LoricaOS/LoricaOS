@@ -7,14 +7,18 @@ set -e
 REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 VER="${CURL_VERSION:-8.5.0}"
 URL="https://curl.se/download/curl-${VER}.tar.gz"
-TMP="/tmp/curl-${VER}.tar.gz"
 
 if [ -f "$REPO/references/curl/configure" ]; then
     echo "[curl] source already present at references/curl/ — skip"
     exit 0
 fi
 
-wget -O "$TMP" "$URL"
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+curl -fLsS --retry 3 -o "$TMP" "$URL"
+if [[ $VER == 8.5.0 ]]; then
+    echo "05fc17ff25b793a437a0906e0484b82172a9f4de02be5ed447e0cab8c3475add  $TMP" | sha256sum -c -
+fi
 mkdir -p "$REPO/references"
 cd "$REPO/references"
 tar xzf "$TMP"

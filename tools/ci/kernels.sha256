@@ -1,0 +1,5 @@
+# Stripped ELF files verified against LoricaOS/Aegis run 53091384456.
+e30b63472dee0df47cae8591021718cda9974a8a291afe3621d346e8c22a8b12  aegis.elf
+1ecb7f4368d937d650ac7412a30afc81518d64ebd3ae06fa3137c8f1c5be82bf  aegis-arm64.elf
+# Same source revision and x86 toolchain, built with microvm_defconfig.
+7cb3a99b12dd17d5a266a53d3b121276d038fe1f8b504c3cc6738da9df7e8965  aegis-microvm.elf

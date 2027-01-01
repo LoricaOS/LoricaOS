@@ -24,10 +24,11 @@ BINARIES = {"lumen": "lumen", "bastion": "bastion", "citadel-dock": "citadel-doc
             "lumen-dbg": "lumen-probe"}
 
 
-def inventory(extras=False):
+def inventory(extras=False, *, lock=None):
     """Preserve lock order: the desktop meta-package uses this exact list."""
     entries = {}
-    paths = [LOCK]
+    lock = LOCK if lock is None else lock
+    paths = [lock]
     if extras:
         paths.append(TOOLS / "catalog-extras.list")
     for path in paths:
@@ -38,9 +39,9 @@ def inventory(extras=False):
             name = fields[0]
             if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name)
                     or name in entries or name in {"desktop", "loricaos-release", "gui-installer"}
-                    or len(fields) != (3 if path == LOCK else 1)):
+                    or len(fields) != (3 if path == lock else 1)):
                 raise ValueError(f"{path}:{number}: malformed or duplicate component {name}")
-            if path == LOCK:
+            if path == lock:
                 _, version, pin = fields
                 if not re.fullmatch(r"\d+(\.\d+)*", version) or not re.fullmatch("[a-f0-9]{64}", pin):
                     raise ValueError(f"{path}:{number}: invalid version or payload fingerprint")
@@ -48,7 +49,7 @@ def inventory(extras=False):
             else:
                 entries[name] = (None, None)
         # Both the manifest and Packages reader have char depends[256].
-        if path == LOCK and (not entries or len(" ".join(entries)) >= 256):
+        if path == lock and (not entries or len(" ".join(entries)) >= 256):
             raise ValueError(f"{path}: empty desktop or dependencies exceed Herald's 255 bytes")
     return entries
 
@@ -246,6 +247,19 @@ def built(directory, arch, sources, extras):
     yield "desktop", directory / f"desktop_{version}_{arch}.hpkg", version, None
 
 
+def preview(directory):
+    """Apply the alpha's independent payload lock to the entire image cohort."""
+    version = (TOOLS.parent / "VERSION").read_text().strip()
+    pins = inventory(lock=TOOLS / "ci/components.list")
+    if list(pins) != list(inventory()) or not (TOOLS.parent / "PRERELEASE").is_file():
+        raise ValueError("preview requires a prerelease and the entire ordered desktop inventory")
+    for name, (declared, pin) in pins.items():
+        if declared != version:
+            raise ValueError(f"{name}: expected preview version {version}, got {declared}")
+        yield name, directory / f"{name}.hpkg", declared, pin
+    yield "desktop", directory / f"desktop_{version}_x86_64.hpkg", version, None
+
+
 def rehearsal(directory):
     """Require a complete source build. No release-cache fallback or substitutions."""
     version = (TOOLS.parent / "VERSION").read_text().strip()
@@ -299,7 +313,7 @@ def main():
     commands.add_parser("list").add_argument("--extras", action="store_true")
     commands.add_parser("fingerprint").add_argument("hpkg", type=Path)
     commands.add_parser("fetch").add_argument("--candidate", type=Path)
-    for name in ("rehearse", "creator"):
+    for name in ("rehearse", "creator", "preview"):
         commands.add_parser(name).add_argument("packages", type=Path)
     check = commands.add_parser("check")
     check.add_argument("arch", choices=MACHINES)
@@ -337,10 +351,12 @@ def main():
                 raise ValueError(f"catalog owner or data mismatch: {path}")
         print(f"Catalog parity: {len(arm)} paths, matching owners and non-executable contents")
         return
-    if args.command in ("rehearse", "creator"):
-        parent = "creator" if args.command == "creator" else "desktop-rehearsal"
+    if args.command in ("rehearse", "creator", "preview"):
+        parent = {"creator": "creator", "rehearse": "desktop-rehearsal",
+                  "preview": "desktop-preview"}[args.command]
         overlay = Path("build") / parent / "desktop-overlay"
-        packages, arch = rehearsal(args.packages), "x86_64"
+        packages = preview(args.packages) if args.command == "preview" else rehearsal(args.packages)
+        arch = "x86_64"
     elif args.command == "fetch":
         parent = Path("build/desktop-candidate" if args.candidate else "build")
         overlay = parent / "desktop-overlay"

@@ -3,6 +3,8 @@
 #
 # An explicit LOCAL_KERNEL + LOCAL_KERNEL_SHA256 pair selects an unpublished
 # x86-64 artifact instead. No local-mode failure falls back to a release.
+# PREVIEW_KERNEL_DIR selects the separately pinned CI artifacts while a
+# prerelease is in development. Neither override can supply a stable pin.
 # Otherwise resolution order (verified against tools/kernel.sha256):
 #   1. local cache  vendor/aegis[-arm64]-<version>.elf   (committed or pre-populated)
 #   2. download     <release URL>/v<version>/aegis[-arm64].elf
@@ -28,7 +30,28 @@ case "$ARCH" in
 esac
 
 LOCAL_MODE=0
-if [ "${LOCAL_KERNEL+x}" = x ] || [ "${LOCAL_KERNEL_SHA256+x}" = x ]; then
+MACHINE_ID=3e00
+if [[ -v PREVIEW_KERNEL_DIR ]]; then
+    if [[ -v LOCAL_KERNEL || -v LOCAL_KERNEL_SHA256 ||
+          $PREVIEW_KERNEL_DIR != /* || ! -s PRERELEASE ]]; then
+        echo "[fetch-kernel] ERROR: invalid or conflicting preview kernel selection" >&2
+        exit 1
+    fi
+    read -r revision version prerelease < tools/ci/aegis
+    version_file=KERNEL_VERSION
+    if [[ $SUFFIX == -microvm ]]; then version_file=MICROVM_KERNEL_VERSION; fi
+    [[ $(cat PRERELEASE) =~ ^alpha\.[1-9][0-9]*$ && $revision =~ ^[0-9a-f]{40}$ &&
+       $prerelease =~ ^alpha\.[1-9][0-9]*$ &&
+       $VER == "$version" && $VER == "$(cat "$version_file")" ]] ||
+        { echo "[fetch-kernel] ERROR: preview kernel version mismatch" >&2; exit 1; }
+    LOCAL_MODE=1
+    if [[ $SUFFIX == -arm64 ]]; then MACHINE_ID=b700; fi
+    ASSET="aegis${SUFFIX}.elf"
+    SOURCE="$PREVIEW_KERNEL_DIR/$ASSET"
+    EXPECTED=$(awk -v asset="$ASSET" '$2 == asset {if (NF != 2) exit 1; print $1}' tools/ci/kernels.sha256)
+    [[ -f $SOURCE && $EXPECTED =~ ^[0-9a-f]{64}$ ]] ||
+        { echo "[fetch-kernel] ERROR: missing preview kernel or invalid pin for $ASSET" >&2; exit 1; }
+elif [ "${LOCAL_KERNEL+x}" = x ] || [ "${LOCAL_KERNEL_SHA256+x}" = x ]; then
     LOCAL_MODE=1
     if [ -z "${LOCAL_KERNEL:-}" ] || [ -z "${LOCAL_KERNEL_SHA256:-}" ]; then
         echo "[fetch-kernel] ERROR: LOCAL_KERNEL and LOCAL_KERNEL_SHA256 must both be supplied and nonempty" >&2
@@ -97,17 +120,21 @@ if [ "$FOUND" != "$EXPECTED" ]; then
 fi
 
 if [ "$LOCAL_MODE" = 1 ]; then
-    # ELF64, little-endian, current ELF version, EM_X86_64 (62). This is a
+    # ELF64, little-endian, current version, EM_X86_64 (62) or EM_AARCH64 (183). This is a
     # practical architecture sanity check, not a full ELF loader/boot validator.
     IDENT="$(od -An -tx1 -N7 "$STAGED" | tr -d ' \n')"
     MACHINE="$(od -An -tx1 -j18 -N2 "$STAGED" | tr -d ' \n')"
-    if [ "$IDENT" != 7f454c46020101 ] || [ "$MACHINE" != 3e00 ] || \
+    if [ "$IDENT" != 7f454c46020101 ] || [ "$MACHINE" != "$MACHINE_ID" ] || \
        [ "$(wc -c < "$STAGED")" -lt 64 ]; then
-        echo "[fetch-kernel] ERROR: local kernel must be a little-endian x86_64 ELF64 image" >&2
+        echo "[fetch-kernel] ERROR: expected a little-endian $ARCH ELF64 image" >&2
         exit 1
     fi
     PROVENANCE="$(mktemp "$(dirname "$DEST")/.kernel-local.tmp.XXXXXX")"
-    printf 'kind=local-unpublished\nsource=%s\nsha256=%s\n' "$SOURCE" "$EXPECTED" > "$PROVENANCE"
+    # On ARM64 this file travels on the ISO. Record the pinned revision,
+    # never the temporary runner path, for all verified preview artifacts.
+    origin=$SOURCE
+    if [[ -v PREVIEW_KERNEL_DIR ]]; then origin="Aegis/$revision/$ASSET"; fi
+    printf 'kind=local-unpublished\nsource=%s\nsha256=%s\n' "$origin" "$EXPECTED" > "$PROVENANCE"
     mv -f "$STAGED" "$DEST"
     rm -f "$(dirname "$DEST")/.kernel-version"
     mv -f "$PROVENANCE" "$(dirname "$DEST")/.kernel-local"

@@ -16,7 +16,7 @@ source "$(dirname "$0")/build-env.sh"
 ext2_build_env
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 
-OUT="${1:?usage: assemble-desktop-rootfs.sh <out.img> [--candidate|--candidate-light|--rehearsal|--creator|--soak]}"
+OUT="${1:?usage: assemble-desktop-rootfs.sh <out.img> [--candidate|--candidate-light|--rehearsal|--preview|--creator|--soak]}"
 SERVER=build/rootfs-server.img
 OVERLAY=build/desktop-overlay
 if [[ $# == 2 && ( $2 == --candidate || $2 == --candidate-light ) ]]; then
@@ -25,10 +25,12 @@ elif [[ $# == 2 && $2 == --creator ]]; then
     OVERLAY=build/creator/desktop-overlay
 elif [[ $# == 2 && $2 == --rehearsal ]]; then
     OVERLAY=build/desktop-rehearsal/desktop-overlay
+elif [[ $# == 2 && $2 == --preview ]]; then
+    OVERLAY=build/desktop-preview/desktop-overlay
 elif [[ $# == 2 && $2 == --soak ]]; then
     SERVER=build/rootfs-soak.img
 elif [ "$#" -ne 1 ]; then
-    echo "assemble: expected <out.img> [--candidate|--candidate-light|--rehearsal|--creator|--soak]" >&2
+    echo "assemble: expected <out.img> [--candidate|--candidate-light|--rehearsal|--preview|--creator|--soak]" >&2
     exit 2
 fi
 DB=$OVERLAY.db

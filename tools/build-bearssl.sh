@@ -20,8 +20,9 @@ if [ ! -d "$BEARSSL_SRC" ]; then
     mkdir -p "$REPO/references"
     if [ ! -f "$BEARSSL_TAR" ]; then
         echo "[bearssl] Downloading BearSSL ${BEARSSL_VER}..."
-        curl -L -o "$BEARSSL_TAR" "$BEARSSL_URL"
+        curl -fLsS --retry 3 -o "$BEARSSL_TAR" "$BEARSSL_URL"
     fi
+    echo "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14  $BEARSSL_TAR" | sha256sum -c -
     echo "[bearssl] Extracting..."
     tar -xzf "$BEARSSL_TAR" -C "$REPO/references/"
 fi

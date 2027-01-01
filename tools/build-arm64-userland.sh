@@ -179,15 +179,15 @@ if [ \$compile_only -eq 1 ]; then
     exec "\${cmd[@]}"
 fi
 
-# Link step.
+# GCC's outlined atomics can pull in lse-init.o, which calls musl's
+# __getauxval. Rescan both static archives for these mutual references.
 cmd=(
     "\$CROSS_CC"
     "\${base_flags[@]}"
     -Wl,--build-id=none
     "\$SYSROOT/lib/crt1.o" "\$SYSROOT/lib/crti.o"
     "\${user_args[@]}"
-    "\$SYSROOT/lib/libc.a"
-    "\$LIBGCC"
+    -Wl,--start-group "\$SYSROOT/lib/libc.a" "\$LIBGCC" -Wl,--end-group
     "\$SYSROOT/lib/crtn.o"
 )
 if [ -n "\$out_flag" ]; then cmd+=(-o "\$out_flag"); fi

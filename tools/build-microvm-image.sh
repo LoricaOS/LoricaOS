@@ -17,6 +17,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
+source tools/build-env.sh
 
 VERSION="$(cat VERSION)"
 MVK_VERSION="$(cat MICROVM_KERNEL_VERSION)"
@@ -131,5 +132,6 @@ qemu-system-x86_64 -machine microvm -global virtio-mmio.force-legacy=false \
 MD
 
 # 5. Package.
-tar -C "$OUT" -czf "$BUNDLE" aegis-microvm.elf rootfs.ext2 vm.json README.md
+TAR_OPTIONS="$archive_options" tar --format=ustar -C "$OUT" -cf - \
+    aegis-microvm.elf rootfs.ext2 vm.json README.md | gzip -n > "$BUNDLE"
 echo "[microvm] -> $BUNDLE ($(( $(stat -c%s "$BUNDLE") / 1048576 )) MiB)"
